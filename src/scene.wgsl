@@ -32,23 +32,60 @@ struct Surface {
     material:vec4<f32>,
     emission:f32,
 }
-fn surface(point:vec3<f32>)->Surface {
-    var stack:array<Surface,64>;
+// Native graph validation limits depth to 16, so postfix evaluation needs 17 slots.
+const MAX_STACK: u32 = 17u;
+
+fn primitive_distance(node:Node,point:vec3<f32>)->f32 {
+    let local=(node.inverse*vec4<f32>(point,1.0)).xyz;
+    var distance=length(local)-node.shape.x;
+    let kind=u32(node.shape.w);
+    if kind==1u {
+        let delta=abs(local)-node.shape.xyz;
+        distance=length(max(delta,vec3<f32>(0.0)))+min(max(delta.x,max(delta.y,delta.z)),0.0);
+    }
+    if kind==2u {
+        distance=length(vec2<f32>(length(local.xz)-node.shape.x,local.y))-node.shape.y;
+    }
+    return distance*node.extra.x;
+}
+
+fn distance_only(point:vec3<f32>)->f32 {
+    var stack:array<f32,MAX_STACK>;
     var count=0u;
     for(var index=0u;index<u32(scene.settings.x);index+=1u) {
         let node=scene.nodes[index];
         let kind=u32(node.shape.w);
         if kind<3u {
-            let local=(node.inverse*vec4<f32>(point,1.0)).xyz;
-            var distance=length(local)-node.shape.x;
-            if kind==1u {
-                let box_delta=abs(local)-node.shape.xyz;
-                distance=length(max(box_delta,vec3<f32>(0.0)))+min(max(box_delta.x,max(box_delta.y,box_delta.z)),0.0);
+            stack[count]=primitive_distance(node,point);
+            count+=1u;
+        } else {
+            let b=stack[count-1u];
+            let a=stack[count-2u];
+            count-=1u;
+            var combined=min(a,b);
+            if kind==4u {combined=max(a,-b);}
+            else if kind==5u {combined=max(a,b);}
+            else if kind==6u {
+                let k=max(node.extra.y*node.extra.x,0.0001);
+                let blend=clamp(0.5+0.5*(b-a)/k,0.0,1.0);
+                combined=mix(b,a,blend)-k*blend*(1.0-blend);
             }
-            if kind==2u {
-                distance=length(vec2<f32>(length(local.xz)-node.shape.x,local.y))-node.shape.y;
-            }
-            stack[count]=Surface(distance*node.extra.x,node.color,node.extra.z);
+            stack[count-1u]=combined;
+        }
+    }
+    var distance=100.0;
+    if count>0u {distance=stack[count-1u];}
+    return min(distance,point.y+1.5);
+}
+
+fn surface(point:vec3<f32>)->Surface {
+    var stack:array<Surface,MAX_STACK>;
+    var count=0u;
+    for(var index=0u;index<u32(scene.settings.x);index+=1u) {
+        let node=scene.nodes[index];
+        let kind=u32(node.shape.w);
+        if kind<3u {
+            stack[count]=Surface(primitive_distance(node,point),node.color,node.extra.z);
             count+=1u;
         } else {
             let b=stack[count-1u];
@@ -89,7 +126,7 @@ fn fragment(input:VertexOutput)->@location(0) vec4<f32> {
     var hit=false;
     for(var step=0u;step<192u;step+=1u) {
         if step>=u32(scene.forward.w){break;}
-        let distance=surface(origin+ray*travel).distance;
+        let distance=distance_only(origin+ray*travel);
         if distance<0.001 {hit=true;break;}
         travel+=distance;
         if travel>30.0 {break;}
@@ -98,9 +135,9 @@ fn fragment(input:VertexOutput)->@location(0) vec4<f32> {
     let point=origin+ray*travel;
     let epsilon=0.002;
     let gradient=vec3<f32>(
-        surface(point+vec3<f32>(epsilon,0.0,0.0)).distance-surface(point-vec3<f32>(epsilon,0.0,0.0)).distance,
-        surface(point+vec3<f32>(0.0,epsilon,0.0)).distance-surface(point-vec3<f32>(0.0,epsilon,0.0)).distance,
-        surface(point+vec3<f32>(0.0,0.0,epsilon)).distance-surface(point-vec3<f32>(0.0,0.0,epsilon)).distance
+        distance_only(point+vec3<f32>(epsilon,0.0,0.0))-distance_only(point-vec3<f32>(epsilon,0.0,0.0)),
+        distance_only(point+vec3<f32>(0.0,epsilon,0.0))-distance_only(point-vec3<f32>(0.0,epsilon,0.0)),
+        distance_only(point+vec3<f32>(0.0,0.0,epsilon))-distance_only(point-vec3<f32>(0.0,0.0,epsilon))
     );
     let normal=gradient/max(length(gradient),0.00001);
     let material=surface(point);

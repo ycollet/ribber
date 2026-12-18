@@ -574,7 +574,7 @@ impl Runtime {
             return Err("Scripts must be at most 64 KiB".into());
         }
         self.context
-            .eval(Source::from_bytes("__ribberCommands=[];"))
+            .eval(Source::from_bytes("__ribberBegin();"))
             .map_err(|error| format!("Cannot start JavaScript evaluation: {error}"))?;
         self.context
             .eval(Source::from_bytes(source))
@@ -584,7 +584,9 @@ impl Runtime {
     fn collect(&mut self) -> Result<(Vec<ScriptCommand>, bool), String> {
         let json = self
             .context
-            .eval(Source::from_bytes("JSON.stringify(__ribberCommands)"))
+            .eval(Source::from_bytes(
+                "__ribberFlushScene();JSON.stringify(__ribberCommands)",
+            ))
             .map_err(|error| format!("Cannot collect JavaScript commands: {error}"))?
             .as_string()
             .ok_or("Command serialization did not return a string")?
@@ -616,7 +618,7 @@ impl Runtime {
         running: bool,
     ) -> Result<(Vec<ScriptCommand>, bool), String> {
         let source = format!(
-            "__ribberCommands=[];Clock.__time={time};Clock.__position={position};Clock.__bpm={bpm};Clock.__running={running};Out.__gain={volume};if(typeof onframe==='function')onframe(Clock.__time);"
+            "__ribberBegin();Clock.__time={time};Clock.__position={position};Clock.__bpm={bpm};Clock.__running={running};Out.__gain={volume};if(typeof onframe==='function')onframe(Clock.__time);"
         );
         self.context
             .eval(Source::from_bytes(&source))

@@ -1,6 +1,9 @@
-use std::sync::{
-    Arc,
-    atomic::{AtomicU32, Ordering},
+use std::{
+    sync::{
+        Arc,
+        atomic::{AtomicU32, Ordering},
+    },
+    time::{Duration, Instant},
 };
 
 use eframe::{egui, egui_wgpu};
@@ -9,10 +12,91 @@ use wgpu::util::DeviceExt;
 pub use crate::geometry::Scene;
 use crate::geometry::Uniform;
 
+pub(crate) const FRAME_INTERVAL: Duration = Duration::from_millis(33);
+
+fn preview_size(size: egui::Vec2, pixels_per_point: f32, quality: u32) -> [u32; 2] {
+    let physical = size * pixels_per_point;
+    let limit = match quality {
+        1 => 384.0,
+        2 => 640.0,
+        _ => 960.0,
+    };
+    let scale = (limit / physical.x.max(physical.y)).min(1.0);
+    [
+        (physical.x * scale).round().max(1.0) as u32,
+        (physical.y * scale).round().max(1.0) as u32,
+    ]
+}
+
+struct PreviewTarget {
+    _texture: wgpu::Texture,
+    view: wgpu::TextureView,
+    bindings: wgpu::BindGroup,
+    size: [u32; 2],
+    uniform: Option<Uniform>,
+    rendered_at: Option<Instant>,
+}
+
+impl PreviewTarget {
+    fn new(
+        device: &wgpu::Device,
+        layout: &wgpu::BindGroupLayout,
+        sampler: &wgpu::Sampler,
+        size: [u32; 2],
+    ) -> Self {
+        let texture = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("Cached scene preview"),
+            size: wgpu::Extent3d {
+                width: size[0],
+                height: size[1],
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+            view_formats: &[],
+        });
+        let view = texture.create_view(&Default::default());
+        let bindings = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("Preview texture bindings"),
+            layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::TextureView(&view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::Sampler(sampler),
+                },
+            ],
+        });
+        Self {
+            _texture: texture,
+            view,
+            bindings,
+            size,
+            uniform: None,
+            rendered_at: None,
+        }
+    }
+}
+
+struct PreviewUpdate {
+    rendered: bool,
+    repaint_in: Option<Duration>,
+}
+
 struct GraphicsResources {
     pipeline: wgpu::RenderPipeline,
     buffer: wgpu::Buffer,
     bindings: wgpu::BindGroup,
+    blit: wgpu::RenderPipeline,
+    preview_layout: wgpu::BindGroupLayout,
+    sampler: wgpu::Sampler,
+    preview: Option<PreviewTarget>,
 }
 
 impl GraphicsResources {
@@ -51,7 +135,7 @@ impl GraphicsResources {
             fragment: Some(wgpu::FragmentState {
                 module: &shader,
                 entry_point: Some("fragment"),
-                targets: &[Some(format.into())],
+                targets: &[Some(wgpu::TextureFormat::Rgba8Unorm.into())],
                 compilation_options: Default::default(),
             }),
             primitive: Default::default(),
@@ -77,16 +161,159 @@ impl GraphicsResources {
                 resource: buffer.as_entire_binding(),
             }],
         });
+        let preview_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("Preview texture layout"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+            ],
+        });
+        let preview_pipeline_layout =
+            device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("Preview pipeline layout"),
+                bind_group_layouts: &[&preview_layout],
+                push_constant_ranges: &[],
+            });
+        let preview_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("Preview blit"),
+            source: wgpu::ShaderSource::Wgsl(include_str!("preview.wgsl").into()),
+        });
+        let blit = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("Preview blit pipeline"),
+            layout: Some(&preview_pipeline_layout),
+            vertex: wgpu::VertexState {
+                module: &preview_shader,
+                entry_point: Some("vertex"),
+                buffers: &[],
+                compilation_options: Default::default(),
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &preview_shader,
+                entry_point: Some("fragment"),
+                targets: &[Some(format.into())],
+                compilation_options: Default::default(),
+            }),
+            primitive: Default::default(),
+            depth_stencil: None,
+            multisample: Default::default(),
+            multiview: None,
+            cache: None,
+        });
+        let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("Preview sampler"),
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            ..Default::default()
+        });
         Self {
             pipeline,
             buffer,
             bindings,
+            blit,
+            preview_layout,
+            sampler,
+            preview: None,
         }
     }
 
     fn draw(&self, pass: &mut wgpu::RenderPass<'_>) {
         pass.set_pipeline(&self.pipeline);
         pass.set_bind_group(0, &self.bindings, &[]);
+        pass.draw(0..3, 0..1);
+    }
+
+    fn update_preview(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        encoder: &mut wgpu::CommandEncoder,
+        uniform: Uniform,
+        size: [u32; 2],
+        now: Instant,
+    ) -> PreviewUpdate {
+        if self
+            .preview
+            .as_ref()
+            .is_none_or(|preview| preview.size != size)
+        {
+            self.preview = Some(PreviewTarget::new(
+                device,
+                &self.preview_layout,
+                &self.sampler,
+                size,
+            ));
+        }
+        let preview = self.preview.as_ref().expect("Preview target is allocated");
+        let dirty = preview
+            .uniform
+            .as_ref()
+            .is_none_or(|previous| bytemuck::bytes_of(previous) != bytemuck::bytes_of(&uniform));
+        let visibility_changed = preview
+            .uniform
+            .as_ref()
+            .is_none_or(|previous| previous.settings[3] != uniform.settings[3]);
+        let remaining = preview.rendered_at.map_or(Duration::ZERO, |previous| {
+            FRAME_INTERVAL.saturating_sub(now.duration_since(previous))
+        });
+        if !dirty {
+            return PreviewUpdate {
+                rendered: false,
+                repaint_in: None,
+            };
+        }
+        if !visibility_changed && !remaining.is_zero() {
+            return PreviewUpdate {
+                rendered: false,
+                repaint_in: Some(remaining),
+            };
+        }
+        queue.write_buffer(&self.buffer, 0, bytemuck::bytes_of(&uniform));
+        {
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("Cached scene render"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &preview.view,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                ..Default::default()
+            });
+            self.draw(&mut pass);
+        }
+        let preview = self.preview.as_mut().expect("Preview target is allocated");
+        preview.uniform = Some(uniform);
+        preview.rendered_at = Some(now);
+        PreviewUpdate {
+            rendered: true,
+            repaint_in: None,
+        }
+    }
+
+    fn paint_preview(&self, pass: &mut wgpu::RenderPass<'_>) {
+        let preview = self
+            .preview
+            .as_ref()
+            .expect("Preview is prepared before painting");
+        pass.set_pipeline(&self.blit);
+        pass.set_bind_group(0, &preview.bindings, &[]);
         pass.draw(0..3, 0..1);
     }
 }
@@ -103,22 +330,37 @@ pub fn initialize(cc: &eframe::CreationContext<'_>) -> Result<(), String> {
 
 struct SceneCallback {
     uniform: Uniform,
+    size: [u32; 2],
+    ctx: egui::Context,
     rendered_frames: Arc<AtomicU32>,
 }
 
 impl egui_wgpu::CallbackTrait for SceneCallback {
     fn prepare(
         &self,
-        _device: &wgpu::Device,
+        device: &wgpu::Device,
         queue: &wgpu::Queue,
         _screen: &egui_wgpu::ScreenDescriptor,
-        _encoder: &mut wgpu::CommandEncoder,
+        encoder: &mut wgpu::CommandEncoder,
         resources: &mut egui_wgpu::CallbackResources,
     ) -> Vec<wgpu::CommandBuffer> {
         let scene = resources
-            .get::<GraphicsResources>()
+            .get_mut::<GraphicsResources>()
             .expect("Graphics resources are installed before the first frame");
-        queue.write_buffer(&scene.buffer, 0, bytemuck::bytes_of(&self.uniform));
+        let update = scene.update_preview(
+            device,
+            queue,
+            encoder,
+            self.uniform,
+            self.size,
+            Instant::now(),
+        );
+        if update.rendered {
+            self.rendered_frames.fetch_add(1, Ordering::Relaxed);
+        }
+        if let Some(delay) = update.repaint_in {
+            self.ctx.request_repaint_after(delay);
+        }
         Vec::new()
     }
 
@@ -131,8 +373,7 @@ impl egui_wgpu::CallbackTrait for SceneCallback {
         resources
             .get::<GraphicsResources>()
             .expect("Graphics resources are installed before the first frame")
-            .draw(pass);
-        self.rendered_frames.fetch_add(1, Ordering::Relaxed);
+            .paint_preview(pass);
     }
 }
 
@@ -147,7 +388,9 @@ pub fn show(
     ui.painter().add(egui_wgpu::Callback::new_paint_callback(
         rect,
         SceneCallback {
-            uniform: scene.uniform(time, size.x / size.y)?,
+            uniform: scene.uniform(if scene.visible { time } else { 0.0 }, size.x / size.y)?,
+            size: preview_size(size, ui.ctx().pixels_per_point(), scene.camera.quality),
+            ctx: ui.ctx().clone(),
             rendered_frames,
         },
     ));
@@ -158,33 +401,114 @@ pub fn show(
 mod tests {
     use super::*;
 
+    async fn native_device() -> (wgpu::Device, wgpu::Queue) {
+        let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor {
+            backends: wgpu::Backends::PRIMARY,
+            ..Default::default()
+        });
+        let adapter = instance
+            .request_adapter(&wgpu::RequestAdapterOptions::default())
+            .await
+            .expect("A native GPU adapter is required for this test");
+        adapter
+            .request_device(&wgpu::DeviceDescriptor::default())
+            .await
+            .unwrap()
+    }
+
+    fn target(device: &wgpu::Device, size: u32) -> wgpu::Texture {
+        device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("Graphics test target"),
+            size: wgpu::Extent3d {
+                width: size,
+                height: size,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        })
+    }
+
+    fn read_buffer(
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        encoder: wgpu::CommandEncoder,
+        buffer: &wgpu::Buffer,
+    ) -> Vec<u8> {
+        queue.submit([encoder.finish()]);
+        let slice = buffer.slice(..);
+        let (tx, rx) = std::sync::mpsc::channel();
+        slice.map_async(wgpu::MapMode::Read, move |result| tx.send(result).unwrap());
+        device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+        rx.recv().unwrap().unwrap();
+        let data = slice.get_mapped_range().to_vec();
+        buffer.unmap();
+        data
+    }
+
+    fn read_pixels(
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        mut encoder: wgpu::CommandEncoder,
+        texture: &wgpu::Texture,
+    ) -> Vec<u8> {
+        let row = texture.width() * 4;
+        let padded = row.div_ceil(256) * 256;
+        let buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("Graphics test readback"),
+            size: u64::from(padded) * u64::from(texture.height()),
+            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        encoder.copy_texture_to_buffer(
+            texture.as_image_copy(),
+            wgpu::TexelCopyBufferInfo {
+                buffer: &buffer,
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(padded),
+                    rows_per_image: Some(texture.height()),
+                },
+            },
+            texture.size(),
+        );
+        read_buffer(device, queue, encoder, &buffer)
+            .chunks_exact(padded as usize)
+            .flat_map(|line| line[..row as usize].iter().copied())
+            .collect()
+    }
+
     #[test]
     fn ray_marching_shader_is_valid_wgsl() {
-        let module = naga::front::wgsl::parse_str(include_str!("scene.wgsl")).unwrap();
-        naga::valid::Validator::new(
-            naga::valid::ValidationFlags::all(),
-            naga::valid::Capabilities::all(),
-        )
-        .validate(&module)
-        .unwrap();
+        for source in [include_str!("scene.wgsl"), include_str!("preview.wgsl")] {
+            let module = naga::front::wgsl::parse_str(source).unwrap();
+            naga::valid::Validator::new(
+                naga::valid::ValidationFlags::all(),
+                naga::valid::Capabilities::all(),
+            )
+            .validate(&module)
+            .unwrap();
+        }
+    }
+
+    #[test]
+    fn preview_resolution_is_bounded_at_high_dpi_and_preserves_aspect() {
+        assert_eq!(preview_size(egui::vec2(1000.0, 500.0), 2.0, 1), [384, 192]);
+        assert_eq!(preview_size(egui::vec2(1000.0, 500.0), 2.0, 2), [640, 320]);
+        assert_eq!(preview_size(egui::vec2(500.0, 1000.0), 2.0, 3), [480, 960]);
+        assert_eq!(preview_size(egui::vec2(100.0, 50.0), 1.0, 2), [100, 50]);
+        assert_eq!(preview_size(egui::vec2(1.0, 10000.0), 2.0, 2), [1, 640]);
     }
 
     #[test]
     #[ignore = "requires a working native GPU"]
     fn native_gpu_renders_a_sphere_and_csg_difference() {
         pollster::block_on(async {
-            let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor {
-                backends: wgpu::Backends::PRIMARY,
-                ..Default::default()
-            });
-            let adapter = instance
-                .request_adapter(&wgpu::RequestAdapterOptions::default())
-                .await
-                .expect("A native GPU adapter is required for this test");
-            let (device, queue) = adapter
-                .request_device(&wgpu::DeviceDescriptor::default())
-                .await
-                .unwrap();
+            let (device, queue) = native_device().await;
             let resources = GraphicsResources::new(&device, wgpu::TextureFormat::Rgba8Unorm);
             let mut scene = Scene::default();
             scene.visible = true;
@@ -194,33 +518,20 @@ mod tests {
                 .unwrap()
                 .scene
                 .unwrap();
+            let stacked = crate::scripting::Runtime::new()
+                .unwrap()
+                .evaluate("var leaf=Sphere();var tree=leaf;for(var i=0;i<16;i++)tree=Union(leaf,tree);tree.render();")
+                .unwrap()
+                .scene
+                .unwrap();
             let mut sphere_blue = 0;
-            for (scene, hole) in [(scene, false), (carved, true)] {
+            for (scene, hole) in [(scene, false), (carved, true), (stacked, false)] {
                 queue.write_buffer(
                     &resources.buffer,
                     0,
                     bytemuck::bytes_of(&scene.uniform(0.0, 1.0).unwrap()),
                 );
-                let texture = device.create_texture(&wgpu::TextureDescriptor {
-                    label: Some("Ray marcher test target"),
-                    size: wgpu::Extent3d {
-                        width: 64,
-                        height: 64,
-                        depth_or_array_layers: 1,
-                    },
-                    mip_level_count: 1,
-                    sample_count: 1,
-                    dimension: wgpu::TextureDimension::D2,
-                    format: wgpu::TextureFormat::Rgba8Unorm,
-                    usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
-                    view_formats: &[],
-                });
-                let output = device.create_buffer(&wgpu::BufferDescriptor {
-                    label: Some("Ray marcher readback"),
-                    size: 64 * 256,
-                    usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
-                    mapped_at_creation: false,
-                });
+                let texture = target(&device, 64);
                 let view = texture.create_view(&Default::default());
                 let mut encoder = device.create_command_encoder(&Default::default());
                 {
@@ -239,25 +550,7 @@ mod tests {
                     });
                     resources.draw(&mut pass);
                 }
-                encoder.copy_texture_to_buffer(
-                    texture.as_image_copy(),
-                    wgpu::TexelCopyBufferInfo {
-                        buffer: &output,
-                        layout: wgpu::TexelCopyBufferLayout {
-                            offset: 0,
-                            bytes_per_row: Some(256),
-                            rows_per_image: Some(64),
-                        },
-                    },
-                    texture.size(),
-                );
-                queue.submit([encoder.finish()]);
-                let slice = output.slice(..);
-                let (tx, rx) = std::sync::mpsc::channel();
-                slice.map_async(wgpu::MapMode::Read, move |result| tx.send(result).unwrap());
-                device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
-                rx.recv().unwrap().unwrap();
-                let pixels = slice.get_mapped_range();
+                let pixels = read_pixels(&device, &queue, encoder, &texture);
                 let center = &pixels[32 * 256 + 32 * 4..32 * 256 + 32 * 4 + 4];
                 if hole {
                     assert!(
@@ -273,8 +566,244 @@ mod tests {
                     assert_ne!(center, &pixels[..4]);
                     sphere_blue = center[2];
                 }
-                drop(pixels);
-                output.unmap();
+            }
+        });
+    }
+
+    #[test]
+    #[ignore = "requires a working native GPU"]
+    fn native_gpu_preview_caches_limits_cadence_and_blits_without_flipping() {
+        pollster::block_on(async {
+            let (device, queue) = native_device().await;
+            let mut resources = GraphicsResources::new(&device, wgpu::TextureFormat::Rgba8Unorm);
+            let mut scene = Scene::default();
+            scene.visible = true;
+            let mut uniform = scene.uniform(0.0, 1.0).unwrap();
+            let now = Instant::now();
+            let mut update = |uniform, size, time| {
+                let mut encoder = device.create_command_encoder(&Default::default());
+                let result =
+                    resources.update_preview(&device, &queue, &mut encoder, uniform, size, time);
+                queue.submit([encoder.finish()]);
+                device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+                result
+            };
+            assert!(update(uniform, [64, 64], now).rendered);
+            assert!(!update(uniform, [64, 64], now + FRAME_INTERVAL).rendered);
+            uniform.settings[2] = 1.0;
+            let delayed = update(uniform, [64, 64], now + Duration::from_millis(5));
+            assert!(!delayed.rendered);
+            assert_eq!(delayed.repaint_in, Some(Duration::from_millis(28)));
+            uniform.settings[2] = 2.0;
+            assert!(update(uniform, [64, 64], now + FRAME_INTERVAL).rendered);
+            uniform.settings[3] = 0.0;
+            assert!(update(uniform, [64, 64], now + Duration::from_millis(34)).rendered);
+            assert!(update(uniform, [128, 128], now + Duration::from_millis(35)).rendered);
+            assert!(!update(uniform, [128, 128], now + FRAME_INTERVAL * 2).rendered);
+            assert_eq!(
+                resources
+                    .preview
+                    .as_ref()
+                    .unwrap()
+                    .uniform
+                    .unwrap()
+                    .settings[2],
+                2.0
+            );
+            let texture = target(&device, 64);
+            let view = texture.create_view(&Default::default());
+            let mut encoder = device.create_command_encoder(&Default::default());
+            {
+                let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("Cached preview blit test"),
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view: &view,
+                        depth_slice: None,
+                        resolve_target: None,
+                        ops: wgpu::Operations {
+                            load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                            store: wgpu::StoreOp::Store,
+                        },
+                    })],
+                    ..Default::default()
+                });
+                resources.paint_preview(&mut pass);
+            }
+            let pixels = read_pixels(&device, &queue, encoder, &texture);
+            assert!(
+                pixels[2] > pixels[(63 * 64) * 4 + 2],
+                "Background must stay brighter at the top"
+            );
+            assert!(
+                pixels
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .all(|pixel| pixel[3] == 255)
+            );
+
+            for script in [
+                "Sphere(.9).render();",
+                include_str!("../examples/graphics.js"),
+            ] {
+                let program = crate::scripting::Runtime::new()
+                    .unwrap()
+                    .evaluate(script)
+                    .unwrap();
+                let mut world = crate::geometry::World::default();
+                for command in program.graphics {
+                    world.apply(command, 0.0).unwrap();
+                }
+                queue.write_buffer(
+                    &resources.buffer,
+                    0,
+                    bytemuck::bytes_of(&world.scene.uniform(2.0, 1.0).unwrap()),
+                );
+                let texture = target(&device, 1024);
+                let view = texture.create_view(&Default::default());
+                let mut times = Vec::new();
+                for iteration in 0..12 {
+                    let start = Instant::now();
+                    let mut encoder = device.create_command_encoder(&Default::default());
+                    {
+                        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                            label: Some("Optimized shader timing"),
+                            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                                view: &view,
+                                depth_slice: None,
+                                resolve_target: None,
+                                ops: wgpu::Operations {
+                                    load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                                    store: wgpu::StoreOp::Store,
+                                },
+                            })],
+                            ..Default::default()
+                        });
+                        resources.draw(&mut pass);
+                    }
+                    queue.submit([encoder.finish()]);
+                    device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+                    if iteration >= 3 {
+                        times.push(start.elapsed());
+                    }
+                }
+                times.sort();
+                eprintln!(
+                    "Optimized 1024x1024 {}: median {:.3} ms submit-and-wait",
+                    if script.starts_with("Sphere") {
+                        "sphere"
+                    } else {
+                        "CSG"
+                    },
+                    times[times.len() / 2].as_secs_f64() * 1000.0
+                );
+            }
+        });
+    }
+
+    #[test]
+    #[ignore = "requires a working native GPU"]
+    fn native_gpu_distance_evaluator_matches_material_evaluator() {
+        pollster::block_on(async {
+            let (device, queue) = native_device().await;
+            let source = format!(
+                "{}\n{}",
+                include_str!("scene.wgsl"),
+                r#"
+struct Distances { values:array<vec2<f32>,64>, }
+@group(1) @binding(0) var<storage,read_write> distances:Distances;
+@compute @workgroup_size(64)
+fn compare(@builtin(global_invocation_id) id:vec3<u32>) {
+    let point=vec3<f32>(f32(id.x%4u)-1.5,f32((id.x/4u)%4u)-1.5,f32(id.x/16u)-1.5)*0.8;
+    distances.values[id.x]=vec2<f32>(distance_only(point),surface(point).distance);
+}
+"#
+            );
+            let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                label: Some("Distance evaluator regression"),
+                source: wgpu::ShaderSource::Wgsl(source.into()),
+            });
+            let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                label: None,
+                layout: None,
+                module: &shader,
+                entry_point: Some("compare"),
+                compilation_options: Default::default(),
+                cache: None,
+            });
+            let uniform = device.create_buffer(&wgpu::BufferDescriptor {
+                label: None,
+                size: std::mem::size_of::<Uniform>() as u64,
+                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            let output = device.create_buffer(&wgpu::BufferDescriptor {
+                label: None,
+                size: 512,
+                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+                mapped_at_creation: false,
+            });
+            let read = device.create_buffer(&wgpu::BufferDescriptor {
+                label: None,
+                size: 512,
+                usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            let scene_bindings = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: None,
+                layout: &pipeline.get_bind_group_layout(0),
+                entries: &[wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: uniform.as_entire_binding(),
+                }],
+            });
+            let output_bindings = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: None,
+                layout: &pipeline.get_bind_group_layout(1),
+                entries: &[wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: output.as_entire_binding(),
+                }],
+            });
+            for script in [
+                "Sphere(.9).render();",
+                "Box(.5,.7,.9).rotate(30,0,1,0).render();",
+                "Torus(.7,.18).translate(.3,0,0).render();",
+                "Union(Sphere(.7),Box(.6)).scale(.8).render();",
+                "Difference(Box(.8),Sphere(.9)).render();",
+                "Intersection(Box(.8),Sphere(.9)).render();",
+                "SmoothUnion(Sphere(.7).translate(-.5,0,0),Torus(.7,.18),.3).scale(.8).render();",
+                "var leaf=Sphere();var tree=leaf;for(var i=0;i<16;i++)tree=Union(leaf,tree);tree.render();",
+            ] {
+                let scene = crate::scripting::Runtime::new()
+                    .unwrap()
+                    .evaluate(script)
+                    .unwrap()
+                    .scene
+                    .unwrap();
+                queue.write_buffer(
+                    &uniform,
+                    0,
+                    bytemuck::bytes_of(&scene.uniform(0.0, 1.0).unwrap()),
+                );
+                let mut encoder = device.create_command_encoder(&Default::default());
+                {
+                    let mut pass = encoder.begin_compute_pass(&Default::default());
+                    pass.set_pipeline(&pipeline);
+                    pass.set_bind_group(0, &scene_bindings, &[]);
+                    pass.set_bind_group(1, &output_bindings, &[]);
+                    pass.dispatch_workgroups(1, 1, 1);
+                }
+                encoder.copy_buffer_to_buffer(&output, 0, &read, 0, 512);
+                let data = read_buffer(&device, &queue, encoder, &read);
+                for pair in data.as_chunks::<8>().0 {
+                    let distance = f32::from_le_bytes(pair[..4].try_into().unwrap());
+                    let material_distance = f32::from_le_bytes(pair[4..].try_into().unwrap());
+                    assert!(
+                        (distance - material_distance).abs() < 1e-6,
+                        "Distance/material mismatch for {script}: {distance} vs {material_distance}"
+                    );
+                }
             }
         });
     }

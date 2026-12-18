@@ -4,6 +4,8 @@ pub mod editor;
 pub mod engine;
 pub mod geometry;
 pub mod graphics;
+pub mod help;
+pub mod highlighting;
 pub mod music;
 pub mod patterns;
 pub mod scripting;

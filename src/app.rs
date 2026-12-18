@@ -16,6 +16,8 @@ use crate::{
     editor,
     geometry::World,
     graphics,
+    help::HelpViewer,
+    highlighting::BackgroundHighlighter,
     worker::{ClockSnapshot, Completion, Worker},
 };
 
@@ -46,6 +48,8 @@ pub struct App {
     last_frame: Instant,
     has_onframe: bool,
     completing: bool,
+    help: HelpViewer,
+    highlighter: BackgroundHighlighter,
     jump: Option<usize>,
     selection_line: usize,
     rendered_frames: Arc<AtomicU32>,
@@ -80,6 +84,8 @@ impl App {
             last_frame: Instant::now(),
             has_onframe: false,
             completing: false,
+            help: HelpViewer::default(),
+            highlighter: BackgroundHighlighter::new(cc.egui_ctx.clone())?,
             jump: None,
             selection_line: 1,
             rendered_frames,
@@ -280,6 +286,7 @@ impl App {
 
 impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.highlighter.poll();
         if let Some(audio) = &mut self.audio {
             audio.maintain();
         }
@@ -313,9 +320,15 @@ impl eframe::App for App {
         if let Err(error) = self.world.tick(clock.position, clock.seconds) {
             self.failed(error);
         }
-        let shortcut =
-            ctx.input_mut(|input| input.consume_key(egui::Modifiers::COMMAND, egui::Key::Enter));
-        if ctx.input_mut(|input| input.consume_key(egui::Modifiers::CTRL, egui::Key::Space)) {
+        if self.help.handle_shortcut(ctx) {
+            self.completing = false;
+        }
+        let help_search_focused = self.help.search_has_focus(ctx);
+        let shortcut = !help_search_focused
+            && ctx.input_mut(|input| input.consume_key(egui::Modifiers::COMMAND, egui::Key::Enter));
+        if !help_search_focused
+            && ctx.input_mut(|input| input.consume_key(egui::Modifiers::CTRL, egui::Key::Space))
+        {
             self.completing = true;
         }
         if ctx.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
@@ -372,6 +385,10 @@ impl eframe::App for App {
                 ));
                 if !ready {
                     ui.spinner();
+                }
+                if ui.button("Help (F1)").clicked() {
+                    self.completing = false;
+                    self.help.open(ctx);
                 }
             });
             ui.horizontal(|ui| {
@@ -461,17 +478,16 @@ impl eframe::App for App {
             .min_width(260.0)
             .show(ctx, |ui| {
                 ui.strong("JavaScript / Gibber 2.1.0 compatibility baseline");
+                if let Some(status) = self.highlighter.status() {
+                    ui.label(status);
+                }
                 let theme =
                     egui_extras::syntax_highlighting::CodeTheme::from_memory(ctx, ui.style());
                 let style = ui.style().clone();
                 let mut layouter = |ui: &egui::Ui, buffer: &dyn egui::TextBuffer, width: f32| {
-                    let mut job = egui_extras::syntax_highlighting::highlight(
-                        ui.ctx(),
-                        &style,
-                        &theme,
-                        buffer.as_str(),
-                        "js",
-                    );
+                    let mut job = self
+                        .highlighter
+                        .layout(style.clone(), &theme, buffer.as_str());
                     job.wrap.max_width = width;
                     ui.fonts_mut(|fonts| fonts.layout_job(job))
                 };
@@ -484,7 +500,7 @@ impl eframe::App for App {
                         .desired_rows(34)
                         .show(ui);
                     let cursor = output.cursor_range.map_or(0, |range| range.primary.index);
-                    if let Some(range) = output.cursor_range {
+                    if shortcut && let Some(range) = output.cursor_range {
                         let [start, end] = range.sorted_cursors();
                         if start.index != end.index {
                             selection_line = self
@@ -551,6 +567,7 @@ impl eframe::App for App {
                 self.failed(error);
             }
         });
+        self.help.show(ctx);
         let clock = self.clock();
         if run_all || shortcut {
             self.selection_line = if run_all { 1 } else { selection_line };
@@ -563,7 +580,7 @@ impl eframe::App for App {
         } else if ready
             && self.has_onframe
             && clock.running
-            && self.last_frame.elapsed() >= Duration::from_millis(33)
+            && self.last_frame.elapsed() >= graphics::FRAME_INTERVAL
         {
             self.last_frame = Instant::now();
             let base = self.base_dir();
@@ -576,6 +593,7 @@ impl eframe::App for App {
         if self.smoke_test {
             if ready && !self.smoke_submitted {
                 self.smoke_submitted = true;
+                self.help.open(ctx);
                 self.submit("var smokeSynth=Synth({gain:0});smokeSynth.note.seq([0,2,4],1/8);console.log('script worker ready');Difference(Sphere(0.9),Box(0.3,0.3,2)).render();".into());
             }
             if self.started.elapsed() > Duration::from_secs(10) {
@@ -589,7 +607,24 @@ impl eframe::App for App {
                 ctx.send_viewport_cmd(egui::ViewportCommand::Close);
             }
         }
-        ctx.request_repaint_after(Duration::from_millis(16));
+        let polling = self
+            .worker
+            .as_ref()
+            .is_some_and(|worker| !worker.ready() || worker.busy());
+        if polling {
+            ctx.request_repaint_after(Duration::from_millis(16));
+        } else if clock.running {
+            let mut delay = if self.world.scene.visible {
+                graphics::FRAME_INTERVAL
+            } else {
+                Duration::from_millis(250)
+            };
+            if self.has_onframe {
+                delay =
+                    delay.min(graphics::FRAME_INTERVAL.saturating_sub(self.last_frame.elapsed()));
+            }
+            ctx.request_repaint_after(delay);
+        }
     }
     fn save(&mut self, storage: &mut dyn eframe::Storage) {
         if self.smoke_test {

@@ -5,8 +5,13 @@ var __ribberSynths = Array(16).fill(null);
 var __ribberEffects = Array(8).fill(null);
 var __ribberShapeId = 0;
 var __ribberRoot = null;
+var __ribberPendingScene = null;
 var onframe = null;
 
+function __ribberBegin() {
+  __ribberCommands = [];
+  __ribberPendingScene = null;
+}
 function __ribberNumber(value, name, min, max) {
   if (typeof value !== "number" || !Number.isFinite(value) || value < min || value > max) {
     throw new RangeError(name + " must be a finite number in [" + min + ", " + max + "]");
@@ -328,6 +333,15 @@ function Material(name="plastic",color) {
 }
 function __ribberCommitScene() {
   if (!__ribberRoot) return;
+  if (__ribberPendingScene && __ribberPendingScene.root !== __ribberRoot) __ribberFlushScene();
+  if (!__ribberPendingScene) {
+    __ribberPendingScene = {root:__ribberRoot,index:__ribberCommands.length};
+    __ribberCommands.push(null);
+  }
+}
+function __ribberFlushScene() {
+  if (!__ribberPendingScene) return;
+  const pending=__ribberPendingScene;
   const nodes=[];
   const visited=new Set();
   function visit(shape) {
@@ -338,8 +352,9 @@ function __ribberCommitScene() {
     nodes.push({...shape.__node,position:shape.__node.position.slice(),rotation:shape.__node.rotation.slice(),
       parameters:shape.__node.parameters.slice(),color:shape.__node.color.slice(),children:shape.__children.map(child=>child.__node.id)});
   }
-  visit(__ribberRoot);
-  __ribberCommands.push({op:"scene",root:__ribberRoot.__node.id,nodes});
+  visit(pending.root);
+  __ribberCommands[pending.index]={op:"scene",root:pending.root.__node.id,nodes};
+  __ribberPendingScene=null;
 }
 function __ribberShape(kind,parameters,children=[]) {
   const node={id:__ribberShapeId++,kind,parameters,position:[0,0,0],rotation:[0,0,0,1],scale:1,
@@ -416,6 +431,7 @@ Object.defineProperty(Graphics,"quality",{get:()=>["low","med","high"][__ribberC
 
 var Gibber={
   clear(){
+    __ribberFlushScene();
     __ribberSynths.forEach(synth=>{if(synth)synth.__retire();});
     __ribberEffects.forEach(effect=>{if(effect)effect.__retire();});
     __ribberSynths.fill(null);__ribberEffects.fill(null);

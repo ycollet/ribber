@@ -50,9 +50,16 @@ The binary includes the JavaScript bootstrap and the example menu.
 - **Run** evaluates the whole editor. **Ctrl/Cmd+Enter** evaluates selected text,
   or the whole editor when nothing is selected.
 - **Ctrl+Space** opens basic API completion. **Escape** dismisses it.
+- **F1** or **Help (F1)** opens the offline help viewer and focuses its search bar.
+  Search matches topic titles and contents; choose a matching topic to read it.
+  Documentation renders as Markdown, including tables, links, lists, emphasis,
+  and syntax-highlighted code blocks. Links to the bundled license, upstream
+  reference, and build workflow open inside the viewer.
 - **Open**, **Save**, and **Save as** import/export local JavaScript. Saving replaces
   the file atomically and preserves existing file permissions.
 - **Examples** loads bundled demonstrations without executing them.
+- Syntax highlighting runs in the background. Text remains editable while colors
+  refresh; obsolete highlighting jobs are replaced by the latest edit.
 - **Pause/Resume** freezes/restarts musical time. **Volume** adjusts stereo output.
 - **Stop** cancels JavaScript immediately and resets the entire live session.
   **Reset** also creates a fresh session. Neither changes editor text.
@@ -161,7 +168,11 @@ glow, red, blue, green, white, and gold.
 Radius/size, `position.x/y/z`, and Y-axis `rotation` support native property
 sequencing and LFOs. Camera control uses `Graphics.camera.pos.x/y/z`,
 `.lookAt(x,y,z)`, `.fov`, and `Graphics.fog`.
-`Graphics.quality` accepts `low`, `med`, or `high` (48/96/192 marching steps).
+`Graphics.quality` accepts `low`, `med`, or `high` (48/96/192 marching steps,
+with preview edges capped at 384/640/960 physical pixels respectively).
+The preview preserves aspect ratio and is cached between updates, rendering at
+most approximately 30 times per second except when resized or shown/hidden.
+Editor input redraws the cached image rather than rerunning the ray marcher.
 
 `onframe = t => shape.rotate(t * 30, 0, 1, 0)` runs in the JavaScript worker
 approximately 30 times per second. `t` is native transport seconds, not browser
@@ -188,6 +199,9 @@ Rust handles the egui desktop UI, CPAL audio, fixed-capacity DSP/scheduling, and
 wgpu CSG ray marching. Boa runs JavaScript in a separate Ribber subprocess using
 a bounded JSON protocol. A background reader validates commands and loads WAV
 data. The UI never waits for JavaScript execution.
+Scene mutations targeting the same rendered root are combined into one snapshot
+per evaluation or callback, preserving root changes and `Gibber.clear()` ordering.
+Idle UI refresh is reduced; paused, unchanged previews are reused.
 
 Execution has a two-second deadline checked by worker polling; Stop kills and
 reaps the subprocess. Audio reset uses a generation counter, bypassing a full

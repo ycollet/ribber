@@ -109,3 +109,60 @@ fn camera_updates_are_validated_as_a_complete_batch() {
             .is_err()
     );
 }
+
+#[test]
+fn repeated_shape_mutations_emit_one_final_scene_per_evaluation_and_frame() {
+    let mut runtime = Runtime::new().unwrap();
+    let program = runtime
+        .evaluate("var s=Sphere().render();for(var i=0;i<80;i++){s.translate(i/10,0,0);s.rotate(i);}onframe=t=>{s.translate(t,0,0);s.rotate(t*30);s.color(.3,.7,1);};")
+        .unwrap();
+    assert_eq!(program.graphics.len(), 1);
+    assert!((program.scene.unwrap().position[0] - 7.9).abs() < 1e-6);
+    let (commands, has_onframe) = runtime.frame(2.0, 1.0, 120.0, 0.8, true).unwrap();
+    let program =
+        ribber::scripting::Program::from_commands(commands, std::path::Path::new("."), has_onframe)
+            .unwrap();
+    assert_eq!(program.graphics.len(), 1);
+    assert_eq!(program.scene.unwrap().position, [2.0, 0.0, 0.0]);
+}
+
+#[test]
+fn scene_coalescing_preserves_root_changes_clear_and_property_controls() {
+    use ribber::geometry::{GraphicsCommand, World};
+    let mut runtime = Runtime::new().unwrap();
+    let program = runtime.evaluate("var s=Sphere().render();s.translate(1,0,0);var b=Box().render();b.translate(2,0,0);Gibber.clear();var t=Torus().render();t.translate(3,0,0);t.position.x.seq([4,5],1/4);").unwrap();
+    assert_eq!(program.graphics.len(), 5);
+    assert!(matches!(program.graphics[2], GraphicsCommand::Clear));
+    let positions: Vec<_> = program
+        .graphics
+        .iter()
+        .filter_map(|command| {
+            if let GraphicsCommand::Scene(scene) = command {
+                Some(scene.position[0])
+            } else {
+                None
+            }
+        })
+        .collect();
+    assert_eq!(positions, [1.0, 2.0, 3.0]);
+    let mut world = World::default();
+    for command in program.graphics {
+        world.apply(command, 0.0).unwrap();
+    }
+    world.tick(0.0, 0.0).unwrap();
+    assert_eq!(world.scene.position[0], 4.0);
+    world.tick(0.25, 0.5).unwrap();
+    assert_eq!(world.scene.position[0], 5.0);
+}
+
+#[test]
+fn csg_depth_limit_bounds_the_gpu_evaluation_stack() {
+    let mut runtime = Runtime::new().unwrap();
+    let scene = runtime.evaluate("var leaf=Sphere();var tree=leaf;for(var i=0;i<16;i++)tree=Union(leaf,tree);tree.render();").unwrap().scene.unwrap();
+    assert_eq!(scene.uniform(0.0, 1.0).unwrap().settings[0], 33.0);
+    assert!(
+        runtime
+            .evaluate("tree=Union(leaf,tree);tree.render();")
+            .is_err()
+    );
+}
