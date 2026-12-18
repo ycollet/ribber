@@ -51,7 +51,7 @@ def copy_notices(destination, metadata, licenses):
     for name in ("LICENSE", "README.md"):
         shutil.copy2(ROOT / name, destination)
     shutil.copy2(licenses, destination / "THIRD_PARTY_LICENSES.html")
-    for name in ("examples", "compatibility"):
+    for name in ("examples", "compatibility", "assets"):
         shutil.copytree(ROOT / name, destination / name)
     fonts = [p for p in metadata["packages"] if p["name"] == "epaint_default_fonts"]
     if not fonts:
@@ -111,11 +111,13 @@ def package(args):
             shutil.copy2(binary, contents / "MacOS" / "ribber")
             resources = contents / "Resources"
             shutil.copytree(portable, resources, ignore=shutil.ignore_patterns("ribber"))
+            shutil.copy2(ROOT / "assets/ribber.icns", resources)
             with (contents / "Info.plist").open("wb") as file:
                 plistlib.dump({
                     "CFBundleName": "Ribber", "CFBundleDisplayName": "Ribber",
                     "CFBundleIdentifier": "org.ribber.app",
                     "CFBundleExecutable": "ribber", "CFBundlePackageType": "APPL",
+                    "CFBundleIconFile": "ribber.icns",
                     "CFBundleShortVersionString": version, "CFBundleVersion": version,
                     "NSHighResolutionCapable": True,
                 }, file)
@@ -141,6 +143,11 @@ def package(args):
             share = deb / "usr/share"
             (share / "applications").mkdir(parents=True)
             shutil.copy2(ROOT / "packaging/ribber.desktop", share / "applications")
+            icons = share / "icons/hicolor"
+            (icons / "512x512/apps").mkdir(parents=True)
+            (icons / "scalable/apps").mkdir(parents=True)
+            shutil.copy2(ROOT / "assets/ribber-512.png", icons / "512x512/apps/ribber.png")
+            shutil.copy2(ROOT / "assets/ribber.svg", icons / "scalable/apps/ribber.svg")
             shutil.copytree(portable, share / "doc/ribber", ignore=shutil.ignore_patterns("ribber"))
             (deb / "DEBIAN/control").write_text(
                 f"Package: ribber\nVersion: {version}\nArchitecture: {deb_arch}\n"

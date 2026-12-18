@@ -3,6 +3,6 @@ Type=Application
 Name=Ribber
 Comment=Native audiovisual JavaScript live coding
 Exec=ribber
-Icon=multimedia-player
+Icon=ribber
 Terminal=false
 Categories=AudioVideo;Audio;

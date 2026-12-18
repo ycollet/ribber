@@ -1,0 +1,27 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
+  <defs>
+    <linearGradient id="background" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0" stop-color="#24364f"/>
+      <stop offset="1" stop-color="#101827"/>
+    </linearGradient>
+    <radialGradient id="sphere" cx="35%" cy="28%" r="75%">
+      <stop offset="0" stop-color="#ffd779"/>
+      <stop offset=".55" stop-color="#ff9b45"/>
+      <stop offset="1" stop-color="#eb583e"/>
+    </radialGradient>
+    <linearGradient id="brackets" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0" stop-color="#8cf5e4"/>
+      <stop offset="1" stop-color="#39bccc"/>
+    </linearGradient>
+  </defs>
+  <rect x="64" y="64" width="896" height="896" rx="224" fill="url(#background)"/>
+  <circle cx="512" cy="532" r="190" fill="#080e18" opacity=".35"/>
+  <circle cx="512" cy="512" r="186" fill="url(#sphere)"/>
+  <ellipse cx="455" cy="433" rx="88" ry="52" transform="rotate(-25 455 433)" fill="#ffffff" opacity=".12"/>
+  <g fill="none" stroke="url(#brackets)" stroke-width="48" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M248 336 152 512 248 688"/>
+    <path d="M776 336 872 512 776 688"/>
+  </g>
+  <path d="M348 512 H383 L414 438 453 600 492 400 533 620 573 452 612 552 641 512 H676"
+        fill="none" stroke="#fff9ef" stroke-width="32" stroke-linecap="round" stroke-linejoin="round"/>
+</svg>
