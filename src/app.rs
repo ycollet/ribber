@@ -1,0 +1,611 @@
+use std::{
+    collections::VecDeque,
+    path::{Path, PathBuf},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicU32, Ordering},
+    },
+    time::{Duration, Instant},
+};
+
+use eframe::egui;
+use serde::{Deserialize, Serialize};
+
+use crate::{
+    audio::AudioOutput,
+    editor,
+    geometry::World,
+    graphics,
+    worker::{ClockSnapshot, Completion, Worker},
+};
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct Session {
+    source: String,
+    path: String,
+    volume: f64,
+}
+
+struct Message {
+    error: bool,
+    text: String,
+    line: Option<usize>,
+}
+
+pub struct App {
+    worker: Option<Worker>,
+    executable: PathBuf,
+    audio: Option<AudioOutput>,
+    world: World,
+    source: String,
+    file_path: String,
+    volume: f64,
+    messages: VecDeque<Message>,
+    started: Instant,
+    last_frame: Instant,
+    has_onframe: bool,
+    completing: bool,
+    jump: Option<usize>,
+    selection_line: usize,
+    rendered_frames: Arc<AtomicU32>,
+    smoke_test: bool,
+    smoke_failed: Arc<AtomicBool>,
+    smoke_submitted: bool,
+    smoke_applied: Option<u32>,
+}
+
+impl App {
+    pub fn new(
+        cc: &eframe::CreationContext<'_>,
+        source: String,
+        file_path: String,
+        smoke_test: bool,
+        rendered_frames: Arc<AtomicU32>,
+        smoke_failed: Arc<AtomicBool>,
+    ) -> Result<Self, String> {
+        graphics::initialize(cc)?;
+        let executable = std::env::current_exe()
+            .map_err(|error| format!("Cannot locate Ribber executable: {error}"))?;
+        let mut app = Self {
+            worker: Some(Worker::spawn(&executable)?),
+            executable,
+            audio: None,
+            world: World::default(),
+            source,
+            file_path,
+            volume: 0.8,
+            messages: VecDeque::new(),
+            started: Instant::now(),
+            last_frame: Instant::now(),
+            has_onframe: false,
+            completing: false,
+            jump: None,
+            selection_line: 1,
+            rendered_frames,
+            smoke_test,
+            smoke_failed,
+            smoke_submitted: false,
+            smoke_applied: None,
+        };
+        if !smoke_test
+            && app.file_path.is_empty()
+            && let Some(saved) = cc
+                .storage
+                .and_then(|storage| storage.get_string("ribber.session"))
+        {
+            match serde_json::from_str::<Session>(&saved) {
+                Ok(session)
+                    if session.source.len() <= 64 * 1024
+                        && session.volume.is_finite()
+                        && (0.0..=1.0).contains(&session.volume) =>
+                {
+                    app.source = session.source;
+                    app.file_path = session.path;
+                    app.volume = session.volume;
+                    app.log(
+                        false,
+                        "Recovered editor session; audio is not started automatically.",
+                    );
+                }
+                Ok(_) => app.log(true, "Saved session is invalid; opening the bundled demo."),
+                Err(error) => app.log(true, format!("Cannot recover saved session: {error}")),
+            }
+        }
+        match AudioOutput::open() {
+            Ok(audio) => {
+                audio.set_volume(app.volume);
+                app.log(false, format!("Audio ready: {}", audio.description));
+                app.audio = Some(audio);
+            }
+            Err(error) if smoke_test => return Err(error),
+            Err(error) => app.log(true, error),
+        }
+        app.log(
+            false,
+            "Ctrl/Cmd+Enter runs the selection or whole script. Ctrl+Space opens API completion.",
+        );
+        app.log(
+            false,
+            "Stop cancels JavaScript and resets the live session; editor text is preserved.",
+        );
+        Ok(app)
+    }
+    fn log(&mut self, error: bool, text: impl Into<String>) {
+        let text = text.into();
+        if self.smoke_test && error {
+            eprintln!("{text}");
+        }
+        let line = if error {
+            editor::diagnostic_line(&text).map(|line| line + self.selection_line.saturating_sub(1))
+        } else {
+            None
+        };
+        if self.messages.len() == 64 {
+            self.messages.pop_front();
+        }
+        self.messages.push_back(Message { error, text, line });
+    }
+    fn base_dir(&self) -> PathBuf {
+        Path::new(&self.file_path)
+            .parent()
+            .filter(|path| !path.as_os_str().is_empty())
+            .unwrap_or(Path::new("."))
+            .to_path_buf()
+    }
+    fn clock(&self) -> ClockSnapshot {
+        self.audio.as_ref().map_or_else(
+            || {
+                let seconds = self.started.elapsed().as_secs_f64();
+                ClockSnapshot {
+                    seconds,
+                    position: seconds * 0.5,
+                    volume: self.volume,
+                    ..Default::default()
+                }
+            },
+            AudioOutput::clock,
+        )
+    }
+    fn reset(&mut self) {
+        self.started = Instant::now();
+        if let Some(audio) = &mut self.audio {
+            audio.reset();
+        }
+        self.world = World::default();
+        self.has_onframe = false;
+        self.worker = None;
+        match Worker::spawn(&self.executable) {
+            Ok(worker) => self.worker = Some(worker),
+            Err(error) => self.log(true, error),
+        }
+    }
+    fn failed(&mut self, error: String) {
+        self.log(true, error);
+        if self.smoke_test {
+            self.smoke_failed.store(true, Ordering::Relaxed);
+        }
+        self.reset();
+        self.log(
+            true,
+            "Live session reset after failure; no stale script commands will be applied.",
+        );
+    }
+    fn submit(&mut self, source: String) {
+        let base = self.base_dir();
+        let clock = self.clock();
+        let result = self
+            .worker
+            .as_mut()
+            .ok_or_else(|| "JavaScript worker is unavailable".to_string())
+            .and_then(|worker| worker.submit_with_clock(source, base, clock));
+        if let Err(error) = result {
+            self.log(true, error);
+        }
+    }
+    fn completed(&mut self, completion: Completion) {
+        let program = completion.program;
+        let clock = self.clock();
+        let mut staged = self.world.clone();
+        let result = (|| {
+            for command in program.graphics {
+                staged.apply(command, clock.position)?;
+            }
+            staged.tick(clock.position, clock.seconds)?;
+            if self.audio.is_none()
+                && program
+                    .audio
+                    .iter()
+                    .any(|command| !matches!(command, crate::engine::AudioCommand::Clear))
+            {
+                return Err("Audio unavailable; Retry audio before running audio commands".into());
+            }
+            if !program.audio.is_empty() && self.audio.is_some() {
+                self.audio
+                    .as_mut()
+                    .ok_or("Audio unavailable; Retry audio before running audio commands")?
+                    .send(&program.audio)?;
+            }
+            Ok::<(), String>(())
+        })();
+        if let Err(error) = result {
+            self.failed(error);
+            return;
+        }
+        self.world = staged;
+        self.has_onframe = program.has_onframe;
+        for (error, message) in program.logs {
+            self.log(error, message);
+        }
+        if !completion.frame {
+            self.log(
+                false,
+                format!("Applied script ({} audio commands).", program.audio.len()),
+            );
+            if self.smoke_test {
+                self.smoke_applied = Some(self.rendered_frames.load(Ordering::Relaxed));
+            }
+        }
+    }
+    fn open(&mut self, path: PathBuf) {
+        match editor::read_script(&path) {
+            Ok(source) => {
+                self.source = source;
+                self.file_path = path.display().to_string();
+                self.log(false, format!("Opened {}", path.display()));
+            }
+            Err(error) => self.log(true, error),
+        }
+    }
+    fn save_file(&mut self, choose: bool) {
+        let path = if choose || self.file_path.is_empty() {
+            rfd::FileDialog::new()
+                .add_filter("JavaScript", &["js"])
+                .set_file_name("session.js")
+                .save_file()
+        } else {
+            Some(PathBuf::from(&self.file_path))
+        };
+        if let Some(path) = path {
+            match editor::save_script(&path, &self.source) {
+                Ok(()) => {
+                    self.file_path = path.display().to_string();
+                    self.log(false, format!("Saved {}", path.display()));
+                }
+                Err(error) => self.log(true, error),
+            }
+        }
+    }
+}
+
+impl eframe::App for App {
+    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        if let Some(audio) = &mut self.audio {
+            audio.maintain();
+        }
+        let errors: Vec<_> = self
+            .audio
+            .iter()
+            .flat_map(AudioOutput::errors)
+            .map(|error| error.to_string())
+            .collect();
+        if !errors.is_empty() {
+            self.audio = None;
+            self.reset();
+            for error in errors {
+                self.log(
+                    true,
+                    format!("Audio stream failed: {error}. Use Retry audio."),
+                );
+            }
+            if self.smoke_test {
+                self.smoke_failed.store(true, Ordering::Relaxed);
+            }
+        }
+        let result = self.worker.as_mut().map(Worker::poll);
+        match result {
+            Some(Ok(Some(completion))) => self.completed(completion),
+            Some(Err(error)) => self.failed(error),
+            _ => {}
+        }
+        let clock = self.clock();
+        self.volume = clock.volume;
+        if let Err(error) = self.world.tick(clock.position, clock.seconds) {
+            self.failed(error);
+        }
+        let shortcut =
+            ctx.input_mut(|input| input.consume_key(egui::Modifiers::COMMAND, egui::Key::Enter));
+        if ctx.input_mut(|input| input.consume_key(egui::Modifiers::CTRL, egui::Key::Space)) {
+            self.completing = true;
+        }
+        if ctx.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
+            self.completing = false;
+        }
+        let ready = self
+            .worker
+            .as_ref()
+            .is_some_and(|worker| worker.ready() && !worker.busy());
+        let mut run_all = false;
+        let mut selection = None;
+        let mut selection_line = 1;
+        egui::TopBottomPanel::top("toolbar").show(ctx, |ui| {
+            ui.horizontal(|ui| {
+                ui.heading("Ribber");
+                run_all = ui.add_enabled(ready, egui::Button::new("Run")).clicked();
+                if ui.button("Stop").clicked() {
+                    self.reset();
+                    self.log(
+                        false,
+                        "Stopped and cancelled JavaScript; fresh live session.",
+                    );
+                }
+                if ui.button("Reset").clicked() {
+                    self.reset();
+                    self.log(false, "Live session reset; editor preserved.");
+                }
+                if ui
+                    .add_enabled(
+                        self.audio.is_some(),
+                        egui::Button::new(if clock.running { "Pause" } else { "Resume" }),
+                    )
+                    .clicked()
+                    && let Some(audio) = &self.audio
+                {
+                    audio.set_running(!clock.running);
+                }
+                if ui.button("Retry audio").clicked() {
+                    self.audio = None;
+                    match AudioOutput::open() {
+                        Ok(audio) => {
+                            audio.set_volume(self.volume);
+                            self.log(false, format!("Audio ready: {}", audio.description));
+                            self.audio = Some(audio);
+                            self.reset();
+                        }
+                        Err(error) => self.log(true, error),
+                    }
+                }
+                ui.label(format!(
+                    "{:.1} BPM / beat {:.1}",
+                    clock.bpm,
+                    clock.position * 4.0
+                ));
+                if !ready {
+                    ui.spinner();
+                }
+            });
+            ui.horizontal(|ui| {
+                if ui.button("Open...").clicked()
+                    && let Some(path) = rfd::FileDialog::new()
+                        .add_filter("JavaScript", &["js"])
+                        .pick_file()
+                {
+                    self.open(path);
+                }
+                if ui.button("Save").clicked() {
+                    self.save_file(false);
+                }
+                if ui.button("Save as...").clicked() {
+                    self.save_file(true);
+                }
+                ui.menu_button("Examples", |ui| {
+                    for (name, source) in [
+                        ("Demo", include_str!("../examples/demo.js")),
+                        (
+                            "Polyphony and effects",
+                            include_str!("../examples/polyphony.js"),
+                        ),
+                        (
+                            "Patterns and drums",
+                            include_str!("../examples/patterns.js"),
+                        ),
+                        ("CSG and animation", include_str!("../examples/graphics.js")),
+                    ] {
+                        if ui.button(name).clicked() {
+                            self.source = source.into();
+                            self.file_path.clear();
+                            ui.close();
+                        }
+                    }
+                });
+                ui.label(if self.file_path.is_empty() {
+                    "Unsaved script"
+                } else {
+                    &self.file_path
+                });
+                if ui
+                    .add(egui::Slider::new(&mut self.volume, 0.0..=1.0).text("Volume"))
+                    .changed()
+                    && let Some(audio) = &self.audio
+                {
+                    audio.set_volume(self.volume);
+                }
+            });
+        });
+        egui::TopBottomPanel::bottom("console")
+            .resizable(true)
+            .default_height(140.0)
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    ui.strong("Console");
+                    if self.audio.is_none() {
+                        ui.colored_label(egui::Color32::LIGHT_RED, "Audio unavailable");
+                    }
+                    if ui.button("Clear messages").clicked() {
+                        self.messages.clear();
+                    }
+                });
+                egui::ScrollArea::vertical()
+                    .stick_to_bottom(true)
+                    .show(ui, |ui| {
+                        for message in &self.messages {
+                            let color = if message.error {
+                                egui::Color32::LIGHT_RED
+                            } else {
+                                ui.visuals().text_color()
+                            };
+                            ui.horizontal_wrapped(|ui| {
+                                if let Some(line) = message.line
+                                    && ui.link(format!("Line {line}")).clicked()
+                                {
+                                    self.jump = Some(line);
+                                }
+                                ui.colored_label(color, &message.text);
+                            });
+                        }
+                    });
+            });
+        egui::SidePanel::left("editor")
+            .resizable(true)
+            .default_width(600.0)
+            .min_width(260.0)
+            .show(ctx, |ui| {
+                ui.strong("JavaScript / Gibber 2.1.0 compatibility baseline");
+                let theme =
+                    egui_extras::syntax_highlighting::CodeTheme::from_memory(ctx, ui.style());
+                let style = ui.style().clone();
+                let mut layouter = |ui: &egui::Ui, buffer: &dyn egui::TextBuffer, width: f32| {
+                    let mut job = egui_extras::syntax_highlighting::highlight(
+                        ui.ctx(),
+                        &style,
+                        &theme,
+                        buffer.as_str(),
+                        "js",
+                    );
+                    job.wrap.max_width = width;
+                    ui.fonts_mut(|fonts| fonts.layout_job(job))
+                };
+                egui::ScrollArea::both().show(ui, |ui| {
+                    let mut output = egui::TextEdit::multiline(&mut self.source)
+                        .id_source("ribber.source")
+                        .code_editor()
+                        .layouter(&mut layouter)
+                        .desired_width(f32::INFINITY)
+                        .desired_rows(34)
+                        .show(ui);
+                    let cursor = output.cursor_range.map_or(0, |range| range.primary.index);
+                    if let Some(range) = output.cursor_range {
+                        let [start, end] = range.sorted_cursors();
+                        if start.index != end.index {
+                            selection_line = self
+                                .source
+                                .chars()
+                                .take(start.index)
+                                .filter(|ch| *ch == '\n')
+                                .count()
+                                + 1;
+                            selection = Some(
+                                self.source
+                                    .chars()
+                                    .skip(start.index)
+                                    .take(end.index - start.index)
+                                    .collect::<String>(),
+                            );
+                        }
+                    }
+                    if let Some(line) = self.jump.take() {
+                        let cursor = editor::line_cursor(&self.source, line);
+                        output
+                            .state
+                            .cursor
+                            .set_char_range(Some(egui::text::CCursorRange::one(
+                                egui::text::CCursor::new(cursor),
+                            )));
+                        output.response.request_focus();
+                        output.state.clone().store(ctx, output.response.id);
+                    }
+                    if self.completing {
+                        egui::Area::new(egui::Id::new("ribber.completion"))
+                            .order(egui::Order::Foreground)
+                            .fixed_pos(output.response.rect.left_top() + egui::vec2(20.0, 35.0))
+                            .show(ctx, |ui| {
+                                egui::Frame::popup(ui.style()).show(ui, |ui| {
+                                    ui.label("API completion");
+                                    for item in editor::suggestions(&self.source, cursor) {
+                                        if ui.button(item).clicked() {
+                                            let cursor =
+                                                editor::insert(&mut self.source, cursor, item);
+                                            output.state.cursor.set_char_range(Some(
+                                                egui::text::CCursorRange::one(
+                                                    egui::text::CCursor::new(cursor),
+                                                ),
+                                            ));
+                                            output.state.clone().store(ctx, output.response.id);
+                                            output.response.request_focus();
+                                            self.completing = false;
+                                        }
+                                    }
+                                });
+                            });
+                    }
+                });
+            });
+        egui::CentralPanel::default().show(ctx, |ui| {
+            ui.strong("Native CSG ray marching");
+            if let Err(error) = graphics::show(
+                ui,
+                &self.world.scene,
+                clock.seconds as f32,
+                self.rendered_frames.clone(),
+            ) {
+                self.failed(error);
+            }
+        });
+        let clock = self.clock();
+        if run_all || shortcut {
+            self.selection_line = if run_all { 1 } else { selection_line };
+            let source = if run_all {
+                self.source.clone()
+            } else {
+                selection.unwrap_or_else(|| self.source.clone())
+            };
+            self.submit(source);
+        } else if ready
+            && self.has_onframe
+            && clock.running
+            && self.last_frame.elapsed() >= Duration::from_millis(33)
+        {
+            self.last_frame = Instant::now();
+            let base = self.base_dir();
+            if let Some(worker) = &mut self.worker
+                && let Err(error) = worker.frame(clock, base)
+            {
+                self.failed(error);
+            }
+        }
+        if self.smoke_test {
+            if ready && !self.smoke_submitted {
+                self.smoke_submitted = true;
+                self.submit("var smokeSynth=Synth({gain:0});smokeSynth.note.seq([0,2,4],1/8);console.log('script worker ready');Difference(Sphere(0.9),Box(0.3,0.3,2)).render();".into());
+            }
+            if self.started.elapsed() > Duration::from_secs(10) {
+                self.smoke_failed.store(true, Ordering::Relaxed);
+            }
+            if self.smoke_failed.load(Ordering::Relaxed)
+                || self
+                    .smoke_applied
+                    .is_some_and(|frame| self.rendered_frames.load(Ordering::Relaxed) >= frame + 3)
+            {
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            }
+        }
+        ctx.request_repaint_after(Duration::from_millis(16));
+    }
+    fn save(&mut self, storage: &mut dyn eframe::Storage) {
+        if self.smoke_test {
+            return;
+        }
+        let session = Session {
+            source: self.source.clone(),
+            path: self.file_path.clone(),
+            volume: self.volume,
+        };
+        match serde_json::to_string(&session) {
+            Ok(encoded) => storage.set_string("ribber.session", encoded),
+            Err(error) => self.log(true, format!("Cannot save editor recovery data: {error}")),
+        }
+    }
+    fn auto_save_interval(&self) -> Duration {
+        Duration::from_secs(10)
+    }
+}

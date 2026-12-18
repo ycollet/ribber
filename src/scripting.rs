@@ -1,0 +1,761 @@
+use std::{
+    fs,
+    path::{Path, PathBuf},
+    sync::Arc,
+};
+
+use boa_engine::{Context, Source};
+use serde::{Deserialize, Serialize};
+
+use crate::{
+    engine::{
+        AudioCommand, Control, EffectConfig, MAX_COMMANDS, MAX_EFFECTS, MAX_PATTERN, MAX_SYNTHS,
+        MAX_VOICES, Modulation, Parameter, SampleData, Sequence, SynthConfig, ValuePattern,
+    },
+    geometry::{Camera, GeometryNode, GraphicParameter, GraphicsCommand, Scene},
+    music::{Scale, parse_root},
+    patterns,
+};
+
+pub struct Program {
+    pub audio: Vec<AudioCommand>,
+    pub graphics: Vec<GraphicsCommand>,
+    pub scene: Option<Scene>,
+    pub logs: Vec<(bool, String)>,
+    pub has_onframe: bool,
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+#[serde(tag = "kind", rename_all = "lowercase", deny_unknown_fields)]
+pub enum RawControl {
+    Value {
+        value: f64,
+    },
+    Pattern {
+        values: Vec<f64>,
+        durations: Vec<f64>,
+    },
+    Lfo {
+        modulation: Modulation,
+    },
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+#[serde(untagged)]
+pub enum Root {
+    Name(String),
+    Midi(u8),
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+#[serde(tag = "op", rename_all = "lowercase", deny_unknown_fields)]
+pub enum ScriptCommand {
+    Tempo {
+        bpm: f64,
+    },
+    Root {
+        value: Root,
+    },
+    Scale {
+        value: Scale,
+    },
+    Quantize {
+        value: f64,
+    },
+    Transport {
+        running: bool,
+    },
+    Volume {
+        value: f64,
+    },
+    Create {
+        id: usize,
+        config: SynthConfig,
+    },
+    Sample {
+        id: usize,
+        path: PathBuf,
+    },
+    Note {
+        id: usize,
+        value: i32,
+    },
+    Chord {
+        id: usize,
+        values: Vec<i32>,
+    },
+    Sequence {
+        id: usize,
+        values: Vec<Option<i32>>,
+        durations: Vec<f64>,
+        #[serde(default)]
+        gates: Vec<bool>,
+        #[serde(default)]
+        modulation: Option<Modulation>,
+    },
+    Tidal {
+        id: usize,
+        pattern: String,
+        duration: f64,
+    },
+    Stop {
+        id: usize,
+    },
+    Dispose {
+        id: usize,
+    },
+    Param {
+        id: usize,
+        effect: bool,
+        parameter: Parameter,
+        control: RawControl,
+    },
+    Effect {
+        id: usize,
+        config: EffectConfig,
+    },
+    EffectStop {
+        id: usize,
+    },
+    Connect {
+        id: usize,
+        effect: bool,
+        destination: Option<usize>,
+        gain: f64,
+    },
+    Scene {
+        root: u32,
+        nodes: Vec<GeometryNode>,
+    },
+    GraphicParam {
+        id: u32,
+        property: GraphicParameter,
+        control: RawControl,
+    },
+    Camera {
+        camera: Camera,
+    },
+    Log {
+        message: String,
+        error: bool,
+    },
+    Clear,
+}
+
+pub fn range(value: f64, min: f64, max: f64, name: &str) -> Result<(), String> {
+    if value.is_finite() && (min..=max).contains(&value) {
+        Ok(())
+    } else {
+        Err(format!("{name} must be a finite number in [{min}, {max}]"))
+    }
+}
+fn id(value: usize, max: usize, name: &str) -> Result<(), String> {
+    if value < max {
+        Ok(())
+    } else {
+        Err(format!("{name} id must be below {max}"))
+    }
+}
+
+impl RawControl {
+    pub fn compile(self, min: f64, max: f64) -> Result<Control, String> {
+        match self {
+            Self::Value { value } => {
+                range(value, min, max, "Property")?;
+                Ok(Control::Value(value))
+            }
+            Self::Lfo { modulation } => {
+                range(modulation.frequency, 0.0, 100.0, "LFO frequency")?;
+                range(
+                    modulation.offset - modulation.amplitude.abs(),
+                    min,
+                    max,
+                    "LFO minimum",
+                )?;
+                range(
+                    modulation.offset + modulation.amplitude.abs(),
+                    min,
+                    max,
+                    "LFO maximum",
+                )?;
+                Ok(Control::Lfo(modulation))
+            }
+            Self::Pattern { values, durations } => {
+                if values.is_empty()
+                    || values.len() > MAX_PATTERN
+                    || durations.is_empty()
+                    || durations.len() > MAX_PATTERN
+                {
+                    return Err("Property patterns must contain 1 to 64 entries".into());
+                }
+                for value in &values {
+                    range(*value, min, max, "Property pattern")?;
+                }
+                for value in &durations {
+                    range(*value, 1.0 / 1024.0, 16.0, "Property duration")?;
+                }
+                let mut pattern = ValuePattern {
+                    values: [0.0; MAX_PATTERN],
+                    value_count: values.len(),
+                    durations: [0.0; MAX_PATTERN],
+                    duration_count: durations.len(),
+                };
+                pattern.values[..values.len()].copy_from_slice(&values);
+                pattern.durations[..durations.len()].copy_from_slice(&durations);
+                Ok(Control::Pattern(pattern))
+            }
+        }
+    }
+}
+
+fn sequence(
+    values: Vec<Option<i32>>,
+    durations: Vec<f64>,
+    gates: Vec<bool>,
+    modulation: Option<Modulation>,
+) -> Result<Sequence, String> {
+    if values.is_empty()
+        || values.len() > MAX_PATTERN
+        || durations.is_empty()
+        || durations.len() > MAX_PATTERN
+    {
+        return Err("Patterns must contain 1 to 64 entries".into());
+    }
+    for degree in values.iter().flatten() {
+        range(f64::from(*degree), -28.0, 28.0, "Scale degree")?;
+    }
+    for duration in &durations {
+        range(*duration, 1.0 / 1024.0, 16.0, "Duration")?;
+    }
+    if !gates.is_empty() && gates.len() != durations.len() {
+        return Err("Euclidean gates must match the duration pattern".into());
+    }
+    if let Some(modulation) = modulation {
+        RawControl::Lfo { modulation }.compile(-28.0, 28.0)?;
+    }
+    let mut pattern = Sequence {
+        notes: [None; MAX_PATTERN],
+        note_count: values.len(),
+        durations: [0.0; MAX_PATTERN],
+        duration_count: durations.len(),
+        gates: [true; MAX_PATTERN],
+        modulation,
+    };
+    pattern.notes[..values.len()].copy_from_slice(&values);
+    pattern.durations[..durations.len()].copy_from_slice(&durations);
+    if !gates.is_empty() {
+        pattern.gates[..gates.len()].copy_from_slice(&gates);
+    }
+    Ok(pattern)
+}
+
+fn load_sample(path: &Path) -> Result<Arc<SampleData>, String> {
+    let metadata = fs::metadata(path)
+        .map_err(|error| format!("Cannot read sample {}: {error}", path.display()))?;
+    if !metadata.is_file() || metadata.len() > 8 * 1024 * 1024 {
+        return Err("Samples must be regular WAV files no larger than 8 MiB".into());
+    }
+    let mut reader = hound::WavReader::open(path)
+        .map_err(|error| format!("Cannot decode sample {}: {error}", path.display()))?;
+    let spec = reader.spec();
+    if !(1..=2).contains(&spec.channels)
+        || !(8_000..=384_000).contains(&spec.sample_rate)
+        || reader.duration() < 2
+        || reader.duration() > spec.sample_rate * 10
+    {
+        return Err(
+            "Samples require 1 or 2 channels, 8000-384000 Hz, and a duration up to 10 seconds"
+                .into(),
+        );
+    }
+    let raw: Vec<f32> = match (spec.sample_format, spec.bits_per_sample) {
+        (hound::SampleFormat::Float, 32) => reader
+            .samples::<f32>()
+            .collect::<Result<_, _>>()
+            .map_err(|error| format!("Invalid float WAV sample: {error}"))?,
+        (hound::SampleFormat::Int, 8 | 16 | 24 | 32) => {
+            let divisor = 2.0_f64.powi(i32::from(spec.bits_per_sample) - 1);
+            reader
+                .samples::<i32>()
+                .map(|sample| sample.map(|value| (f64::from(value) / divisor) as f32))
+                .collect::<Result<_, _>>()
+                .map_err(|error| format!("Invalid integer WAV sample: {error}"))?
+        }
+        _ => return Err("Samples support PCM 8/16/24/32-bit or float32 WAV".into()),
+    };
+    if raw.iter().any(|sample| !sample.is_finite()) {
+        return Err("WAV sample contains non-finite audio".into());
+    }
+    let samples = raw
+        .chunks(usize::from(spec.channels))
+        .map(|frame| {
+            (frame.iter().map(|sample| f64::from(*sample)).sum::<f64>() / f64::from(spec.channels))
+                as f32
+        })
+        .collect::<Vec<_>>()
+        .into_boxed_slice();
+    Ok(Arc::new(SampleData {
+        samples,
+        sample_rate: spec.sample_rate,
+    }))
+}
+
+impl Program {
+    pub fn from_commands(
+        commands: Vec<ScriptCommand>,
+        base_dir: &Path,
+        has_onframe: bool,
+    ) -> Result<Self, String> {
+        if commands.len() > MAX_COMMANDS {
+            return Err(format!(
+                "A script may emit at most {MAX_COMMANDS} commands per evaluation"
+            ));
+        }
+        let mut program = Self {
+            audio: Vec::new(),
+            graphics: Vec::new(),
+            scene: None,
+            logs: Vec::new(),
+            has_onframe,
+        };
+        let mut last_camera = None;
+        for command in commands {
+            let audio = match command {
+                ScriptCommand::Tempo { bpm } => {
+                    range(bpm, 20.0, 400.0, "BPM")?;
+                    Some(AudioCommand::Tempo(bpm))
+                }
+                ScriptCommand::Root { value } => Some(AudioCommand::Root(match value {
+                    Root::Name(name) => parse_root(&name)?,
+                    Root::Midi(note) if note <= 127 => note,
+                    Root::Midi(_) => return Err("MIDI root must be from 0 to 127".into()),
+                })),
+                ScriptCommand::Scale { value } => Some(AudioCommand::Scale(value)),
+                ScriptCommand::Quantize { value } => {
+                    range(value, 0.0, 4.0, "Quantization")?;
+                    if value > 0.0 && value < 1.0 / 1024.0 {
+                        return Err("Quantization must be zero or at least 1/1024".into());
+                    }
+                    Some(AudioCommand::Quantize(value))
+                }
+                ScriptCommand::Transport { running } => Some(AudioCommand::Transport(running)),
+                ScriptCommand::Volume { value } => {
+                    range(value, 0.0, 1.0, "Master volume")?;
+                    Some(AudioCommand::Volume(value))
+                }
+                ScriptCommand::Create { id: slot, config } => {
+                    id(slot, MAX_SYNTHS, "Synth")?;
+                    range(config.gain, 0.0, 1.0, "Gain")?;
+                    range(config.pan, -1.0, 1.0, "Pan")?;
+                    range(config.attack, 0.001, 10.0, "Attack")?;
+                    range(config.decay, 0.0, 10.0, "Decay")?;
+                    range(config.sustain, 0.0, 1.0, "Sustain")?;
+                    range(config.release, 0.001, 10.0, "Release")?;
+                    range(config.hold, 0.0, 10.0, "Hold")?;
+                    if !(1..=MAX_VOICES).contains(&config.voices) {
+                        return Err("Synths require 1 to 8 voices".into());
+                    }
+                    Some(AudioCommand::Create { id: slot, config })
+                }
+                ScriptCommand::Sample { id: slot, path } => {
+                    id(slot, MAX_SYNTHS, "Synth")?;
+                    if path.as_os_str().is_empty() {
+                        return Err("Sampler requires a WAV path".into());
+                    }
+                    let path = if path.is_absolute() {
+                        path
+                    } else {
+                        base_dir.join(path)
+                    };
+                    Some(AudioCommand::Sample {
+                        id: slot,
+                        data: load_sample(&path)?,
+                    })
+                }
+                ScriptCommand::Note { id: slot, value } => {
+                    id(slot, MAX_SYNTHS, "Synth")?;
+                    range(f64::from(value), -28.0, 28.0, "Scale degree")?;
+                    Some(AudioCommand::Note {
+                        id: slot,
+                        degree: value,
+                    })
+                }
+                ScriptCommand::Chord { id: slot, values } => {
+                    id(slot, MAX_SYNTHS, "Synth")?;
+                    if values.is_empty() || values.len() > MAX_VOICES {
+                        return Err("Chords require 1 to 8 notes".into());
+                    }
+                    for value in &values {
+                        range(f64::from(*value), -28.0, 28.0, "Chord degree")?;
+                    }
+                    let mut degrees = [0; MAX_VOICES];
+                    degrees[..values.len()].copy_from_slice(&values);
+                    Some(AudioCommand::Chord {
+                        id: slot,
+                        degrees,
+                        count: values.len(),
+                    })
+                }
+                ScriptCommand::Sequence {
+                    id: slot,
+                    values,
+                    durations,
+                    gates,
+                    modulation,
+                } => {
+                    id(slot, MAX_SYNTHS, "Synth")?;
+                    Some(AudioCommand::Sequence {
+                        id: slot,
+                        pattern: sequence(values, durations, gates, modulation)?,
+                    })
+                }
+                ScriptCommand::Tidal {
+                    id: slot,
+                    pattern,
+                    duration,
+                } => {
+                    id(slot, MAX_SYNTHS, "Synth")?;
+                    let (values, durations) = patterns::tidal(&pattern, duration)?;
+                    Some(AudioCommand::Sequence {
+                        id: slot,
+                        pattern: sequence(values, durations, Vec::new(), None)?,
+                    })
+                }
+                ScriptCommand::Stop { id: slot } => {
+                    id(slot, MAX_SYNTHS, "Synth")?;
+                    Some(AudioCommand::Stop { id: slot })
+                }
+                ScriptCommand::Dispose { id: slot } => {
+                    id(slot, MAX_SYNTHS, "Synth")?;
+                    Some(AudioCommand::Dispose { id: slot })
+                }
+                ScriptCommand::Param {
+                    id: slot,
+                    effect,
+                    parameter,
+                    control,
+                } => {
+                    id(
+                        slot,
+                        if effect { MAX_EFFECTS } else { MAX_SYNTHS },
+                        "Parameter target",
+                    )?;
+                    if effect
+                        != matches!(
+                            parameter,
+                            Parameter::Cutoff | Parameter::Feedback | Parameter::Mix
+                        )
+                    {
+                        return Err("Parameter does not belong to its target".into());
+                    }
+                    let (min, max) = parameter.bounds();
+                    Some(AudioCommand::Param {
+                        id: slot,
+                        effect,
+                        parameter,
+                        control: control.compile(min, max)?,
+                    })
+                }
+                ScriptCommand::Effect { id: slot, config } => {
+                    id(slot, MAX_EFFECTS, "Effect")?;
+                    range(config.time, 0.001, 2.0, "Delay time")?;
+                    range(config.feedback, 0.0, 0.95, "Feedback")?;
+                    range(config.mix, 0.0, 1.0, "Effect mix")?;
+                    range(config.cutoff, 20.0, 20000.0, "Filter cutoff")?;
+                    range(config.drive, 1.0, 20.0, "Distortion drive")?;
+                    Some(AudioCommand::Effect { id: slot, config })
+                }
+                ScriptCommand::EffectStop { id: slot } => {
+                    id(slot, MAX_EFFECTS, "Effect")?;
+                    Some(AudioCommand::EffectStop { id: slot })
+                }
+                ScriptCommand::Connect {
+                    id: slot,
+                    effect,
+                    destination,
+                    gain,
+                } => {
+                    id(
+                        slot,
+                        if effect { MAX_EFFECTS } else { MAX_SYNTHS },
+                        "Connection",
+                    )?;
+                    if let Some(destination) = destination {
+                        id(destination, MAX_EFFECTS, "Destination")?;
+                        if effect && destination <= slot {
+                            return Err(
+                                "Effect routes must connect to a higher-numbered bus".into()
+                            );
+                        }
+                    }
+                    range(gain, 0.0, 1.0, "Connection gain")?;
+                    Some(AudioCommand::Connect {
+                        id: slot,
+                        effect,
+                        destination,
+                        gain,
+                    })
+                }
+                ScriptCommand::Scene { root, nodes } => {
+                    let scene = Scene::from_nodes(root, nodes)?;
+                    program.scene = Some(scene.clone());
+                    program.graphics.push(GraphicsCommand::Scene(scene));
+                    None
+                }
+                ScriptCommand::GraphicParam {
+                    id,
+                    property,
+                    control,
+                } => {
+                    let (min, max) = property.bounds();
+                    program.graphics.push(GraphicsCommand::Control {
+                        id,
+                        parameter: property,
+                        control: Box::new(control.compile(min, max)?),
+                    });
+                    None
+                }
+                ScriptCommand::Camera { camera } => {
+                    last_camera = Some(camera);
+                    None
+                }
+                ScriptCommand::Log { message, error } => {
+                    if message.len() > 16 * 1024 {
+                        return Err(
+                            "Console messages may contain at most 4096 Unicode characters".into(),
+                        );
+                    }
+                    program.logs.push((error, message));
+                    None
+                }
+                ScriptCommand::Clear => {
+                    program.scene = Some(Scene::default());
+                    program.graphics.push(GraphicsCommand::Clear);
+                    Some(AudioCommand::Clear)
+                }
+            };
+            if let Some(command) = audio {
+                program.audio.push(command);
+            }
+        }
+        if let Some(camera) = last_camera {
+            camera.validate()?;
+            program.graphics.push(GraphicsCommand::Camera(camera));
+        }
+        Ok(program)
+    }
+}
+
+pub struct Runtime {
+    context: Context,
+    base_dir: PathBuf,
+}
+
+impl Runtime {
+    pub fn new() -> Result<Self, String> {
+        let mut context = Context::default();
+        context
+            .runtime_limits_mut()
+            .set_loop_iteration_limit(10_000);
+        context.runtime_limits_mut().set_recursion_limit(128);
+        context
+            .eval(Source::from_bytes(include_str!("bootstrap.js")))
+            .map_err(|error| format!("Cannot initialize JavaScript: {error}"))?;
+        Ok(Self {
+            context,
+            base_dir: PathBuf::from("."),
+        })
+    }
+    pub fn set_base_dir(&mut self, path: PathBuf) {
+        self.base_dir = path;
+    }
+    pub fn evaluate_raw(&mut self, source: &str) -> Result<(Vec<ScriptCommand>, bool), String> {
+        if source.len() > 64 * 1024 {
+            return Err("Scripts must be at most 64 KiB".into());
+        }
+        self.context
+            .eval(Source::from_bytes("__ribberCommands=[];"))
+            .map_err(|error| format!("Cannot start JavaScript evaluation: {error}"))?;
+        self.context
+            .eval(Source::from_bytes(source))
+            .map_err(|error| format!("JavaScript: {error}"))?;
+        self.collect()
+    }
+    fn collect(&mut self) -> Result<(Vec<ScriptCommand>, bool), String> {
+        let json = self
+            .context
+            .eval(Source::from_bytes("JSON.stringify(__ribberCommands)"))
+            .map_err(|error| format!("Cannot collect JavaScript commands: {error}"))?
+            .as_string()
+            .ok_or("Command serialization did not return a string")?
+            .to_std_string_escaped();
+        if json.len() > 2 * 1024 * 1024 {
+            return Err("Native command payload exceeds 2 MiB".into());
+        }
+        let commands: Vec<ScriptCommand> = serde_json::from_str(&json)
+            .map_err(|error| format!("Invalid native command: {error}"))?;
+        if commands.len() > MAX_COMMANDS {
+            return Err(format!(
+                "A script may emit at most {MAX_COMMANDS} commands per evaluation"
+            ));
+        }
+        let has_onframe = self
+            .context
+            .eval(Source::from_bytes("typeof onframe==='function'"))
+            .map_err(|error| format!("Cannot inspect frame callback: {error}"))?
+            .as_boolean()
+            .ok_or("Frame callback check did not return a boolean")?;
+        Ok((commands, has_onframe))
+    }
+    pub fn frame(
+        &mut self,
+        time: f64,
+        position: f64,
+        bpm: f64,
+        volume: f64,
+        running: bool,
+    ) -> Result<(Vec<ScriptCommand>, bool), String> {
+        let source = format!(
+            "__ribberCommands=[];Clock.__time={time};Clock.__position={position};Clock.__bpm={bpm};Clock.__running={running};Out.__gain={volume};if(typeof onframe==='function')onframe(Clock.__time);"
+        );
+        self.context
+            .eval(Source::from_bytes(&source))
+            .map_err(|error| format!("JavaScript onframe: {error}"))?;
+        self.collect()
+    }
+    pub fn sync_clock(
+        &mut self,
+        time: f64,
+        position: f64,
+        bpm: f64,
+        volume: f64,
+        running: bool,
+    ) -> Result<(), String> {
+        let source = format!(
+            "Clock.__time={time};Clock.__position={position};Clock.__bpm={bpm};Clock.__running={running};Out.__gain={volume};"
+        );
+        self.context
+            .eval(Source::from_bytes(&source))
+            .map_err(|error| format!("Cannot synchronize JavaScript clock: {error}"))?;
+        Ok(())
+    }
+    pub fn evaluate(&mut self, source: &str) -> Result<Program, String> {
+        let (commands, has_onframe) = self.evaluate_raw(source)?;
+        Program::from_commands(commands, &self.base_dir, has_onframe)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn demo_produces_native_audio_and_graphics_commands() {
+        let program = Runtime::new()
+            .unwrap()
+            .evaluate(include_str!("../examples/demo.js"))
+            .unwrap();
+        assert_eq!(program.audio.len(), 6);
+        assert!(matches!(program.audio[1], AudioCommand::Tempo(110.0)));
+        let scene = program.scene.unwrap();
+        assert!(scene.visible);
+        assert_eq!(scene.radius, 0.9);
+    }
+    #[test]
+    fn live_objects_persist_and_stopped_synth_slots_are_reclaimed() {
+        let mut runtime = Runtime::new().unwrap();
+        runtime
+            .evaluate("var s=Synth();var sphere=Sphere().render();")
+            .unwrap();
+        let program = runtime
+            .evaluate("s.note.seq([-1,null,7],[1/4,1/8]);sphere.translate(1,0,0);")
+            .unwrap();
+        assert!(matches!(
+            program.audio[0],
+            AudioCommand::Sequence { id: 0, .. }
+        ));
+        assert_eq!(program.scene.unwrap().position, [1.0, 0.0, 0.0]);
+        runtime.evaluate("s.stop();").unwrap();
+        for _ in 0..40 {
+            runtime.evaluate("var n=Synth();n.stop();").unwrap();
+        }
+        assert!(runtime.evaluate("s.note(0);").is_err());
+    }
+    #[test]
+    fn invalid_scripts_never_return_partial_native_commands() {
+        for script in [
+            "Clock.bpm=120;Synth().note.seq([],1/4);",
+            "Synth().note.seq([0],0);",
+            "Synth().note.seq([0.5],1/4);",
+            "Synth().note.seq([29],1/4);",
+            "Synth({gain:NaN});",
+            "Sphere(Infinity).render();",
+            "Clock.bpm=0;",
+            "throw new Error('broken');",
+            "var = ;",
+            "__ribberCommands.push({op:'note',id:100,value:0});",
+            "__ribberCommands.push({op:'sequence',id:0,values:[0],durations:[0]});",
+            "Synth({voices:9});",
+            "var a=Delay();a.connect(a);",
+            "Synth().gain=lfo(1,1,0);",
+        ] {
+            assert!(
+                Runtime::new().unwrap().evaluate(script).is_err(),
+                "{script}"
+            );
+        }
+    }
+    #[test]
+    fn execution_and_command_counts_are_bounded() {
+        let mut runtime = Runtime::new().unwrap();
+        assert!(runtime.evaluate("while(true){}").is_err());
+        assert!(runtime.evaluate("Clock.bpm=140;").is_ok());
+        assert!(
+            runtime
+                .evaluate("for(var i=0;i<65;i++)Clock.bpm=120;")
+                .is_err()
+        );
+        assert!(
+            Runtime::new()
+                .unwrap()
+                .evaluate("for(var i=0;i<17;i++)Synth();")
+                .is_err()
+        );
+    }
+    #[test]
+    fn clear_retires_handles_and_keeps_graphics_command_order() {
+        let mut runtime = Runtime::new().unwrap();
+        let cleared = runtime
+            .evaluate("var s=Synth();Sphere().render();Gibber.clear();")
+            .unwrap();
+        assert!(!cleared.scene.unwrap().visible);
+        assert!(runtime.evaluate("s.note(0);").is_err());
+        let rendered = runtime
+            .evaluate("Gibber.clear();Sphere().render();")
+            .unwrap();
+        assert!(rendered.scene.unwrap().visible);
+    }
+    #[test]
+    fn patterns_euclid_tidal_presets_and_console_are_available() {
+        let program=Runtime::new().unwrap().evaluate("Theory.root='F#3';Theory.mode='dorian';var s=Synth[4]('bassPad');s.note.seq(Pattern([0,2,4]).reverse().rotate(1),Euclid(3,8));console.log('ready',Theory.root);s.note.tidal('0 [2 4] ~ <7 9>');").unwrap();
+        assert_eq!(program.logs[0].1, "ready F#3");
+        let AudioCommand::Sequence { pattern, .. } = &program.audio[3] else {
+            panic!("missing sequence");
+        };
+        assert_eq!(&pattern.notes[..3], &[Some(2), Some(0), Some(4)]);
+        assert_eq!(pattern.gates[..8].iter().filter(|gate| **gate).count(), 3);
+    }
+    #[test]
+    fn frame_callbacks_are_evaluated_with_native_clock_time() {
+        let mut runtime = Runtime::new().unwrap();
+        runtime
+            .evaluate("var s=Sphere().render();onframe=t=>s.translate(Math.sin(t),0,0);")
+            .unwrap();
+        let (commands, has_onframe) = runtime
+            .frame(std::f64::consts::FRAC_PI_2, 1.0, 120.0, 0.8, true)
+            .unwrap();
+        assert!(has_onframe);
+        let program = Program::from_commands(commands, Path::new("."), has_onframe).unwrap();
+        assert!((program.scene.unwrap().position[0] - 1.0).abs() < 1e-6);
+    }
+}

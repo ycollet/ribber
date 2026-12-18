@@ -1,0 +1,17 @@
+[application]
+repository = "https://github.com/gibber-cc/gibber"
+version = "2.1.0"
+commit = "f4ec1cce11134ca793eb82b2d73d600b5834f4b2"
+date = "2024-09-17"
+behavior_references = ["playground/bundle.js", "playground/gibberish_worklet.js", "playground/examples"]
+
+[locked_dependencies]
+"gibber.audio.lib" = "1.0.0"
+"gibber.graphics.lib" = "1.0.1"
+"gibber.core.lib" = "1.1.0"
+"gibberish-dsp" = "3.0.1"
+marching = "1.1.4"
+
+[compatibility]
+policy = "Incremental API compatibility, not DSP or rendering equivalence"
+rebuild_warning = "The committed application bundle may not match the old npm lockfile. Do not substitute current library branches."

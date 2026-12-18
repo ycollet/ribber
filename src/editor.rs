@@ -1,0 +1,195 @@
+use std::{
+    fs::File,
+    io::{Read, Write},
+    path::Path,
+};
+
+pub fn read_script(path: &Path) -> Result<String, String> {
+    let file =
+        File::open(path).map_err(|error| format!("Cannot open {}: {error}", path.display()))?;
+    let metadata = file
+        .metadata()
+        .map_err(|error| format!("Cannot inspect {}: {error}", path.display()))?;
+    if !metadata.is_file() || metadata.len() > 64 * 1024 {
+        return Err("Scripts must be regular UTF-8 files of at most 64 KiB".into());
+    }
+    let mut source = String::new();
+    file.take(64 * 1024 + 1)
+        .read_to_string(&mut source)
+        .map_err(|error| format!("Cannot read {}: {error}", path.display()))?;
+    if source.len() > 64 * 1024 {
+        return Err("Scripts must be at most 64 KiB".into());
+    }
+    Ok(source)
+}
+
+pub fn save_script(path: &Path, source: &str) -> Result<(), String> {
+    let parent = path
+        .parent()
+        .filter(|path| !path.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let mut temporary = tempfile::NamedTempFile::new_in(parent)
+        .map_err(|error| format!("Cannot prepare {}: {error}", path.display()))?;
+    match std::fs::metadata(path) {
+        Ok(metadata) => temporary
+            .as_file()
+            .set_permissions(metadata.permissions())
+            .map_err(|error| format!("Cannot preserve file permissions: {error}"))?,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(format!("Cannot inspect {}: {error}", path.display())),
+    }
+    temporary
+        .write_all(source.as_bytes())
+        .and_then(|()| temporary.as_file().sync_all())
+        .map_err(|error| format!("Cannot save {}: {error}", path.display()))?;
+    temporary
+        .persist(path)
+        .map_err(|error| format!("Cannot replace {}: {error}", path.display()))?;
+    Ok(())
+}
+
+pub const COMPLETIONS: &[&str] = &[
+    "Synth({waveform:\"sine\"})",
+    "Synth[4](\"bassPad\")",
+    "Monosynth(\"bassPad\")",
+    "Kick()",
+    "Snare()",
+    "Hat()",
+    "Sampler(\"sample.wav\")",
+    "Delay({time:0.25,feedback:0.4})",
+    "Reverb(\"space\")",
+    "Filter({cutoff:1200})",
+    "Distortion({drive:2})",
+    "Sphere(1).render()",
+    "Box(1).render()",
+    "Torus(0.8,0.2).render()",
+    "Union(a,b).render()",
+    "Difference(a,b).render()",
+    "Intersection(a,b).render()",
+    "SmoothUnion(a,b,0.2).render()",
+    "Material(\"metal\")",
+    "Pattern([0,2,4]).rotate(1)",
+    "Euclid(3,8)",
+    "sine(1,7,0)",
+    "lfo(1,0.1,0.2)",
+    "Clock.bpm",
+    "Clock.quantize",
+    "Clock.pause()",
+    "Clock.resume()",
+    "Theory.root",
+    "Theory.mode",
+    "Gibber.clear()",
+    "console.log()",
+    "onframe",
+];
+const MEMBERS: &[&str] = &[
+    "note(0)",
+    "note.seq([0,2,4],1/4)",
+    "note.tidal(\"0 [2 4] ~ 7\")",
+    "trigger.seq(1,1/4)",
+    "stop()",
+    "connect(bus,0.5)",
+    "gain",
+    "gain.seq([0.1,0.2],1/4)",
+    "pan",
+    "frequency",
+    "chord([0,2,4])",
+    "translate(0,0,0)",
+    "rotate(30,0,1,0)",
+    "scale(1)",
+    "render()",
+    "material(Material(\"metal\"))",
+    "color(0.3,0.7,1)",
+    "radius.seq([0.5,1],1/4)",
+    "size.seq([0.5,1],1/4)",
+    "bpm",
+    "quantize",
+    "pause()",
+    "resume()",
+    "root",
+    "mode",
+    "clear()",
+    "log()",
+];
+
+pub fn suggestions(source: &str, cursor: usize) -> Vec<&'static str> {
+    let before: String = source.chars().take(cursor).collect();
+    let prefix = before
+        .rsplit(|ch: char| !(ch.is_ascii_alphanumeric() || ch == '_' || ch == '.'))
+        .next()
+        .unwrap_or("");
+    let (prefix, candidates) = if let Some((_, member)) = prefix.rsplit_once('.') {
+        (member, MEMBERS)
+    } else {
+        (prefix, COMPLETIONS)
+    };
+    candidates
+        .iter()
+        .copied()
+        .filter(|candidate| candidate.starts_with(prefix))
+        .take(12)
+        .collect()
+}
+pub fn insert(source: &mut String, cursor: usize, completion: &str) -> usize {
+    let byte = source
+        .char_indices()
+        .nth(cursor)
+        .map_or(source.len(), |(index, _)| index);
+    let prefix = &source[..byte];
+    let start = prefix
+        .char_indices()
+        .rev()
+        .find(|(_, ch)| !(ch.is_ascii_alphanumeric() || *ch == '_'))
+        .map_or(0, |(index, ch)| index + ch.len_utf8());
+    let start_char = source[..start].chars().count();
+    source.replace_range(start..byte, completion);
+    start_char + completion.chars().count()
+}
+pub fn line_cursor(source: &str, line: usize) -> usize {
+    source
+        .lines()
+        .take(line.saturating_sub(1))
+        .map(|line| line.chars().count() + 1)
+        .sum::<usize>()
+        .min(source.chars().count())
+}
+pub fn diagnostic_line(message: &str) -> Option<usize> {
+    if let Some((_, suffix)) = message.split_once("line ") {
+        let number: String = suffix.chars().take_while(char::is_ascii_digit).collect();
+        if let Ok(line) = number.parse::<usize>() {
+            return Some(line);
+        }
+    }
+    message.lines().rev().find_map(|line| {
+        if !line.contains("at ") {
+            return None;
+        }
+        let mut pieces = line.trim_end_matches(')').rsplitn(3, ':');
+        pieces.next()?.trim().parse::<usize>().ok()?;
+        pieces.next()?.trim().parse().ok()
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn completion_preserves_receivers_and_unicode_text() {
+        let mut source = "// café\nvar s=Synth();s.no".to_string();
+        let cursor = source.chars().count();
+        assert!(suggestions(&source, cursor).contains(&"note.seq([0,2,4],1/4)"));
+        let cursor = insert(&mut source, cursor, "note(0)");
+        assert!(source.ends_with("s.note(0)"));
+        assert_eq!(cursor, source.chars().count());
+        assert_eq!(line_cursor(&source, 2), 8);
+    }
+    #[test]
+    fn diagnostics_extract_parser_and_last_script_stack_locations() {
+        assert_eq!(diagnostic_line("SyntaxError at line 3, col 2"), Some(3));
+        assert_eq!(
+            diagnostic_line("Error\n at helper (bootstrap:90:2)\n at main (live:4:1)"),
+            Some(4)
+        );
+        assert_eq!(diagnostic_line("Audio queue is full"), None);
+    }
+}

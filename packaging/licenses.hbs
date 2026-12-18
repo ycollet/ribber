@@ -1,0 +1,13 @@
+<!doctype html>
+<html lang="en">
+<head><meta charset="utf-8"><title>Ribber third-party licenses</title>
+<style>body{max-width:75rem;margin:2rem auto;padding:0 1rem;font-family:system-ui}pre{white-space:pre-wrap}article{border-top:1px solid #aaa;margin-top:2rem}</style></head>
+<body>
+<h1>Ribber third-party licenses</h1>
+<p>Ribber's original code is MIT licensed. Dependencies and embedded fonts retain their own licenses. See also the accompanying font-notices directory.</p>
+{{#each licenses}}
+<article><h2>{{name}}</h2><ul>
+{{#each used_by}}<li>{{crate.name}} {{crate.version}}</li>{{/each}}
+</ul><pre>{{text}}</pre></article>
+{{/each}}
+</body></html>

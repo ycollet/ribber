@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=Ribber
+Comment=Native audiovisual JavaScript live coding
+Exec=ribber
+Icon=multimedia-player
+Terminal=false
+Categories=AudioVideo;Audio;

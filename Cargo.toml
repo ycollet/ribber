@@ -1,0 +1,26 @@
+[package]
+name = "ribber"
+version = "0.2.0"
+edition = "2024"
+license = "MIT"
+description = "A native audiovisual live-coding playground with a Gibber-style JavaScript API"
+
+[dependencies]
+boa_engine = "0.21"
+bytemuck = { version = "1", features = ["derive"] }
+clap = { version = "4", features = ["derive"] }
+cpal = "0.16"
+eframe = { version = "0.33", default-features = false, features = ["default_fonts", "wgpu", "x11", "wayland", "persistence"] }
+egui_extras = { version = "0.33", default-features = false, features = ["syntect"] }
+glam = "0.30"
+hound = "3.5"
+rfd = "0.15"
+rtrb = "0.3"
+serde = { version = "1", features = ["derive", "rc"] }
+serde_json = "1"
+tempfile = "3"
+wgpu = { version = "27", default-features = false, features = ["std", "wgsl", "metal", "dx12", "vulkan", "gles"] }
+
+[dev-dependencies]
+naga = { version = "27", features = ["wgsl-in"] }
+pollster = "0.4"

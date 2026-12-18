@@ -1,0 +1,485 @@
+use bytemuck::{Pod, Zeroable};
+use glam::{Mat4, Quat, Vec3};
+use serde::{Deserialize, Serialize};
+
+use crate::engine::{Automation, Control};
+
+pub const MAX_NODES: usize = 64;
+
+#[derive(Clone, Copy, Debug, Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum GeometryKind {
+    Sphere,
+    Box,
+    Torus,
+    Union,
+    Difference,
+    Intersection,
+    SmoothUnion,
+}
+
+impl GeometryKind {
+    fn code(self) -> f32 {
+        match self {
+            Self::Sphere => 0.0,
+            Self::Box => 1.0,
+            Self::Torus => 2.0,
+            Self::Union => 3.0,
+            Self::Difference => 4.0,
+            Self::Intersection => 5.0,
+            Self::SmoothUnion => 6.0,
+        }
+    }
+    fn primitive(self) -> bool {
+        matches!(self, Self::Sphere | Self::Box | Self::Torus)
+    }
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct GeometryNode {
+    pub id: u32,
+    pub kind: GeometryKind,
+    pub parameters: [f32; 3],
+    pub position: [f32; 3],
+    pub rotation: [f32; 4],
+    pub scale: f32,
+    pub color: [f32; 3],
+    pub roughness: f32,
+    pub emission: f32,
+    pub children: Vec<u32>,
+}
+
+fn bounded(value: f32, min: f32, max: f32, name: &str) -> Result<(), String> {
+    if value.is_finite() && (min..=max).contains(&value) {
+        Ok(())
+    } else {
+        Err(format!("{name} must be finite and in [{min}, {max}]"))
+    }
+}
+
+impl GeometryNode {
+    fn validate(&self) -> Result<(), String> {
+        for value in self.position {
+            bounded(value, -10.0, 10.0, "Geometry position")?;
+        }
+        for value in self.color {
+            bounded(value, 0.0, 1.0, "Material color")?;
+        }
+        bounded(self.scale, 0.05, 4.0, "Geometry scale")?;
+        bounded(self.roughness, 0.0, 1.0, "Material roughness")?;
+        bounded(self.emission, 0.0, 1.0, "Material emission")?;
+        let rotation = Quat::from_array(self.rotation);
+        if !rotation.is_finite() || (rotation.length_squared() - 1.0).abs() > 0.001 {
+            return Err("Geometry rotation must be a normalized quaternion".into());
+        }
+        for value in self.parameters {
+            bounded(value, 0.0, 2.0, "Geometry parameter")?;
+        }
+        match self.kind {
+            GeometryKind::Sphere => bounded(self.parameters[0], 0.05, 2.0, "Sphere radius")?,
+            GeometryKind::Box => {
+                for size in self.parameters {
+                    bounded(size, 0.05, 2.0, "Box half-size")?;
+                }
+            }
+            GeometryKind::Torus => {
+                bounded(self.parameters[0], 0.05, 2.0, "Torus radius")?;
+                bounded(self.parameters[1], 0.02, 1.0, "Torus thickness")?;
+            }
+            GeometryKind::SmoothUnion => bounded(self.parameters[0], 0.01, 2.0, "CSG smoothing")?,
+            _ => {}
+        }
+        if self.children.len() != if self.kind.primitive() { 0 } else { 2 } {
+            return Err(
+                "Primitive geometry requires no children; CSG operations require two".into(),
+            );
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Serialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Camera {
+    pub position: [f32; 3],
+    pub target: [f32; 3],
+    pub fov: f32,
+    pub fog: f32,
+    pub quality: u32,
+}
+
+impl Default for Camera {
+    fn default() -> Self {
+        Self {
+            position: [0.0, 0.0, 5.0],
+            target: [0.0; 3],
+            fov: 50.0,
+            fog: 0.025,
+            quality: 2,
+        }
+    }
+}
+
+impl Camera {
+    pub fn validate(self) -> Result<(), String> {
+        for value in self.position.into_iter().chain(self.target) {
+            bounded(value, -20.0, 20.0, "Camera coordinate")?;
+        }
+        bounded(self.fov, 10.0, 120.0, "Camera field of view")?;
+        bounded(self.fog, 0.0, 0.2, "Fog")?;
+        if !(1..=3).contains(&self.quality) {
+            return Err("Graphics quality must be low, med, or high".into());
+        }
+        let direction = Vec3::from_array(self.target) - Vec3::from_array(self.position);
+        if direction.length_squared() < 1e-6
+            || direction.normalize().cross(Vec3::Y).length_squared() < 1e-6
+        {
+            return Err(
+                "Camera must look in a non-zero direction that is not parallel to the up axis"
+                    .into(),
+            );
+        }
+        Ok(())
+    }
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+pub struct GpuNode {
+    pub inverse: [[f32; 4]; 4],
+    pub shape: [f32; 4],
+    pub color: [f32; 4],
+    pub extra: [f32; 4],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+pub struct Uniform {
+    pub eye: [f32; 4],
+    pub forward: [f32; 4],
+    pub right: [f32; 4],
+    pub up: [f32; 4],
+    pub settings: [f32; 4],
+    pub nodes: [GpuNode; MAX_NODES],
+}
+
+#[derive(Clone, Debug)]
+pub struct Scene {
+    pub radius: f32,
+    pub position: [f32; 3],
+    pub color: [f32; 3],
+    pub visible: bool,
+    pub camera: Camera,
+    pub nodes: Vec<GeometryNode>,
+    root: Option<u32>,
+}
+
+impl Default for Scene {
+    fn default() -> Self {
+        Self {
+            radius: 1.0,
+            position: [0.0; 3],
+            color: [0.3, 0.7, 1.0],
+            visible: false,
+            camera: Camera::default(),
+            nodes: Vec::new(),
+            root: None,
+        }
+    }
+}
+
+impl Scene {
+    pub fn from_nodes(root: u32, nodes: Vec<GeometryNode>) -> Result<Self, String> {
+        if nodes.is_empty() || nodes.len() > 32 {
+            return Err("Scenes require 1 to 32 unique nodes".into());
+        }
+        for (index, node) in nodes.iter().enumerate() {
+            node.validate()?;
+            if nodes[..index].iter().any(|existing| existing.id == node.id) {
+                return Err("Geometry ids must be unique".into());
+            }
+        }
+        let mut scene = Self {
+            nodes,
+            root: Some(root),
+            visible: true,
+            ..Default::default()
+        };
+        scene.sync_preview();
+        scene.uniform(0.0, 1.0)?;
+        Ok(scene)
+    }
+    fn sync_preview(&mut self) {
+        if let Some(root) = self
+            .root
+            .and_then(|id| self.nodes.iter().find(|node| node.id == id))
+        {
+            self.radius = root.parameters[0];
+            self.position = root.position;
+            self.color = root.color;
+        }
+    }
+    fn compile(
+        &self,
+        id: u32,
+        parent: Mat4,
+        depth: usize,
+        output: &mut Uniform,
+        count: &mut usize,
+    ) -> Result<(), String> {
+        if depth > 16 {
+            return Err("CSG graph is cyclic or deeper than 16 levels".into());
+        }
+        let node = self
+            .nodes
+            .iter()
+            .find(|node| node.id == id)
+            .ok_or("CSG graph refers to a missing node")?;
+        let local = Mat4::from_scale_rotation_translation(
+            Vec3::splat(node.scale),
+            Quat::from_array(node.rotation),
+            Vec3::from_array(node.position),
+        );
+        let transform = parent * local;
+        let scale = transform.x_axis.truncate().length();
+        bounded(scale, 0.0001, 10000.0, "Combined geometry scale")?;
+        for child in &node.children {
+            self.compile(*child, transform, depth + 1, output, count)?;
+        }
+        if *count == MAX_NODES {
+            return Err("Expanded CSG graph exceeds 64 nodes".into());
+        }
+        output.nodes[*count] = GpuNode {
+            inverse: transform.inverse().to_cols_array_2d(),
+            shape: [
+                node.parameters[0],
+                node.parameters[1],
+                node.parameters[2],
+                node.kind.code(),
+            ],
+            color: [node.color[0], node.color[1], node.color[2], node.roughness],
+            extra: [scale, node.parameters[0], node.emission, 0.0],
+        };
+        *count += 1;
+        Ok(())
+    }
+    pub fn uniform(&self, time: f32, aspect: f32) -> Result<Uniform, String> {
+        self.camera.validate()?;
+        let forward = (Vec3::from_array(self.camera.target)
+            - Vec3::from_array(self.camera.position))
+        .normalize();
+        let right = forward.cross(Vec3::Y).normalize();
+        let up = right.cross(forward);
+        let lens = (self.camera.fov.to_radians() * 0.5).tan();
+        let mut output = Uniform::zeroed();
+        output.eye = Vec3::from_array(self.camera.position)
+            .extend(1.0)
+            .to_array();
+        output.forward = forward
+            .extend(match self.camera.quality {
+                1 => 48.0,
+                2 => 96.0,
+                _ => 192.0,
+            })
+            .to_array();
+        output.right = (right * lens * aspect).extend(0.0).to_array();
+        output.up = (up * lens).extend(0.0).to_array();
+        output.settings = [
+            0.0,
+            self.camera.fog,
+            time,
+            if self.visible { 1.0 } else { 0.0 },
+        ];
+        let mut count = 0;
+        if let Some(root) = self.root {
+            self.compile(root, Mat4::IDENTITY, 0, &mut output, &mut count)?;
+        } else if self.visible {
+            bounded(self.radius, 0.05, 2.0, "Sphere radius")?;
+            output.nodes[0] = GpuNode {
+                inverse: Mat4::from_translation(Vec3::from_array(self.position))
+                    .inverse()
+                    .to_cols_array_2d(),
+                shape: [self.radius, 0.0, 0.0, 0.0],
+                color: [self.color[0], self.color[1], self.color[2], 0.4],
+                extra: [1.0, 0.0, 0.0, 0.0],
+            };
+            count = 1;
+        }
+        output.settings[0] = count as f32;
+        Ok(output)
+    }
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum GraphicParameter {
+    Radius,
+    Size,
+    X,
+    Y,
+    Z,
+    Rotation,
+}
+
+impl GraphicParameter {
+    pub fn bounds(self) -> (f64, f64) {
+        match self {
+            Self::Radius | Self::Size => (0.05, 2.0),
+            Self::X | Self::Y | Self::Z => (-10.0, 10.0),
+            Self::Rotation => (-36000.0, 36000.0),
+        }
+    }
+    fn apply(self, node: &mut GeometryNode, value: f64) -> Result<(), String> {
+        let value = value as f32;
+        match self {
+            Self::Radius if matches!(node.kind, GeometryKind::Sphere | GeometryKind::Torus) => {
+                node.parameters[0] = value
+            }
+            Self::Size if matches!(node.kind, GeometryKind::Box) => node.parameters = [value; 3],
+            Self::X => node.position[0] = value,
+            Self::Y => node.position[1] = value,
+            Self::Z => node.position[2] = value,
+            Self::Rotation => node.rotation = Quat::from_rotation_y(value.to_radians()).to_array(),
+            _ => return Err("Graphics property is incompatible with its geometry".into()),
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Debug)]
+pub enum GraphicsCommand {
+    Scene(Scene),
+    Clear,
+    Camera(Camera),
+    Control {
+        id: u32,
+        parameter: GraphicParameter,
+        control: Box<Control>,
+    },
+}
+
+#[derive(Clone, Default)]
+pub struct World {
+    pub scene: Scene,
+    controls: Vec<(u32, GraphicParameter, Automation)>,
+}
+
+impl World {
+    pub fn apply(&mut self, command: GraphicsCommand, position: f64) -> Result<(), String> {
+        match command {
+            GraphicsCommand::Scene(mut scene) => {
+                scene.camera = self.scene.camera;
+                self.scene = scene;
+            }
+            GraphicsCommand::Clear => {
+                self.scene.visible = false;
+                self.scene.nodes.clear();
+                self.scene.root = None;
+                self.controls.clear();
+            }
+            GraphicsCommand::Camera(camera) => {
+                camera.validate()?;
+                self.scene.camera = camera;
+            }
+            GraphicsCommand::Control {
+                id,
+                parameter,
+                control,
+            } => {
+                let entry = (id, parameter, Automation::new(*control, position));
+                if let Some(existing) = self
+                    .controls
+                    .iter_mut()
+                    .find(|entry| entry.0 == id && entry.1 == parameter)
+                {
+                    *existing = entry;
+                } else if self.controls.len() < 64 {
+                    self.controls.push(entry);
+                } else {
+                    return Err("At most 64 graphics property controls are supported".into());
+                }
+            }
+        }
+        Ok(())
+    }
+    pub fn tick(&mut self, position: f64, seconds: f64) -> Result<(), String> {
+        for (id, parameter, control) in &mut self.controls {
+            if let Some(node) = self.scene.nodes.iter_mut().find(|node| node.id == *id) {
+                parameter.apply(node, control.value(position, seconds))?;
+            }
+        }
+        self.scene.sync_preview();
+        self.scene.uniform(seconds as f32, 1.0)?;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::scripting::Runtime;
+
+    #[test]
+    fn csg_graphs_and_transforms_compile_in_postfix_order() {
+        let program = Runtime::new()
+            .unwrap()
+            .evaluate("Difference(Box(),Sphere(.8)).rotate(30,0,1,0).render();")
+            .unwrap();
+        let scene = program.scene.unwrap();
+        let uniform = scene.uniform(0.0, 1.0).unwrap();
+        assert_eq!(uniform.settings[0], 3.0);
+        assert_eq!(uniform.nodes[0].shape[3], 1.0);
+        assert_eq!(uniform.nodes[1].shape[3], 0.0);
+        assert_eq!(uniform.nodes[2].shape[3], 4.0);
+        assert_ne!(uniform.nodes[0].inverse, Mat4::IDENTITY.to_cols_array_2d());
+    }
+    #[test]
+    fn sequenced_graphics_and_lfos_use_the_supplied_musical_clock() {
+        let program = Runtime::new()
+            .unwrap()
+            .evaluate("var b=Box().render();b.size.seq([.5,1],1/4);b.position.x=lfo(1,1,0);")
+            .unwrap();
+        let mut world = World::default();
+        for command in program.graphics {
+            world.apply(command, 0.0).unwrap();
+        }
+        world.tick(0.0, 0.0).unwrap();
+        assert_eq!(world.scene.radius, 0.5);
+        world.tick(0.25, 0.25).unwrap();
+        assert_eq!(world.scene.radius, 1.0);
+        assert!((world.scene.position[0] - 1.0).abs() < 1e-6);
+        world.tick(10.25, 0.25).unwrap();
+        assert_eq!(world.scene.radius, 1.0);
+    }
+    #[test]
+    fn malformed_graphs_and_invalid_cameras_are_rejected() {
+        assert!(
+            Runtime::new()
+                .unwrap()
+                .evaluate("Graphics.camera.pos.z=0;")
+                .is_err()
+        );
+        assert!(
+            Runtime::new()
+                .unwrap()
+                .evaluate("Sphere().scale(0).render();")
+                .is_err()
+        );
+        let mut node = GeometryNode {
+            id: 0,
+            kind: GeometryKind::Union,
+            parameters: [0.2, 0.0, 0.0],
+            position: [0.0; 3],
+            rotation: [0.0, 0.0, 0.0, 1.0],
+            scale: 1.0,
+            color: [1.0; 3],
+            roughness: 0.5,
+            emission: 0.0,
+            children: vec![0, 0],
+        };
+        assert!(Scene::from_nodes(0, vec![node.clone()]).is_err());
+        node.children = vec![1, 2];
+        assert!(Scene::from_nodes(0, vec![node]).is_err());
+    }
+}

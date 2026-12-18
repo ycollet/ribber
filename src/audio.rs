@@ -1,0 +1,396 @@
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, AtomicU64, Ordering},
+    mpsc::{Receiver, sync_channel},
+};
+
+use cpal::{
+    FromSample, SizedSample,
+    traits::{DeviceTrait, HostTrait, StreamTrait},
+};
+use rtrb::{Consumer, Producer, RingBuffer};
+
+use crate::{
+    engine::{AudioCommand, CommandBatch, Engine, SampleData},
+    worker::ClockSnapshot,
+};
+
+struct Shared {
+    generation: AtomicU64,
+    acknowledged: AtomicU64,
+    clock_generation: AtomicU64,
+    position: AtomicU64,
+    seconds: AtomicU64,
+    bpm: AtomicU64,
+    volume: AtomicU64,
+    running: AtomicBool,
+}
+
+impl Default for Shared {
+    fn default() -> Self {
+        Self {
+            generation: AtomicU64::new(0),
+            acknowledged: AtomicU64::new(0),
+            clock_generation: AtomicU64::new(0),
+            position: AtomicU64::new(0.0_f64.to_bits()),
+            seconds: AtomicU64::new(0.0_f64.to_bits()),
+            bpm: AtomicU64::new(120.0_f64.to_bits()),
+            volume: AtomicU64::new(0.8_f64.to_bits()),
+            running: AtomicBool::new(true),
+        }
+    }
+}
+
+impl Shared {
+    fn clock(&self) -> ClockSnapshot {
+        let mut clock = ClockSnapshot {
+            volume: f64::from_bits(self.volume.load(Ordering::Acquire)),
+            running: self.running.load(Ordering::Acquire),
+            ..Default::default()
+        };
+        // A callback finishing after Reset may still publish the previous clock.
+        if self.clock_generation.load(Ordering::Acquire) == self.generation.load(Ordering::Acquire)
+        {
+            clock.seconds = f64::from_bits(self.seconds.load(Ordering::Acquire));
+            clock.position = f64::from_bits(self.position.load(Ordering::Acquire));
+            clock.bpm = f64::from_bits(self.bpm.load(Ordering::Acquire));
+        }
+        clock
+    }
+}
+
+pub struct AudioOutput {
+    _stream: cpal::Stream,
+    producer: Producer<Arc<CommandBatch>>,
+    shared: Arc<Shared>,
+    errors: Receiver<cpal::StreamError>,
+    assets: Vec<Arc<SampleData>>,
+    retired: Vec<(u64, Vec<Arc<SampleData>>)>,
+    in_flight: Vec<Arc<CommandBatch>>,
+    pub description: String,
+}
+
+impl AudioOutput {
+    pub fn open() -> Result<Self, String> {
+        let device = cpal::default_host()
+            .default_output_device()
+            .ok_or("No default audio output device is available")?;
+        let supported = device
+            .default_output_config()
+            .map_err(|error| format!("Cannot read audio configuration: {error}"))?;
+        let name = device
+            .name()
+            .map_err(|error| format!("Cannot read audio device name: {error}"))?;
+        let description = format!(
+            "{name} / {} Hz / {} channels",
+            supported.sample_rate().0,
+            supported.channels()
+        );
+        let format = supported.sample_format();
+        let config = supported.config();
+        let (producer, consumer) = RingBuffer::new(4);
+        let (error_sender, errors) = sync_channel(8);
+        let shared = Arc::new(Shared::default());
+        let on_error = move |error| {
+            eprintln!("Audio stream error: {error}");
+            if let Err(error) = error_sender.try_send(error) {
+                eprintln!("Cannot deliver audio error to the editor: {error}");
+            }
+        };
+        let stream = match format {
+            cpal::SampleFormat::F32 => {
+                build::<f32>(&device, &config, consumer, shared.clone(), on_error)
+            }
+            cpal::SampleFormat::F64 => {
+                build::<f64>(&device, &config, consumer, shared.clone(), on_error)
+            }
+            cpal::SampleFormat::I16 => {
+                build::<i16>(&device, &config, consumer, shared.clone(), on_error)
+            }
+            cpal::SampleFormat::I32 => {
+                build::<i32>(&device, &config, consumer, shared.clone(), on_error)
+            }
+            cpal::SampleFormat::U16 => {
+                build::<u16>(&device, &config, consumer, shared.clone(), on_error)
+            }
+            cpal::SampleFormat::U32 => {
+                build::<u32>(&device, &config, consumer, shared.clone(), on_error)
+            }
+            other => Err(format!("Unsupported audio sample format: {other}")),
+        }?;
+        stream
+            .play()
+            .map_err(|error| format!("Cannot start audio playback: {error}"))?;
+        Ok(Self {
+            _stream: stream,
+            producer,
+            shared,
+            errors,
+            assets: Vec::new(),
+            retired: Vec::new(),
+            in_flight: Vec::new(),
+            description,
+        })
+    }
+    pub fn send(&mut self, commands: &[AudioCommand]) -> Result<(), String> {
+        if commands.is_empty() {
+            return Ok(());
+        }
+        self.maintain();
+        let incoming = commands.iter().filter_map(|command| {
+            if let AudioCommand::Sample { data, .. } = command {
+                Some(data)
+            } else {
+                None
+            }
+        });
+        for data in incoming {
+            if !self.assets.iter().any(|asset| Arc::ptr_eq(asset, data)) {
+                if self.assets.len() == 64 {
+                    return Err("At most 64 sample buffers per session; Reset reclaims them".into());
+                }
+                self.assets.push(data.clone());
+            }
+        }
+        let mut batch = CommandBatch::new(commands)?;
+        batch.generation = self.shared.generation.load(Ordering::Acquire);
+        let batch = Arc::new(batch);
+        if self.producer.is_full() {
+            return Err("Audio queue is full; script not committed".into());
+        }
+        let volume = f64::from_bits(self.shared.volume.load(Ordering::Acquire));
+        let running = self.shared.running.load(Ordering::Acquire);
+        if let Some(volume) = commands.iter().rev().find_map(|command| {
+            if let AudioCommand::Volume(volume) = command {
+                Some(*volume)
+            } else {
+                None
+            }
+        }) {
+            self.set_volume(volume);
+        }
+        if let Some(running) = commands.iter().rev().find_map(|command| {
+            if let AudioCommand::Transport(running) = command {
+                Some(*running)
+            } else {
+                None
+            }
+        }) {
+            self.set_running(running);
+        }
+        if self.producer.push(batch.clone()).is_err() {
+            self.set_volume(volume);
+            self.set_running(running);
+            return Err("Audio queue is full; script not committed".into());
+        }
+        self.in_flight.push(batch);
+        Ok(())
+    }
+    pub fn reset(&mut self) {
+        let previous = self.shared.generation.fetch_add(1, Ordering::AcqRel);
+        if !self.assets.is_empty() {
+            self.retired
+                .push((previous, std::mem::take(&mut self.assets)));
+        }
+        self.shared.running.store(true, Ordering::Release);
+        self.shared
+            .position
+            .store(0.0_f64.to_bits(), Ordering::Release);
+        self.shared
+            .seconds
+            .store(0.0_f64.to_bits(), Ordering::Release);
+        self.shared
+            .bpm
+            .store(120.0_f64.to_bits(), Ordering::Release);
+    }
+    pub fn maintain(&mut self) {
+        // Keep batch destruction off the audio thread, including rejected generations.
+        self.in_flight.retain(|batch| Arc::strong_count(batch) > 1);
+        let generation = self.shared.acknowledged.load(Ordering::Acquire);
+        self.retired.retain(|(retired, _)| *retired >= generation);
+    }
+    pub fn set_running(&self, running: bool) {
+        self.shared.running.store(running, Ordering::Release);
+    }
+    pub fn set_volume(&self, volume: f64) {
+        self.shared
+            .volume
+            .store(volume.to_bits(), Ordering::Release);
+    }
+    pub fn clock(&self) -> ClockSnapshot {
+        self.shared.clock()
+    }
+    pub fn errors(&self) -> impl Iterator<Item = cpal::StreamError> + '_ {
+        self.errors.try_iter()
+    }
+}
+
+fn consume(
+    consumer: &mut Consumer<Arc<CommandBatch>>,
+    engine: &mut Engine,
+    shared: &Shared,
+    generation: &mut u64,
+) {
+    let expected = shared.generation.load(Ordering::Acquire);
+    if *generation != expected {
+        engine.reset();
+        *generation = expected;
+    }
+    for _ in 0..4 {
+        let Ok(batch) = consumer.pop() else {
+            break;
+        };
+        if batch.generation != expected {
+            continue;
+        }
+        for command in batch.commands() {
+            engine.apply(command.clone());
+        }
+    }
+    shared.acknowledged.store(expected, Ordering::Release);
+    // The UI owns master controls; queued commands must not undo newer actions.
+    engine.running = shared.running.load(Ordering::Acquire);
+    engine.volume = f64::from_bits(shared.volume.load(Ordering::Acquire));
+}
+
+fn build<T>(
+    device: &cpal::Device,
+    config: &cpal::StreamConfig,
+    mut consumer: Consumer<Arc<CommandBatch>>,
+    shared: Arc<Shared>,
+    on_error: impl FnMut(cpal::StreamError) + Send + 'static,
+) -> Result<cpal::Stream, String>
+where
+    T: SizedSample + FromSample<f32>,
+{
+    let mut engine = Engine::new(config.sample_rate.0)?;
+    let channels = usize::from(config.channels);
+    if channels == 0 {
+        return Err("Audio device reports zero output channels".into());
+    }
+    let mut generation = 0;
+    device
+        .build_output_stream(
+            config,
+            move |output: &mut [T], _: &cpal::OutputCallbackInfo| {
+                consume(&mut consumer, &mut engine, &shared, &mut generation);
+                for frame in output.chunks_mut(channels) {
+                    let [left, right] = engine.next_frame();
+                    if channels == 1 {
+                        frame[0] = T::from_sample((left + right) * 0.5);
+                    } else {
+                        frame.fill(T::from_sample(0.0));
+                        frame[0] = T::from_sample(left);
+                        frame[1] = T::from_sample(right);
+                    }
+                }
+                shared
+                    .position
+                    .store(engine.position().to_bits(), Ordering::Release);
+                shared
+                    .seconds
+                    .store(engine.seconds().to_bits(), Ordering::Release);
+                shared.bpm.store(engine.bpm().to_bits(), Ordering::Release);
+                shared.clock_generation.store(generation, Ordering::Release);
+            },
+            on_error,
+            None,
+        )
+        .map_err(|error| format!("Cannot build audio output stream: {error}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::scripting::Runtime;
+
+    #[test]
+    fn reset_ignores_clock_publications_from_the_old_audio_generation() {
+        let shared = Shared::default();
+        shared.generation.store(1, Ordering::Release);
+        shared.position.store(9.0_f64.to_bits(), Ordering::Release);
+        shared.seconds.store(18.0_f64.to_bits(), Ordering::Release);
+        shared.bpm.store(200.0_f64.to_bits(), Ordering::Release);
+        let clock = shared.clock();
+        assert_eq!(
+            (clock.position, clock.seconds, clock.bpm),
+            (0.0, 0.0, 120.0)
+        );
+        shared.position.store(0.1_f64.to_bits(), Ordering::Release);
+        shared.seconds.store(0.2_f64.to_bits(), Ordering::Release);
+        shared.bpm.store(120.0_f64.to_bits(), Ordering::Release);
+        shared.clock_generation.store(1, Ordering::Release);
+        let clock = shared.clock();
+        assert_eq!((clock.position, clock.seconds), (0.1, 0.2));
+    }
+
+    #[test]
+    fn queued_commands_cannot_overwrite_newer_ui_transport_and_volume() {
+        let (mut producer, mut consumer) = RingBuffer::new(4);
+        let batch = Arc::new(
+            CommandBatch::new(&[
+                AudioCommand::Volume(0.1),
+                AudioCommand::Transport(false),
+                AudioCommand::Tempo(180.0),
+            ])
+            .unwrap(),
+        );
+        producer.push(batch.clone()).unwrap();
+        let shared = Shared::default();
+        shared.volume.store(0.7_f64.to_bits(), Ordering::Release);
+        let mut engine = Engine::new(48_000).unwrap();
+        consume(&mut consumer, &mut engine, &shared, &mut 0);
+        assert!(engine.running);
+        assert_eq!(engine.volume, 0.7);
+        assert_eq!(engine.bpm(), 180.0);
+        assert!(shared.clock().running);
+        assert_eq!(shared.clock().volume, 0.7);
+    }
+
+    #[test]
+    fn maximum_batch_fits_an_audio_thread_stack_and_is_reclaimed_by_the_owner() {
+        let (mut producer, mut consumer) = RingBuffer::new(4);
+        let commands = vec![AudioCommand::Tempo(150.0); crate::engine::MAX_COMMANDS];
+        let batch = Arc::new(CommandBatch::new(&commands).unwrap());
+        producer.push(batch.clone()).unwrap();
+        let mut engine = Box::new(Engine::new(48_000).unwrap());
+        std::thread::Builder::new()
+            .stack_size(128 * 1024)
+            .spawn(move || {
+                consume(&mut consumer, &mut engine, &Shared::default(), &mut 0);
+                assert_eq!(engine.bpm(), 150.0);
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+        assert_eq!(Arc::strong_count(&batch), 1);
+    }
+
+    #[test]
+    fn urgent_stop_bypasses_full_queue_and_discards_stale_batches() {
+        let (mut producer, mut consumer) = RingBuffer::new(4);
+        let program = Runtime::new()
+            .unwrap()
+            .evaluate("Synth().note.seq([0],1/4);")
+            .unwrap();
+        let batch = Arc::new(CommandBatch::new(&program.audio).unwrap());
+        for _ in 0..4 {
+            producer.push(batch.clone()).unwrap();
+        }
+        assert!(producer.push(batch.clone()).is_err());
+        let shared = Shared::default();
+        shared.generation.store(1, Ordering::Release);
+        let mut engine = Engine::new(48_000).unwrap();
+        let mut generation = 0;
+        consume(&mut consumer, &mut engine, &shared, &mut generation);
+        assert_eq!(engine.next_frame(), [0.0; 2]);
+        assert!(consumer.pop().is_err());
+        assert_eq!(shared.acknowledged.load(Ordering::Acquire), 1);
+        let mut next = CommandBatch::new(&program.audio).unwrap();
+        next.generation = 1;
+        let next = Arc::new(next);
+        producer.push(next.clone()).unwrap();
+        consume(&mut consumer, &mut engine, &shared, &mut generation);
+        assert!((0..1000).any(|_| engine.next_sample().abs() > 0.001));
+    }
+}

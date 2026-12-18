@@ -1,0 +1,51 @@
+name: Native builds
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-22.04, macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.x"
+      - name: Linux native prerequisites
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends build-essential pkg-config libasound2-dev libudev-dev libxkbcommon-dev libx11-dev libwayland-dev libegl1-mesa-dev
+      - name: Windows installer tools
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          if (!(Test-Path 'C:\Program Files (x86)\NSIS\makensis.exe')) {
+            choco install nsis -y --no-progress
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo fmt --all -- --check
+      - run: cargo test --all-targets --locked --quiet
+      - run: cargo clippy --all-targets --all-features --locked --quiet -- -D warnings
+      - run: cargo build --release --locked --quiet
+      - name: Install license auditor
+        run: cargo install cargo-about --version 0.9.3 --locked --features cli
+      - name: Generate dependency notices
+        run: cargo about generate --all-features --locked --fail packaging/licenses.hbs -o target/THIRD_PARTY_LICENSES.html
+      - name: Build native packages
+        run: python scripts/package.py --skip-build
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ribber-${{ runner.os }}-${{ runner.arch }}
+          path: target/dist/**/*
+          if-no-files-found: error
