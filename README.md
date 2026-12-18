@@ -58,6 +58,9 @@ The binary includes the JavaScript bootstrap and the example menu.
 - **Open**, **Save**, and **Save as** import/export local JavaScript. Saving replaces
   the file atomically and preserves existing file permissions.
 - **Examples** loads bundled demonstrations without executing them.
+- **Overlay code on graphics** switches to a single canvas with editable code
+  over the graphics, like Gibber. Uncheck it to restore the split view.
+  The setting is remembered with the recovered session.
 - Syntax highlighting runs in the background. Text remains editable while colors
   refresh; obsolete highlighting jobs are replaced by the latest edit.
 - **Pause/Resume** freezes/restarts musical time. **Volume** adjusts stereo output.

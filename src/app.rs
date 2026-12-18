@@ -27,6 +27,8 @@ struct Session {
     source: String,
     path: String,
     volume: f64,
+    #[serde(default)]
+    overlay_code: bool,
 }
 
 struct Message {
@@ -50,6 +52,8 @@ pub struct App {
     completing: bool,
     help: HelpViewer,
     highlighter: BackgroundHighlighter,
+    overlay_code: bool,
+    focus_editor: bool,
     jump: Option<usize>,
     selection_line: usize,
     rendered_frames: Arc<AtomicU32>,
@@ -86,6 +90,8 @@ impl App {
             completing: false,
             help: HelpViewer::default(),
             highlighter: BackgroundHighlighter::new(cc.egui_ctx.clone())?,
+            overlay_code: false,
+            focus_editor: false,
             jump: None,
             selection_line: 1,
             rendered_frames,
@@ -109,6 +115,7 @@ impl App {
                     app.source = session.source;
                     app.file_path = session.path;
                     app.volume = session.volume;
+                    app.overlay_code = session.overlay_code;
                     app.log(
                         false,
                         "Recovered editor session; audio is not started automatically.",
@@ -282,6 +289,144 @@ impl App {
             }
         }
     }
+
+    fn overlay_toggle(&mut self, ui: &mut egui::Ui) -> egui::Response {
+        let response = ui
+            .checkbox(&mut self.overlay_code, "Overlay code on graphics")
+            .on_hover_text("Edit code over the graphics in a single canvas, like Gibber.");
+        if response.changed() {
+            self.focus_editor = true;
+        }
+        response
+    }
+
+    fn show_editor(&mut self, ui: &mut egui::Ui, shortcut: bool) -> (Option<String>, usize) {
+        let ctx = ui.ctx().clone();
+        let mut selection = None;
+        let mut selection_line = 1;
+        ui.strong("JavaScript / Gibber 2.1.0 compatibility baseline");
+        if let Some(status) = self.highlighter.status() {
+            ui.label(status);
+        }
+        let theme = egui_extras::syntax_highlighting::CodeTheme::from_memory(&ctx, ui.style());
+        let style = ui.style().clone();
+        let mut layouter = |ui: &egui::Ui, buffer: &dyn egui::TextBuffer, width: f32| {
+            let mut job = self
+                .highlighter
+                .layout(style.clone(), &theme, buffer.as_str());
+            job.wrap.max_width = width;
+            ui.fonts_mut(|fonts| fonts.layout_job(job))
+        };
+        egui::ScrollArea::both()
+            .auto_shrink([!self.overlay_code; 2])
+            .show(ui, |ui| {
+                let mut output = egui::TextEdit::multiline(&mut self.source)
+                    .id(egui::Id::new("ribber.source"))
+                    .code_editor()
+                    .frame(!self.overlay_code)
+                    .layouter(&mut layouter)
+                    .desired_width(f32::INFINITY)
+                    .desired_rows(34)
+                    .show(ui);
+                let cursor = output.cursor_range.map_or(0, |range| range.primary.index);
+                if shortcut && let Some(range) = output.cursor_range {
+                    let [start, end] = range.sorted_cursors();
+                    if start.index != end.index {
+                        selection_line = self
+                            .source
+                            .chars()
+                            .take(start.index)
+                            .filter(|ch| *ch == '\n')
+                            .count()
+                            + 1;
+                        selection = Some(
+                            self.source
+                                .chars()
+                                .skip(start.index)
+                                .take(end.index - start.index)
+                                .collect::<String>(),
+                        );
+                    }
+                }
+                if self.focus_editor {
+                    output.response.request_focus();
+                    self.focus_editor = false;
+                }
+                if let Some(line) = self.jump.take() {
+                    let cursor = editor::line_cursor(&self.source, line);
+                    output
+                        .state
+                        .cursor
+                        .set_char_range(Some(egui::text::CCursorRange::one(
+                            egui::text::CCursor::new(cursor),
+                        )));
+                    output.response.request_focus();
+                    output.state.clone().store(&ctx, output.response.id);
+                }
+                if self.completing {
+                    egui::Area::new(egui::Id::new("ribber.completion"))
+                        .order(egui::Order::Foreground)
+                        .fixed_pos(output.response.rect.left_top() + egui::vec2(20.0, 35.0))
+                        .show(&ctx, |ui| {
+                            egui::Frame::popup(ui.style()).show(ui, |ui| {
+                                ui.label("API completion");
+                                for item in editor::suggestions(&self.source, cursor) {
+                                    if ui.button(item).clicked() {
+                                        let cursor = editor::insert(&mut self.source, cursor, item);
+                                        output.state.cursor.set_char_range(Some(
+                                            egui::text::CCursorRange::one(
+                                                egui::text::CCursor::new(cursor),
+                                            ),
+                                        ));
+                                        output.state.clone().store(&ctx, output.response.id);
+                                        output.response.request_focus();
+                                        self.completing = false;
+                                    }
+                                }
+                            });
+                        });
+                }
+            });
+        (selection, selection_line)
+    }
+
+    fn show_workspace(
+        &mut self,
+        ctx: &egui::Context,
+        time: f32,
+        shortcut: bool,
+    ) -> (Option<String>, usize) {
+        let mut selection = (None, 1);
+        if !self.overlay_code {
+            egui::SidePanel::left("editor")
+                .resizable(true)
+                .default_width(600.0)
+                .min_width(260.0)
+                .show(ctx, |ui| selection = self.show_editor(ui, shortcut));
+        }
+        egui::CentralPanel::default().show(ctx, |ui| {
+            ui.strong(if self.overlay_code {
+                "Code + graphics"
+            } else {
+                "Native CSG ray marching"
+            });
+            let canvas = ui.available_rect_before_wrap();
+            if let Err(error) =
+                graphics::show(ui, &self.world.scene, time, self.rendered_frames.clone())
+            {
+                self.failed(error);
+            }
+            if self.overlay_code {
+                ui.painter()
+                    .rect_filled(canvas, 0.0, egui::Color32::from_black_alpha(120));
+                ui.scope_builder(egui::UiBuilder::new().max_rect(canvas), |ui| {
+                    ui.set_clip_rect(ui.clip_rect().intersect(canvas));
+                    selection = self.show_editor(ui, shortcut);
+                });
+            }
+        });
+        selection
+    }
 }
 
 impl eframe::App for App {
@@ -339,10 +484,8 @@ impl eframe::App for App {
             .as_ref()
             .is_some_and(|worker| worker.ready() && !worker.busy());
         let mut run_all = false;
-        let mut selection = None;
-        let mut selection_line = 1;
         egui::TopBottomPanel::top("toolbar").show(ctx, |ui| {
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 ui.heading("Ribber");
                 run_all = ui.add_enabled(ready, egui::Button::new("Run")).clicked();
                 if ui.button("Stop").clicked() {
@@ -390,6 +533,7 @@ impl eframe::App for App {
                     self.completing = false;
                     self.help.open(ctx);
                 }
+                self.overlay_toggle(ui);
             });
             ui.horizontal(|ui| {
                 if ui.button("Open...").clicked()
@@ -472,101 +616,7 @@ impl eframe::App for App {
                         }
                     });
             });
-        egui::SidePanel::left("editor")
-            .resizable(true)
-            .default_width(600.0)
-            .min_width(260.0)
-            .show(ctx, |ui| {
-                ui.strong("JavaScript / Gibber 2.1.0 compatibility baseline");
-                if let Some(status) = self.highlighter.status() {
-                    ui.label(status);
-                }
-                let theme =
-                    egui_extras::syntax_highlighting::CodeTheme::from_memory(ctx, ui.style());
-                let style = ui.style().clone();
-                let mut layouter = |ui: &egui::Ui, buffer: &dyn egui::TextBuffer, width: f32| {
-                    let mut job = self
-                        .highlighter
-                        .layout(style.clone(), &theme, buffer.as_str());
-                    job.wrap.max_width = width;
-                    ui.fonts_mut(|fonts| fonts.layout_job(job))
-                };
-                egui::ScrollArea::both().show(ui, |ui| {
-                    let mut output = egui::TextEdit::multiline(&mut self.source)
-                        .id_source("ribber.source")
-                        .code_editor()
-                        .layouter(&mut layouter)
-                        .desired_width(f32::INFINITY)
-                        .desired_rows(34)
-                        .show(ui);
-                    let cursor = output.cursor_range.map_or(0, |range| range.primary.index);
-                    if shortcut && let Some(range) = output.cursor_range {
-                        let [start, end] = range.sorted_cursors();
-                        if start.index != end.index {
-                            selection_line = self
-                                .source
-                                .chars()
-                                .take(start.index)
-                                .filter(|ch| *ch == '\n')
-                                .count()
-                                + 1;
-                            selection = Some(
-                                self.source
-                                    .chars()
-                                    .skip(start.index)
-                                    .take(end.index - start.index)
-                                    .collect::<String>(),
-                            );
-                        }
-                    }
-                    if let Some(line) = self.jump.take() {
-                        let cursor = editor::line_cursor(&self.source, line);
-                        output
-                            .state
-                            .cursor
-                            .set_char_range(Some(egui::text::CCursorRange::one(
-                                egui::text::CCursor::new(cursor),
-                            )));
-                        output.response.request_focus();
-                        output.state.clone().store(ctx, output.response.id);
-                    }
-                    if self.completing {
-                        egui::Area::new(egui::Id::new("ribber.completion"))
-                            .order(egui::Order::Foreground)
-                            .fixed_pos(output.response.rect.left_top() + egui::vec2(20.0, 35.0))
-                            .show(ctx, |ui| {
-                                egui::Frame::popup(ui.style()).show(ui, |ui| {
-                                    ui.label("API completion");
-                                    for item in editor::suggestions(&self.source, cursor) {
-                                        if ui.button(item).clicked() {
-                                            let cursor =
-                                                editor::insert(&mut self.source, cursor, item);
-                                            output.state.cursor.set_char_range(Some(
-                                                egui::text::CCursorRange::one(
-                                                    egui::text::CCursor::new(cursor),
-                                                ),
-                                            ));
-                                            output.state.clone().store(ctx, output.response.id);
-                                            output.response.request_focus();
-                                            self.completing = false;
-                                        }
-                                    }
-                                });
-                            });
-                    }
-                });
-            });
-        egui::CentralPanel::default().show(ctx, |ui| {
-            ui.strong("Native CSG ray marching");
-            if let Err(error) = graphics::show(
-                ui,
-                &self.world.scene,
-                clock.seconds as f32,
-                self.rendered_frames.clone(),
-            ) {
-                self.failed(error);
-            }
-        });
+        let (selection, selection_line) = self.show_workspace(ctx, clock.seconds as f32, shortcut);
         self.help.show(ctx);
         let clock = self.clock();
         if run_all || shortcut {
@@ -591,6 +641,9 @@ impl eframe::App for App {
             }
         }
         if self.smoke_test {
+            if self.smoke_applied.is_some() {
+                self.overlay_code = true;
+            }
             if ready && !self.smoke_submitted {
                 self.smoke_submitted = true;
                 self.help.open(ctx);
@@ -634,6 +687,7 @@ impl eframe::App for App {
             source: self.source.clone(),
             path: self.file_path.clone(),
             volume: self.volume,
+            overlay_code: self.overlay_code,
         };
         match serde_json::to_string(&session) {
             Ok(encoded) => storage.set_string("ribber.session", encoded),
@@ -642,5 +696,244 @@ impl eframe::App for App {
     }
     fn auto_save_interval(&self) -> Duration {
         Duration::from_secs(10)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn app(ctx: &egui::Context) -> App {
+        App {
+            worker: None,
+            executable: PathBuf::new(),
+            audio: None,
+            world: World::default(),
+            source: "// live\nvar value = 1;".into(),
+            file_path: String::new(),
+            volume: 0.8,
+            messages: VecDeque::new(),
+            started: Instant::now(),
+            last_frame: Instant::now(),
+            has_onframe: false,
+            completing: false,
+            help: HelpViewer::default(),
+            highlighter: BackgroundHighlighter::new(ctx.clone()).unwrap(),
+            overlay_code: false,
+            focus_editor: false,
+            jump: None,
+            selection_line: 1,
+            rendered_frames: Arc::new(AtomicU32::new(0)),
+            smoke_test: false,
+            smoke_failed: Arc::new(AtomicBool::new(false)),
+            smoke_submitted: false,
+            smoke_applied: None,
+        }
+    }
+
+    fn draw(
+        ctx: &egui::Context,
+        app: &mut App,
+        events: Vec<egui::Event>,
+        shortcut: bool,
+    ) -> (egui::FullOutput, egui::Rect, (Option<String>, usize)) {
+        let modifiers = events
+            .iter()
+            .find_map(|event| {
+                if let egui::Event::Key { modifiers, .. } = event {
+                    Some(*modifiers)
+                } else {
+                    None
+                }
+            })
+            .unwrap_or_default();
+        let mut checkbox = egui::Rect::NOTHING;
+        let mut selection = (None, 1);
+        let output = ctx.run(
+            egui::RawInput {
+                events,
+                modifiers,
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1000.0, 800.0),
+                )),
+                ..Default::default()
+            },
+            |ctx| {
+                egui::TopBottomPanel::top("toolbar")
+                    .show(ctx, |ui| checkbox = app.overlay_toggle(ui).rect);
+                selection = app.show_workspace(ctx, 0.0, shortcut);
+            },
+        );
+        (output, checkbox, selection)
+    }
+
+    fn click_checkbox(ctx: &egui::Context, app: &mut App) -> egui::FullOutput {
+        let (_, rect, _) = draw(ctx, app, vec![], false);
+        let pos = rect.center();
+        draw(ctx, app, vec![egui::Event::PointerMoved(pos)], false);
+        draw(
+            ctx,
+            app,
+            vec![egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: egui::Modifiers::NONE,
+            }],
+            false,
+        );
+        draw(
+            ctx,
+            app,
+            vec![egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+            false,
+        )
+        .0
+    }
+
+    fn selection(ctx: &egui::Context, start: usize, end: usize) {
+        let id = egui::Id::new("ribber.source");
+        let mut state = egui::TextEdit::load_state(ctx, id).unwrap();
+        state
+            .cursor
+            .set_char_range(Some(egui::text::CCursorRange::two(
+                egui::text::CCursor::new(start),
+                egui::text::CCursor::new(end),
+            )));
+        state.store(ctx, id);
+        ctx.memory_mut(|memory| memory.request_focus(id));
+    }
+
+    fn scene_and_code(
+        output: &egui::FullOutput,
+        source: &str,
+    ) -> (usize, egui::Rect, usize, egui::Rect) {
+        let (scene_index, scene) = output
+            .shapes
+            .iter()
+            .enumerate()
+            .find_map(|(index, shape)| {
+                if let egui::Shape::Callback(callback) = &shape.shape {
+                    Some((index, callback.rect))
+                } else {
+                    None
+                }
+            })
+            .expect("Graphics callback must be present");
+        let (code_index, code) = output
+            .shapes
+            .iter()
+            .enumerate()
+            .find_map(|(index, shape)| {
+                if let egui::Shape::Text(text) = &shape.shape
+                    && text.galley.text() == source
+                {
+                    Some((index, text.galley.mesh_bounds.translate(text.pos.to_vec2())))
+                } else {
+                    None
+                }
+            })
+            .expect("Editable code must be rendered");
+        (scene_index, scene, code_index, code)
+    }
+
+    #[test]
+    fn checkbox_overlays_editable_code_and_preserves_typing_and_undo_when_switching() {
+        let ctx = egui::Context::default();
+        let mut app = app(&ctx);
+        draw(&ctx, &mut app, vec![], false);
+        let (output, _, _) = draw(&ctx, &mut app, vec![], false);
+        let (_, scene, _, code) = scene_and_code(&output, &app.source);
+        assert!(
+            !scene.intersects(code),
+            "Split view must keep code beside graphics"
+        );
+        let original = app.source.clone();
+        let end = original.chars().count();
+        selection(&ctx, end, end);
+        let output = click_checkbox(&ctx, &mut app);
+        assert!(app.overlay_code);
+        let (scene_index, scene, code_index, code) = scene_and_code(&output, &app.source);
+        assert!(
+            scene.contains_rect(code),
+            "Code must lie inside the graphics canvas"
+        );
+        assert!(
+            code_index > scene_index,
+            "Code must paint above the graphics"
+        );
+        assert!(ctx.memory(|memory| memory.has_focus(egui::Id::new("ribber.source"))));
+        draw(
+            &ctx,
+            &mut app,
+            vec![egui::Event::Text(" // edited".into())],
+            false,
+        );
+        assert_eq!(app.source, format!("{original} // edited"));
+        click_checkbox(&ctx, &mut app);
+        assert!(!app.overlay_code);
+        draw(
+            &ctx,
+            &mut app,
+            vec![egui::Event::Key {
+                key: egui::Key::Z,
+                physical_key: Some(egui::Key::Z),
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::COMMAND,
+            }],
+            false,
+        );
+        assert_eq!(
+            app.source, original,
+            "Undo history must survive layout changes"
+        );
+    }
+
+    #[test]
+    fn selection_execution_and_line_mapping_survive_layout_changes() {
+        let ctx = egui::Context::default();
+        let mut app = app(&ctx);
+        draw(&ctx, &mut app, vec![], false);
+        selection(&ctx, 8, app.source.chars().count());
+        for _ in 0..2 {
+            click_checkbox(&ctx, &mut app);
+            let (_, _, (code, line)) = draw(&ctx, &mut app, vec![], true);
+            assert_eq!(code.as_deref(), Some("var value = 1;"));
+            assert_eq!(line, 2);
+        }
+    }
+
+    #[test]
+    fn overlay_setting_is_saved_and_older_sessions_remain_readable() {
+        #[derive(Default)]
+        struct Storage(Option<String>);
+        impl eframe::Storage for Storage {
+            fn get_string(&self, _key: &str) -> Option<String> {
+                self.0.clone()
+            }
+            fn set_string(&mut self, key: &str, value: String) {
+                assert_eq!(key, "ribber.session");
+                self.0 = Some(value);
+            }
+            fn flush(&mut self) {}
+        }
+        let previous: Session =
+            serde_json::from_str(r#"{"source":"old code","path":"","volume":0.8}"#).unwrap();
+        assert!(!previous.overlay_code);
+        let ctx = egui::Context::default();
+        let mut app = app(&ctx);
+        app.overlay_code = true;
+        let mut storage = Storage::default();
+        eframe::App::save(&mut app, &mut storage);
+        let saved: Session = serde_json::from_str(storage.0.as_ref().unwrap()).unwrap();
+        assert!(saved.overlay_code);
+        assert_eq!(saved.source, app.source);
     }
 }
