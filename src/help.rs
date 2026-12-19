@@ -162,6 +162,7 @@ impl HelpViewer {
                 let matches = self.matches();
                 let Some(&first) = matches.first() else {
                     ui.label("No matching help topics. Try fewer or different words.");
+                    ui.allocate_space(ui.available_size());
                     return;
                 };
                 if search.changed() || !matches.contains(&self.selected) {
@@ -186,6 +187,7 @@ impl HelpViewer {
                 let section = &self.sections[self.selected];
                 egui::ScrollArea::vertical()
                     .id_salt(("ribber.help.body", self.selected))
+                    .auto_shrink([false; 2])
                     .max_height(ui.available_height().max(160.0))
                     .show(ui, |ui| {
                         ui.heading(section.title);
@@ -438,6 +440,50 @@ mod tests {
         viewer.open(&ctx);
         frame(&ctx, &mut viewer, vec![], false);
         assert!(viewer.search_has_focus(&ctx));
+    }
+
+    #[test]
+    fn window_resizes_vertically_with_short_topics_and_no_matches() {
+        let ctx = egui::Context::default();
+        let mut viewer = HelpViewer::new("# Brief\nShort help.");
+        viewer.open(&ctx);
+        let window_id = egui::Id::new("ribber.help.window");
+        for query in ["", "missing"] {
+            viewer.query = query.into();
+            for _ in 0..3 {
+                frame(&ctx, &mut viewer, vec![], false);
+            }
+            for delta in [80.0, -80.0] {
+                let before = ctx.memory(|memory| memory.area_rect(window_id).unwrap());
+                let start = egui::pos2(before.center().x, before.bottom());
+                let end = start + egui::vec2(0.0, delta);
+                for events in [
+                    vec![egui::Event::PointerMoved(start)],
+                    vec![egui::Event::PointerButton {
+                        pos: start,
+                        button: egui::PointerButton::Primary,
+                        pressed: true,
+                        modifiers: egui::Modifiers::NONE,
+                    }],
+                    vec![egui::Event::PointerMoved(end)],
+                    vec![egui::Event::PointerButton {
+                        pos: end,
+                        button: egui::PointerButton::Primary,
+                        pressed: false,
+                        modifiers: egui::Modifiers::NONE,
+                    }],
+                    vec![],
+                    vec![],
+                ] {
+                    frame(&ctx, &mut viewer, events, false);
+                }
+                let after = ctx.memory(|memory| memory.area_rect(window_id).unwrap());
+                assert!(
+                    (after.height() - before.height() - delta).abs() < 4.0,
+                    "query={query:?}, delta={delta}, before={before:?}, after={after:?}"
+                );
+            }
+        }
     }
 
     #[test]
