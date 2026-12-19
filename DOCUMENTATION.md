@@ -286,6 +286,8 @@ Rust handles the desktop user interface (UI) through egui.
 The Cross-Platform Audio Library (CPAL) handles audio output.
 It provides fixed-capacity digital signal processing (DSP), scheduling, and wgpu CSG ray marching.
 Boa runs JavaScript in a separate Ribber subprocess using a bounded JavaScript Object Notation (JSON) protocol.
+JavaScript uses a dedicated thread with an eight-mebibyte stack inside that process.
+This avoids the smaller main-thread stack on Windows.
 A background reader validates commands and loads WAV data.
 The UI never waits for JavaScript execution.
 Ribber combines scene mutations targeting the same rendered root into one snapshot per evaluation or callback.

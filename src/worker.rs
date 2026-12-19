@@ -328,10 +328,30 @@ fn respond(writer: &mut impl Write, response: &Response) -> Result<(), String> {
 }
 
 pub fn serve() -> Result<(), String> {
+    run_engine_thread(|| {
+        serve_requests(
+            std::io::stdin().lock(),
+            &mut BufWriter::new(std::io::stdout().lock()),
+        )
+    })
+}
+
+fn run_engine_thread(
+    run: impl FnOnce() -> Result<(), String> + Send + 'static,
+) -> Result<(), String> {
+    thread::Builder::new()
+        .name("ribber-javascript".into())
+        .stack_size(8 * 1024 * 1024)
+        .spawn(run)
+        .map_err(|error| format!("Cannot start JavaScript engine thread: {error}"))?
+        .join()
+        .map_err(|error| format!("JavaScript engine thread failed: {error:?}"))?
+}
+
+fn serve_requests(reader: impl BufRead, writer: &mut impl Write) -> Result<(), String> {
     let mut runtime = Runtime::new()?;
-    let mut writer = BufWriter::new(std::io::stdout().lock());
-    respond(&mut writer, &Response::Ready)?;
-    for line in std::io::stdin().lock().lines() {
+    respond(writer, &Response::Ready)?;
+    for line in reader.lines() {
         let line = line.map_err(|error| format!("Cannot read JavaScript request: {error}"))?;
         if line.len() > 512 * 1024 {
             return Err("JavaScript request exceeds 512 KiB".into());
@@ -365,7 +385,7 @@ pub fn serve() -> Result<(), String> {
             Err(error) => (Vec::new(), false, Some(error)),
         };
         respond(
-            &mut writer,
+            writer,
             &Response::Result {
                 id: request.id,
                 commands,
@@ -391,5 +411,71 @@ pub fn evaluate(executable: &Path, source: String, base_dir: PathBuf) -> Result<
             return Ok(completion.program);
         }
         thread::sleep(Duration::from_millis(2));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn engine_requests_work_from_a_small_main_thread_stack() {
+        thread::Builder::new()
+            .stack_size(1024 * 1024)
+            .spawn(|| {
+                run_engine_thread(|| {
+                    let sources = [
+                        include_str!("../examples/demo.js"),
+                        "Synth().note.seq([],1/4);",
+                    ];
+                    let mut input = Vec::new();
+                    for (id, source) in sources.iter().enumerate() {
+                        serde_json::to_writer(
+                            &mut input,
+                            &Request {
+                                id: id as u64,
+                                action: Action::Evaluate {
+                                    source: (*source).into(),
+                                    clock: None,
+                                },
+                                base_dir: PathBuf::from("."),
+                            },
+                        )
+                        .unwrap();
+                        input.push(b'\n');
+                    }
+                    let mut output = Vec::new();
+                    serve_requests(std::io::Cursor::new(input), &mut output)?;
+                    let responses: Vec<Response> = output
+                        .split(|byte| *byte == b'\n')
+                        .filter(|line| !line.is_empty())
+                        .map(|line| serde_json::from_slice(line).unwrap())
+                        .collect();
+                    assert!(matches!(responses[0], Response::Ready));
+                    match &responses[1] {
+                        Response::Result {
+                            commands, error, ..
+                        } => {
+                            assert!(error.is_none(), "{error:?}");
+                            assert!(!commands.is_empty());
+                        }
+                        _ => panic!("Expected script result"),
+                    }
+                    match &responses[2] {
+                        Response::Result {
+                            commands, error, ..
+                        } => {
+                            assert!(commands.is_empty());
+                            assert!(error.as_ref().unwrap().contains("patterns must contain"));
+                        }
+                        _ => panic!("Expected validation error"),
+                    }
+                    Ok(())
+                })
+                .unwrap();
+            })
+            .unwrap()
+            .join()
+            .unwrap();
     }
 }
