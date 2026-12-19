@@ -9,4 +9,5 @@ pub mod highlighting;
 pub mod music;
 pub mod patterns;
 pub mod scripting;
+pub mod signals;
 pub mod worker;

@@ -43,6 +43,9 @@ function __ribberDegree(n) {
   return n;
 }
 function __ribberControl(value, min, max) {
+  if (value && value.__gen) {
+    return {kind:"signal", expression:value.expression};
+  }
   if (value && value.__lfo) {
     __ribberNumber(value.frequency, "LFO frequency", 0, 100);
     __ribberNumber(value.offset - Math.abs(value.amplitude), "LFO minimum", min, max);
@@ -126,6 +129,119 @@ var Out = {
   set gain(value) { this.__gain=__ribberNumber(value,"Out.gain",0,1); __ribberCommands.push({op:"volume",value}); }
 };
 
+function __ribberSignal(op, left, right) {
+  const node = value => {
+    if (value && value.__signal) return value.expression;
+    return {op:"constant",value:__ribberNumber(Number(value),"signal constant",-1000000,1000000)};
+  };
+  const expression = ["add","sub","mul","div"].includes(op)
+    ? {op,left:node(left),right:node(right)} : {op,value:node(left)};
+  return {__signal:true,expression,valueOf(){throw new TypeError("Use signal arithmetic inside gen(...)");}};
+}
+function gen(value) {
+  const expression = value && value.__signal ? value.expression
+    : {op:"constant",value:__ribberNumber(Number(value),"gen constant",-1000000,1000000)};
+  return {__gen:true,expression};
+}
+function cycle(frequency=1) { return __ribberSignal("cycle",frequency); }
+function beats(period=1) { return __ribberSignal("beats",period); }
+
+function __ribberHarmony(value) {
+  if (typeof value!=="string") throw new TypeError("Theory.degree expects a Roman numeral");
+  const match=/^(\+{0,2}|-{1,2})([ivIV]+)$/.exec(value);
+  if (!match) throw new RangeError("Unsupported Theory.degree: "+value);
+  const roman=match[2], index=["i","ii","iii","iv","v","vi","vii"].indexOf(roman.toLowerCase());
+  if (index<0 || (roman!==roman.toLowerCase() && roman!==roman.toUpperCase())) {
+    throw new RangeError("Unsupported Theory.degree: "+value);
+  }
+  const octave=match[1].length*(match[1].startsWith("-") ? -12 : 12);
+  return {offset:[0,2,3,5,7,8,10][index]+octave,scale:roman===roman.toLowerCase() ? "minor" : "major"};
+}
+Theory.__degree="i";
+const __ribberDegreeProperty = {
+  toString(){return Theory.__degree;},
+  seq(values,durations=1) {
+    values=__ribberArray(values,"Theory.degree");
+    const harmony=values.map(__ribberHarmony);
+    const rhythm=__ribberRhythm(durations);
+    Theory.__degree=String(values[0]);
+    Theory.__mode=harmony[0].scale;
+    __ribberCommands.push({op:"harmony",values:harmony,durations:rhythm.durations});
+    return Theory;
+  }
+};
+Object.defineProperty(Theory,"degree",{
+  get(){return __ribberDegreeProperty;},
+  set(value){__ribberDegreeProperty.seq([value],16);}
+});
+
+function __ribberConnect(source,effect,destination=Out,gain=1) {
+  source.__check();
+  if (!destination || (destination!==Out &&
+      (typeof destination.__alive!=="function" || !destination.__alive()))) {
+    throw new TypeError("connect expects a live effect bus or Out");
+  }
+  gain=__ribberNumber(gain,"connection gain",0,1);
+  const reaches=(bus,target,seen)=>{
+    if (bus===Out) return false;
+    if (bus===target) return true;
+    if (seen.includes(bus)) return false;
+    seen.push(bus);
+    return bus.__routes.some(route=>reaches(route.destination,target,seen));
+  };
+  if (effect && reaches(destination,source,[])) {
+    throw new RangeError("Effect routes must not contain cycles");
+  }
+  if (!source.__connected) {
+    source.__routes=[];
+    source.__connected=true;
+  }
+  const previous=source.__routes.find(route=>route.destination===destination);
+  if (previous) previous.gain=gain;
+  else source.__routes.push({destination,gain});
+  __ribberCommands.push({op:"connect",id:effect ? source.__effect : source.__id,
+    effect,destination:destination.__effect,gain});
+  return source;
+}
+function __ribberDisconnect(source,effect) {
+  source.__check();
+  source.__routes=[];
+  source.__connected=true;
+  __ribberCommands.push({op:"disconnect",id:effect ? source.__effect : source.__id,effect});
+  return source;
+}
+function __ribberFx(owners) {
+  const collection=[];
+  collection.add=function(effect) {
+    if (!effect || typeof effect.__alive!=="function" || !effect.__alive()) {
+      throw new TypeError("fx.add expects a live effect");
+    }
+    if (this.includes(effect)) throw new RangeError("This effect is already in the chain");
+    const endpoints=this.length ? [this[this.length-1]] : owners;
+    for (const endpoint of endpoints) endpoint.__check();
+    const routes=endpoints[0].__routes.slice();
+    if (endpoints.some(endpoint=>endpoint.__routes.length!==routes.length ||
+        endpoint.__routes.some((route,index)=>route.destination!==routes[index].destination || route.gain!==routes[index].gain))) {
+      throw new RangeError("Shared effects require matching source routes");
+    }
+    if (endpoints.some(endpoint=>endpoint.__connected)) {
+      effect.disconnect();
+      for (const route of routes) effect.connect(route.destination,route.gain);
+    }
+    for (const endpoint of endpoints) {
+      if (endpoint.__effect!==undefined) endpoint.disconnect();
+      else __ribberDisconnect(endpoint,false);
+      endpoint.connect(effect);
+    }
+    this.push(effect);
+    for (const owner of owners) {
+      if (!effect.__fxOwners.includes(owner)) effect.__fxOwners.push(owner);
+    }
+    return this;
+  };
+  return collection;
+}
+
 function lfo(frequency = 1, amplitude = 1, offset = 0, waveform = "sine") {
   __ribberNumber(frequency,"LFO frequency",0,100);
   __ribberNumber(amplitude,"LFO amplitude",-20000,20000);
@@ -178,7 +294,9 @@ var __ribberPresets = {
   "square.perc": {waveform:"square",attack:0.002,release:0.1},
   "bassPad": {waveform:"saw",gain:0.1,attack:0.02,decay:0.1,sustain:0.65,release:0.35},
   "cry": {waveform:"sine",gain:0.12,decay:0.1,sustain:0.4,release:0.25},
-  "short": {attack:0.002,release:0.05}
+  "short": {attack:0.002,release:0.05},
+  "acidBass2": {waveform:"saw",attack:0.002,decay:0.15,release:0.1,cutoff:0.5,q:0.5,filter:true},
+  "rhodes": {instrument:"rhodes",waveform:"sine",attack:0.005,decay:1.5,release:0.4,gain:0.15}
 };
 function Synth(preset = {}, options) {
   if (typeof preset === "string") {
@@ -190,8 +308,10 @@ function Synth(preset = {}, options) {
   }
   __ribberObject(options,"Synth");
   const config=Object.assign({
-    waveform:"sine",instrument:"synth",gain:0.15,pan:0,attack:0.01,decay:0,sustain:0,release:0.15,hold:0.2,voices:1
+    waveform:"sine",instrument:"synth",gain:0.15,pan:0,attack:0.01,decay:0,sustain:0,release:0.15,hold:0.2,voices:1,
+    saturation:0,glide:0,cutoff:1,q:0,filter:false
   },options);
+  if (Object.prototype.hasOwnProperty.call(config,"Q")) {config.q=config.Q;delete config.Q;}
   if (!["sine","saw","square","triangle"].includes(config.waveform)) throw new RangeError("Unsupported waveform");
   if (!Number.isInteger(config.voices) || config.voices<1 || config.voices>8) throw new RangeError("voices must be from 1 to 8");
   const id=__ribberSynths.findIndex(value=>value===null);
@@ -211,37 +331,59 @@ function Synth(preset = {}, options) {
   };
   note.seq.stop=()=>{check();__ribberCommands.push({op:"stop",id});return synth;};
   note.tidal=(pattern,duration=1)=>{check();__ribberCommands.push({op:"tidal",id,pattern,duration});return synth;};
+  function chord(values) {
+    check(); values=__ribberArray(values,"chord").map(__ribberDegree);
+    if (values.length>config.voices) throw new RangeError("Chord exceeds the synth's configured voices");
+    __ribberCommands.push({op:"chord",id,values}); return synth;
+  }
+  chord.seq=(values,durations=1)=>{
+    check();
+    values=__ribberArray(values,"chord").map(notes=>{
+      notes=__ribberArray(notes,"chord notes").map(__ribberDegree);
+      if (notes.length>config.voices) throw new RangeError("Chord exceeds the synth's configured voices");
+      return notes;
+    });
+    __ribberCommands.push({op:"chordsequence",id,values,durations:__ribberRhythm(durations).durations});
+    return synth;
+  };
+  chord.seq.stop=note.seq.stop;
   const synth={
     __id:id,
     note,
-    chord(values) {
-      check(); values=__ribberArray(values,"chord").map(__ribberDegree);
-      if (values.length>config.voices) throw new RangeError("Chord exceeds the synth's configured voices");
-      __ribberCommands.push({op:"chord",id,values}); return synth;
-    },
+    chord,
+    __check:check,__routes:[{destination:Out,gain:1}],__connected:false,
     connect(destination=Out,gain=1) {
       check();
-      if (!destination || (destination!==Out && (!destination.__alive() || destination.__effect===undefined))) {
-        throw new TypeError("connect expects a live effect bus or Out");
-      }
-      __ribberCommands.push({op:"connect",id,effect:false,destination:destination.__effect,gain:__ribberNumber(gain,"connection gain",0,1)});
+      if (synth.fx && synth.fx.length) synth.fx[synth.fx.length-1].connect(destination,gain);
+      else __ribberConnect(synth,false,destination,gain);
       return synth;
     },
     stop() {
       check(); alive=false; __ribberSynths[id]=null;
-      __ribberCommands.push({op:"dispose",id}); return synth;
+      __ribberCommands.push({op:"dispose",id});
+      for (const effect of __ribberEffects.slice()) {
+        if (!effect || !effect.__fxOwners.includes(synth)) continue;
+        effect.__fxOwners=effect.__fxOwners.filter(owner=>owner!==synth);
+        if (!effect.__fxOwners.length) effect.stop();
+      }
+      return synth;
     },
     __retire() { alive=false; },
   };
   synth.dispose=synth.stop;
-  for (const [property,min,max] of [["gain",0,1],["pan",-1,1],["frequency",20,10000]]) {
-    __ribberProperty(synth,property,property==="frequency" ? 130.8128 : config[property],min,max,control=>{
-      check(); __ribberCommands.push({op:"param",id,effect:false,parameter:property,control});
+  for (const [property,min,max] of [
+    ["gain",0,1],["pan",-1,1],["frequency",20,10000],["decay",0,10],
+    ["glide",0,1000],["cutoff",0,1],["Q",0,1],["saturation",0,100]
+  ]) {
+    __ribberProperty(synth,property,property==="frequency" ? 130.8128 : config[property==="Q" ? "q" : property],min,max,control=>{
+      check(); __ribberCommands.push({op:"param",id,effect:false,parameter:property==="Q" ? "q" : property,control});
     });
   }
   Object.defineProperty(synth,"loudness",{get:()=>synth.gain,set:value=>{synth.gain=value;}});
   Object.defineProperty(synth,"loudnessV",{get:()=>synth.gain,set:value=>{synth.gain=value;}});
   __ribberSynths[id]=synth;
+  synth.fx=__ribberFx([synth]);
+  if (preset==="rhodes") synth.fx.add(Delay({time:0.12,feedback:0.25,mix:0.18}));
   return synth;
 }
 for (let voices=1;voices<=8;voices++) {
@@ -256,16 +398,20 @@ function __ribberDrum(instrument,options) {
 function __ribberTrigger(synth) {
   function trigger(value=1) {
     __ribberNumber(value,"trigger",0,1);
-    if (value!==0 && value!==1) throw new RangeError("This release supports trigger values 0 (rest) or 1");
-    if (value===1) synth.note(0); return synth;
+    synth.__check();
+    if (value>0) __ribberCommands.push({op:"trigger",id:synth.__id,value});
+    return synth;
   }
   trigger.seq=(values=1,durations=1/4)=>{
-    const notes=__ribberArray(values,"trigger").map(value=>{
+    const velocities=__ribberArray(values,"trigger").map(value=>{
       if (value===null || value===0) return null;
-      if (value!==1) throw new RangeError("Trigger patterns currently support 0, 1, and null");
-      return 0;
+      return __ribberNumber(value,"trigger velocity",0,1);
     });
-    return synth.note.seq(notes,durations);
+    synth.__check();
+    const rhythm=__ribberRhythm(durations);
+    __ribberCommands.push({op:"sequence",id:synth.__id,values:velocities.map(value=>value===null ? null : 0),
+      velocities:velocities.map(value=>value===null ? 0 : value),durations:rhythm.durations,gates:rhythm.gates});
+    return synth;
   };
   trigger.seq.stop=synth.note.seq.stop;
   synth.trigger=trigger;
@@ -274,6 +420,29 @@ function __ribberTrigger(synth) {
 function Kick(options={}) { return __ribberDrum("kick",options); }
 function Snare(options={}) { return __ribberDrum("snare",options); }
 function Hat(options={}) { return __ribberDrum("hat",options); }
+function Drums(options={}) {
+  __ribberObject(options,"Drums");
+  const voices=[Kick(options),Snare(options),Hat(options)];
+  const drums={
+    kick:voices[0],snare:voices[1],hat:voices[2],
+    tidal(pattern,duration=1) {
+      if (typeof pattern!=="string") throw new TypeError("Drums.tidal expects a pattern string");
+      voices.forEach((voice,drum)=>{
+        voice.__check();
+        __ribberCommands.push({op:"drumtidal",id:voice.__id,drum,pattern,duration});
+      });
+      return drums;
+    },
+    stop(){voices.forEach(voice=>voice.stop());return drums;},
+    connect(destination=Out,gain=1){
+      if (drums.fx.length) drums.fx[drums.fx.length-1].connect(destination,gain);
+      else voices.forEach(voice=>voice.connect(destination,gain));
+      return drums;
+    }
+  };
+  drums.fx=__ribberFx(voices);
+  return drums;
+}
 function Sampler(path,options={}) {
   if (typeof path!=="string" || !path.length || path.length>4096) throw new TypeError("Sampler expects a local WAV path");
   const synth=Synth(Object.assign({attack:0.001,decay:0,sustain:1,hold:10,release:0.02},options));
@@ -285,27 +454,42 @@ function __ribberEffect(kind,options={}) {
   if (typeof options==="string") {
     if (options==="space" && kind==="reverb") options={feedback:0.85,mix:0.75};
     else if (options==="short" && kind==="delay") options={time:0.125,feedback:0.3,mix:0.35};
+    else if (kind==="delay" && /^\d+\/\d+$/.test(options)) {
+      const [numerator,denominator]=options.split("/").map(Number);
+      const fraction=__ribberNumber(numerator/denominator,"delay fraction",1/1024,4);
+      options={time:__ribberNumber(fraction*240/Clock.bpm,"delay time",0.001,2)};
+    }
     else throw new RangeError("Unsupported effect preset");
   }
   __ribberObject(options,kind);
   const id=__ribberEffects.findIndex(value=>value===null);
   if (id<0) throw new RangeError("At most 8 active effect buses");
-  const config=Object.assign({kind,time:0.25,feedback:0.35,mix:0.5,cutoff:1200,drive:2},options);
+  const driven=kind==="distortion" && Object.prototype.hasOwnProperty.call(options,"pregain");
+  const config=Object.assign({kind,time:0.25,feedback:0.35,mix:driven ? 1 : 0.5,cutoff:1200,drive:driven ? 1 : 2,pregain:1,postgain:1},options);
   let alive=true;
   const check=()=>{if(!alive)throw new Error("This effect was disposed");};
   const effect={
-    __effect:id,__alive:()=>alive,__retire:()=>{alive=false;},
+    __effect:id,__alive:()=>alive,__retire:()=>{alive=false;},__check:check,
+    __routes:[{destination:Out,gain:1}],__connected:false,
     bus(){check();return effect;},
     connect(destination=Out,gain=1){
-      check();
-      if (!destination || (destination!==Out && (!destination.__alive() || destination.__effect<=id))) {
-        throw new RangeError("Effect chains must connect to a later-created live bus or Out");
-      }
-      __ribberCommands.push({op:"connect",id,effect:true,destination:destination.__effect,gain:__ribberNumber(gain,"connection gain",0,1)});
-      return effect;
+      return __ribberConnect(effect,true,destination,gain);
     },
-    stop(){check();alive=false;__ribberEffects[id]=null;__ribberCommands.push({op:"effectstop",id});return effect;}
+    disconnect(){return __ribberDisconnect(effect,true);},
+    stop(){
+      check();alive=false;__ribberEffects[id]=null;
+      for (const source of [...__ribberSynths,...__ribberEffects]) {
+        if (!source) continue;
+        const previous=source.__routes.length;
+        source.__routes=source.__routes.filter(route=>route.destination!==effect);
+        if (source.__routes.length!==previous && !source.__routes.length) {
+          source.__routes=[{destination:Out,gain:1}];source.__connected=false;
+        }
+      }
+      __ribberCommands.push({op:"effectstop",id});return effect;
+    }
   };
+  Object.defineProperty(effect,"__fxOwners",{value:[],writable:true});
   const properties=[["mix",0,1]];
   if(kind==="filter")properties.push(["cutoff",20,20000]);
   if(kind==="delay"||kind==="reverb")properties.push(["feedback",0,0.95]);

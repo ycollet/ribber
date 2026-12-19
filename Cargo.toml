@@ -7,6 +7,9 @@ description = "A native audiovisual live-coding playground with a Gibber-style J
 
 [dependencies]
 boa_engine = "0.21"
+boa_ast = "0.21"
+boa_interner = "0.21"
+boa_parser = "0.21"
 bytemuck = { version = "1", features = ["derive"] }
 clap = { version = "4", features = ["derive"] }
 cpal = "0.16"

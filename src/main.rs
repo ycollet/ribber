@@ -90,7 +90,7 @@ fn run(cli: Cli) -> Result<(), String> {
             )?;
             let mut engine = Engine::new(48_000)?;
             for command in program.audio {
-                engine.apply(command);
+                engine.apply(command)?;
             }
             let file = OpenOptions::new()
                 .write(true)

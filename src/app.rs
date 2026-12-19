@@ -561,6 +561,10 @@ impl eframe::App for App {
                             include_str!("../examples/patterns.js"),
                         ),
                         ("CSG and animation", include_str!("../examples/graphics.js")),
+                        (
+                            "Acid bass and drums",
+                            include_str!("../examples/acid-dorian.js"),
+                        ),
                     ] {
                         if ui.button(name).clicked() {
                             self.source = source.into();
@@ -647,7 +651,10 @@ impl eframe::App for App {
             if ready && !self.smoke_submitted {
                 self.smoke_submitted = true;
                 self.help.open(ctx);
-                self.submit("var smokeSynth=Synth({gain:0});smokeSynth.note.seq([0,2,4],1/8);console.log('script worker ready');Difference(Sphere(0.9),Box(0.3,0.3,2)).render();".into());
+                self.submit(format!(
+                    "Out.gain=0;\n{}\nconsole.log('script worker ready');Difference(Sphere(0.9),Box(0.3,0.3,2)).render();",
+                    include_str!("../examples/acid-dorian.js")
+                ));
             }
             if self.started.elapsed() > Duration::from_secs(10) {
                 self.smoke_failed.store(true, Ordering::Relaxed);

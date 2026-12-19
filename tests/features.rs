@@ -26,7 +26,7 @@ fn local_samples_load_relative_to_the_script_and_play_in_the_native_engine() {
     let program = runtime.evaluate("Sampler('tone.wav').trigger(1);").unwrap();
     let mut engine = Engine::new(48_000).unwrap();
     for command in program.audio {
-        engine.apply(command);
+        engine.apply(command).unwrap();
     }
     assert!((0..1500).any(|_| engine.next_sample().abs() > 0.01));
     for _ in 0..5000 {
@@ -74,6 +74,7 @@ fn every_bundled_example_passes_native_validation() {
         include_str!("../examples/polyphony.js"),
         include_str!("../examples/patterns.js"),
         include_str!("../examples/graphics.js"),
+        include_str!("../examples/acid-dorian.js"),
     ] {
         Runtime::new().unwrap().evaluate(source).unwrap();
     }
@@ -164,5 +165,32 @@ fn csg_depth_limit_bounds_the_gpu_evaluation_stack() {
         runtime
             .evaluate("tree=Union(leaf,tree);tree.render();")
             .is_err()
+    );
+}
+
+#[test]
+fn original_acid_dorian_script_renders_through_the_full_harmony_cycle() {
+    let source = include_str!("../examples/acid-dorian.js");
+    let program = Runtime::new().unwrap().evaluate(source).unwrap();
+    let mut engine = Engine::new(8000).unwrap();
+    for command in program.audio {
+        engine.apply(command).unwrap();
+    }
+    let mut peaks = [0.0_f32; 33];
+    for frame in 0..33 * 8000 {
+        for sample in engine.next_frame() {
+            assert!(sample.is_finite() && sample.abs() <= 1.0);
+            peaks[frame / 8000] = peaks[frame / 8000].max(sample.abs());
+        }
+    }
+    assert!(peaks.iter().all(|peak| *peak > 0.001), "{peaks:?}");
+    engine.emergency_stop();
+    assert_eq!(engine.next_frame(), [0.0; 2]);
+    assert!(
+        Command::new(env!("CARGO_BIN_EXE_ribber"))
+            .args(["check", "examples/acid-dorian.js"])
+            .status()
+            .unwrap()
+            .success()
     );
 }

@@ -116,15 +116,15 @@ For example, `melody.pan = lfo(0.2, 0.8, 0)` moves the sound between channels.
 | --- | --- |
 | Synths | `Synth(options)`, `Synth("preset", options)`, `Synth[1]` through `Synth[8]`, `Monosynth` |
 | Oscillators | `sine`, `saw`, `square`, `triangle` |
-| Constructor options | `gain`, `pan`, `attack`, `decay`, `sustain`, `release`, `hold`, `voices`, `waveform` |
-| Approximate presets | `sine`, `square.perc`, `bassPad`, `cry`, `short` |
-| Playing | `.note(degree)`, `.chord(degrees)`, `.note.seq(values, durations)`, `.note.tidal(text, duration)` |
-| Controls | Mutable/sequenced/modulated `gain`, `pan`, `frequency`; `loudness` and `loudnessV` alias gain |
-| Drums | `Kick()`, `Snare()`, `Hat()`, each with `.trigger(value)` and `.trigger.seq(values, durations)` |
+| Constructor options | `gain`, `pan`, `attack`, `decay`, `sustain`, `release`, `hold`, `voices`, `waveform`, `saturation`, `glide`, `cutoff`, `Q` |
+| Approximate presets | `sine`, `square.perc`, `bassPad`, `cry`, `short`, `acidBass2`, `rhodes` |
+| Playing | `.note(degree)`, `.chord(degrees)`, `.note.seq(values, durations)`, `.chord.seq(chords, durations)`, `.note.tidal(text, duration)` |
+| Controls | Mutable/sequenced/modulated `gain`, `pan`, `frequency`, `decay`, `glide`, `cutoff`, `Q`, `saturation`; `loudness` and `loudnessV` alias gain |
+| Drums | `Kick()`, `Snare()`, `Hat()`; `.trigger(value)` and `.trigger.seq(values, durations)`; `Drums().tidal(text)` |
 | Samples | `Sampler("local.wav", options)`, with the same trigger interface |
-| Effects | `Delay`, `Reverb`, `Filter`, `Distortion`; `.bus()`, `.connect(bus, gain)` |
+| Effects | `Delay`, `Reverb`, `Filter`, `Distortion`; `.bus()`, multiple `.connect(bus, gain)` sends, `.fx.add(effect)` |
 | Effect controls | `mix`; filter `cutoff`; delay/reverb `feedback`, including `.seq` and LFO assignment |
-| Theory | `Theory.root`: note name or MIDI root; `Theory.mode`: minor, major, dorian, pentatonic, chromatic, aeolian, ionian |
+| Theory | `Theory.root`: note name or MIDI root; `Theory.mode`: minor, major, dorian, pentatonic, chromatic, aeolian, ionian; `Theory.degree.seq(values, durations)` |
 | Pattern tools | `Pattern(values).reverse().rotate(n).transpose(n).shuffle()`, `Euclid(pulses, steps, rotation)` |
 | Modulation | `lfo(frequencyHz, amplitude, offset, waveform)`; `sine(frequencyHz, amplitude, offset)` for note patterns |
 | Transport | `Clock.bpm`, `.time` in seconds, `.position` in whole notes, `.pause()`, `.resume()`, `.quantize`; `Out.gain` |
@@ -144,7 +144,8 @@ pad.chord([0, 2, 4, 7]);
 Kick().trigger.seq(1, Euclid(4, 16));
 ```
 
-Drum/sample triggers support `1` (play), `0` and `null` (rest), not fractional velocity.
+Drum/sample triggers support strengths from `0` to `1`; `0` and `null` are rests.
+For example, `Hat().trigger.seq([1, .5], 1/8)` alternates full and half-strength hits.
 Samples use regular local Waveform Audio File Format (WAV) files, up to eight mebibytes (MiB).
 Ribber validates mono/stereo pulse-code modulation (PCM) or floating-point data.
 It decodes samples outside the interface and audio threads.
@@ -154,9 +155,13 @@ For example, `Sampler("kick.wav").trigger(1)` plays a sample beside your saved s
 Other codecs and browser addresses are unsupported.
 
 Effects are simple native implementations, not upstream equivalents.
-Synths connect to one destination.
-Effect chains must connect to a later-created live effect or `Out`.
-This prevents feedback routing cycles.
+Synths and effects can send to multiple destinations.
+The first explicit connection replaces the default direct output.
+Connecting the same destination again updates its gain.
+Effect chains can connect to any live effect or `Out`, regardless of creation order.
+Ribber rejects feedback routing cycles.
+For example, `pad.connect(echo, .25).connect(verb, .125)` sends to two buses.
+Use `pad.fx.add(Distortion({pregain: 2, postgain: .5}))` to insert an effect before its output routes.
 
 `synth.note.seq.stop()` stops sequencing but preserves the object.
 `synth.stop()` / `.dispose()` retires it and frees its slot.
@@ -169,6 +174,63 @@ The Tidal-style parser supports integer notes, `~` rests, `[]` subdivisions, `<>
 Pattern expansion has fixed limits.
 For example, `melody.note.tidal("0 ~ [2 4]", 1/4)` combines notes, a rest, and a subdivision.
 It is not full TidalCycles or Gibber's complete pattern language.
+
+### Upstream acid bass example
+
+[`examples/acid-dorian.js`](examples/acid-dorian.js) preserves the user-supplied example from [Gibber](https://github.com/gibber-cc/gibber).
+Open it from **Examples > Acid bass and drums**, then click **Run**.
+Click **Stop** before rerunning the whole example to free its instruments and effects.
+You can also validate it without opening a window:
+
+```sh
+cargo run --release -- check examples/acid-dorian.js
+```
+
+The script uses native approximations, not Gibber's original sound generators.
+`acidBass2` uses a saw oscillator, saturation, and a resonant low-pass filter.
+`rhodes` uses frequency modulation, decaying harmonics, and a short built-in delay.
+Its delay appears at `pad.fx[0]`.
+For example, `Synth[4]('rhodes', {decay: 8})` creates four voices with a long decay.
+
+`Delay('1/6')` converts a whole-note fraction to seconds using the tempo when you create it.
+At 120 BPM, this example delays sound by one third of a second.
+Later tempo changes do not retime an existing delay.
+`Reverb('space')` selects a long native reverb.
+Distortion supports `pregain` up to 100 and `postgain` up to 10.
+For example, `Distortion({pregain: 100, postgain: .1})` heavily distorts sound while reducing its output.
+
+Synth `cutoff` and `Q` use normalized values from `0` to `1`.
+Cutoff maps logarithmically from 20 to 20000 Hz.
+`Q` controls resonance.
+Glide uses milliseconds; envelope decay uses seconds.
+For example, `bass.glide.seq([1, 100], 1/4)` alternates short and long pitch slides.
+
+`gen(...)` supports numbers, captured numeric variables/properties, and `+`, `-`, `*`, `/` arithmetic.
+It also supports `cycle(frequency)` and `beats(period)`.
+Ribber parses these expressions into bounded native signals.
+It evaluates them in the audio engine, without running JavaScript in the audio callback.
+Captured variables retain their values from assignment time.
+`cycle` produces a sine wave between `-1` and `1`.
+`beats(16)` gives the frequency of one cycle per sixteen quarter notes.
+Beat-based oscillators follow tempo changes without resetting their phase.
+For example, `hat.decay = gen(.02 + cycle(beats(16) * 4) * .0125)` varies the hat's decay.
+Signals allow 32 nodes and 16 nesting levels.
+Ribber rejects unsupported operations, division across zero, and signals exceeding a property's range.
+General genish graphs remain unsupported.
+
+`Drums()` combines kick, snare, and hat instruments.
+Its patterns recognize `kd`, `sd`, and `hh`/`ch`.
+Brackets subdivide time; commas combine parallel patterns.
+For example, `drums.tidal('kd [kd, sd]')` plays kick and snare together on the second step.
+The kit's `.fx` collection applies shared effects to its instruments.
+
+`Theory.degree` accepts Roman numerals from `i` through `vii`, including uppercase forms and octave prefixes.
+Lowercase selects minor; uppercase selects major.
+Each `-` lowers the root by an octave; each `+` raises it.
+Up to two octave prefixes are supported.
+Offsets follow the minor-key degree intervals.
+For example, `Theory.degree.seq(['i', '-iv', '-V'], [8, 4, 4])` sequences root offsets and modes.
+Native sequencing does not update JavaScript property getters on each audio sample.
 
 ## Graphics and animation
 
@@ -267,7 +329,7 @@ For example, creating 17 active synths exceeds the synth limit.
 Ribber does not implement:
 
 - Arbitrary Gibber compatibility.
-- General signal-expression translation or genish.
+- Full genish graphs and arbitrary signal-expression translation.
 - MIDI, live audio input, collaboration, or browser services.
 - Full Tidal, arbitrary meshes, or upstream DSP/rendering equivalence.
 
@@ -287,7 +349,7 @@ cargo run --quiet -- --smoke-test
 ```
 
 The ignored GPU checks cover geometry, distance evaluation, and cached preview rendering.
-The native smoke test starts a silent sequenced synth, executes JavaScript, and renders CSG frames.
+The native smoke test runs the acid bass example with muted output and renders CSG frames.
 It closes automatically without modifying editor recovery data.
 
 Generate notices, then build packages with Python 3:

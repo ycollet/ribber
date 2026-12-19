@@ -1,0 +1,386 @@
+use std::ops::ControlFlow;
+
+use boa_ast::{
+    Position, Spanned,
+    expression::Expression,
+    scope::Scope,
+    visitor::{VisitWith, Visitor},
+};
+use boa_interner::{Interner, ToInternedString};
+use boa_parser::{Parser, Source};
+use serde::{Deserialize, Serialize};
+
+const MAX_NODES: usize = 32;
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(tag = "op", rename_all = "lowercase", deny_unknown_fields)]
+pub enum RawSignal {
+    Constant { value: f64 },
+    Add { left: Box<Self>, right: Box<Self> },
+    Sub { left: Box<Self>, right: Box<Self> },
+    Mul { left: Box<Self>, right: Box<Self> },
+    Div { left: Box<Self>, right: Box<Self> },
+    Cycle { value: Box<Self> },
+    Beats { value: Box<Self> },
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+enum Operation {
+    #[default]
+    Add,
+    Sub,
+    Mul,
+    Div,
+    Constant(f64),
+    Cycle,
+    Beats,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct Signal {
+    operations: [Operation; MAX_NODES],
+    len: usize,
+}
+
+impl RawSignal {
+    pub fn compile(&self, min: f64, max: f64) -> Result<Signal, String> {
+        let mut signal = Signal {
+            operations: [Operation::default(); MAX_NODES],
+            len: 0,
+        };
+        let (low, high) = self.append(&mut signal, 0)?;
+        if low < min || high > max {
+            return Err(format!(
+                "Signal range [{low}, {high}] exceeds [{min}, {max}]"
+            ));
+        }
+        Ok(signal)
+    }
+
+    fn append(&self, signal: &mut Signal, depth: usize) -> Result<(f64, f64), String> {
+        if depth > 16 || signal.len == MAX_NODES {
+            return Err("Signals allow at most 32 nodes and 16 nesting levels".into());
+        }
+        let (operation, bounds) = match self {
+            Self::Constant { value } => {
+                if !value.is_finite() || value.abs() > 1_000_000.0 {
+                    return Err("Signal constants must be finite and within +/-1000000".into());
+                }
+                (Operation::Constant(*value), (*value, *value))
+            }
+            Self::Cycle { value } => {
+                let bounds = value.append(signal, depth + 1)?;
+                if bounds.0 < 0.0 || bounds.1 > 100.0 {
+                    return Err("cycle frequency must remain between 0 and 100 Hz".into());
+                }
+                (Operation::Cycle, (-1.0, 1.0))
+            }
+            Self::Beats { value } => {
+                let bounds = value.append(signal, depth + 1)?;
+                if bounds.0 < 1.0 / 64.0 || bounds.1 > 1024.0 {
+                    return Err(
+                        "beats periods must remain between 1/64 and 1024 quarter notes".into(),
+                    );
+                }
+                (
+                    Operation::Beats,
+                    (20.0 / 60.0 / bounds.1, 400.0 / 60.0 / bounds.0),
+                )
+            }
+            Self::Add { left, right }
+            | Self::Sub { left, right }
+            | Self::Mul { left, right }
+            | Self::Div { left, right } => {
+                let a = left.append(signal, depth + 1)?;
+                let b = right.append(signal, depth + 1)?;
+                match self {
+                    Self::Add { .. } => (Operation::Add, (a.0 + b.0, a.1 + b.1)),
+                    Self::Sub { .. } => (Operation::Sub, (a.0 - b.1, a.1 - b.0)),
+                    Self::Mul { .. } | Self::Div { .. } => {
+                        let (operation, b) = if matches!(self, Self::Div { .. }) {
+                            if b.0 <= 0.0 && b.1 >= 0.0 {
+                                return Err("Signal division cannot cross zero".into());
+                            }
+                            (Operation::Div, (1.0 / b.1, 1.0 / b.0))
+                        } else {
+                            (Operation::Mul, b)
+                        };
+                        let values = [a.0 * b.0, a.0 * b.1, a.1 * b.0, a.1 * b.1];
+                        (
+                            operation,
+                            (
+                                values.into_iter().fold(f64::INFINITY, f64::min),
+                                values.into_iter().fold(f64::NEG_INFINITY, f64::max),
+                            ),
+                        )
+                    }
+                    _ => unreachable!(),
+                }
+            }
+        };
+        if !bounds.0.is_finite() || !bounds.1.is_finite() || signal.len == MAX_NODES {
+            return Err("Signal is too large or has non-finite bounds".into());
+        }
+        signal.operations[signal.len] = operation;
+        signal.len += 1;
+        Ok(bounds)
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct SignalState {
+    phases: [f64; MAX_NODES],
+    seconds: f64,
+    position: f64,
+}
+
+impl SignalState {
+    pub fn new(position: f64, seconds: f64) -> Self {
+        Self {
+            phases: [0.0; MAX_NODES],
+            position,
+            seconds,
+        }
+    }
+
+    pub fn value(&mut self, signal: Signal, position: f64, seconds: f64) -> f64 {
+        let dt = (seconds - self.seconds).max(0.0);
+        let beat_rate = if dt > 0.0 {
+            (position - self.position).max(0.0) * 4.0 / dt
+        } else {
+            2.0
+        };
+        self.seconds = seconds;
+        self.position = position;
+        let mut stack = [0.0; MAX_NODES];
+        let mut count = 0;
+        for (index, operation) in signal.operations[..signal.len].iter().enumerate() {
+            match *operation {
+                Operation::Constant(value) => {
+                    stack[count] = value;
+                    count += 1;
+                }
+                Operation::Cycle => {
+                    self.phases[index] = (self.phases[index] + stack[count - 1] * dt).fract();
+                    stack[count - 1] = (self.phases[index] * std::f64::consts::TAU).sin();
+                }
+                Operation::Beats => stack[count - 1] = beat_rate / stack[count - 1],
+                operation => {
+                    let right = stack[count - 1];
+                    count -= 1;
+                    let left = &mut stack[count - 1];
+                    *left = match operation {
+                        Operation::Add => *left + right,
+                        Operation::Sub => *left - right,
+                        Operation::Mul => *left * right,
+                        Operation::Div => *left / right,
+                        _ => unreachable!(),
+                    };
+                }
+            }
+        }
+        stack[0]
+    }
+}
+
+fn expression(source: &Expression, interner: &Interner, depth: usize) -> Result<String, String> {
+    if depth > 16 {
+        return Err("gen expressions may nest at most 16 levels".into());
+    }
+    let child = |node: &Expression| expression(node, interner, depth + 1);
+    match source {
+        Expression::Binary(binary) => {
+            let op = match binary.op().to_string().as_str() {
+                "+" => "add",
+                "-" => "sub",
+                "*" => "mul",
+                "/" => "div",
+                _ => return Err("gen supports only +, -, *, and / arithmetic".into()),
+            };
+            Ok(format!(
+                "__ribberSignal('{op}',{}, {})",
+                child(binary.lhs())?,
+                child(binary.rhs())?
+            ))
+        }
+        Expression::Parenthesized(value) => child(value.expression()),
+        Expression::Unary(value) => match value.op().to_string().as_str() {
+            "-" => Ok(format!(
+                "__ribberSignal('sub',0,{})",
+                child(value.target())?
+            )),
+            "+" => child(value.target()),
+            _ => Err("Unsupported unary operator in gen expression".into()),
+        },
+        Expression::Call(call) => {
+            let name = call.function().to_interned_string(interner);
+            if !matches!(name.as_str(), "cycle" | "beats") || call.args().len() != 1 {
+                return Err("gen supports cycle(frequency) and beats(period) calls".into());
+            }
+            Ok(format!(
+                "__ribberSignal('{name}',{})",
+                child(&call.args()[0])?
+            ))
+        }
+        Expression::Literal(_) | Expression::Identifier(_) | Expression::PropertyAccess(_) => {
+            Ok(source.to_interned_string(interner))
+        }
+        _ => Err(
+            "Unsupported gen expression; use numbers, properties, arithmetic, cycle, and beats"
+                .into(),
+        ),
+    }
+}
+
+fn offset(source: &str, target: Position) -> Result<usize, String> {
+    let (mut line, mut column) = (1, 1);
+    let mut previous_cr = false;
+    for (index, ch) in source
+        .char_indices()
+        .chain(std::iter::once((source.len(), '\0')))
+    {
+        if ch == '\n' && previous_cr {
+            previous_cr = false;
+            continue;
+        }
+        if line == target.line_number() && column == target.column_number() {
+            return Ok(index);
+        }
+        if matches!(ch, '\n' | '\r' | '\u{2028}' | '\u{2029}') {
+            line += 1;
+            column = 1;
+        } else {
+            column += 1;
+        }
+        previous_cr = ch == '\r';
+    }
+    Err("Cannot locate gen expression in source".into())
+}
+
+pub fn transform(source: &str) -> Result<String, String> {
+    if !source.contains("gen") && !source.contains("\\u") {
+        return Ok(source.into());
+    }
+    let mut interner = Interner::default();
+    let script = Parser::new(Source::from_bytes(source))
+        .parse_script(&Scope::new_global(), &mut interner)
+        .map_err(|error| format!("JavaScript: {error}"))?;
+    struct Collector<'a> {
+        interner: &'a Interner,
+        source: &'a str,
+        replacements: Vec<(usize, usize, String)>,
+    }
+    impl<'ast> Visitor<'ast> for Collector<'_> {
+        type BreakTy = String;
+        fn visit_expression(&mut self, node: &'ast Expression) -> ControlFlow<String> {
+            if let Expression::Call(call) = node
+                && matches!(call.function(), Expression::Identifier(_))
+                && call.function().to_interned_string(self.interner) == "gen"
+            {
+                let rewrite = || -> Result<_, String> {
+                    if call.args().len() != 1 {
+                        return Err("gen expects one signal expression".into());
+                    }
+                    let start = offset(self.source, call.function().span().start())?;
+                    let end = offset(self.source, call.span().end())?;
+                    let mut replacement =
+                        format!("gen({})", expression(&call.args()[0], self.interner, 0)?);
+                    for ch in self.source[start..end]
+                        .chars()
+                        .filter(|ch| matches!(ch, '\n' | '\r' | '\u{2028}' | '\u{2029}'))
+                    {
+                        replacement.push(ch);
+                    }
+                    Ok((start, end, replacement))
+                };
+                match rewrite() {
+                    Ok(replacement) => self.replacements.push(replacement),
+                    Err(error) => return ControlFlow::Break(error),
+                }
+                return ControlFlow::Continue(());
+            }
+            node.visit_with(self)
+        }
+    }
+    let mut collector = Collector {
+        interner: &interner,
+        source,
+        replacements: Vec::new(),
+    };
+    if let ControlFlow::Break(error) = script.visit_with(&mut collector) {
+        return Err(error);
+    }
+    collector
+        .replacements
+        .sort_by_key(|replacement| replacement.0);
+    let mut result = source.to_owned();
+    for (start, end, replacement) in collector.replacements.into_iter().rev() {
+        result.replace_range(start..end, &replacement);
+    }
+    Ok(result)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::scripting::Runtime;
+
+    #[test]
+    fn signal_arithmetic_tracks_time_and_tempo_without_phase_jumps() {
+        let raw = RawSignal::Add {
+            left: Box::new(RawSignal::Constant { value: 0.5 }),
+            right: Box::new(RawSignal::Mul {
+                left: Box::new(RawSignal::Cycle {
+                    value: Box::new(RawSignal::Beats {
+                        value: Box::new(RawSignal::Constant { value: 4.0 }),
+                    }),
+                }),
+                right: Box::new(RawSignal::Constant { value: 0.49 }),
+            }),
+        };
+        let signal = raw.compile(0.0, 1.0).unwrap();
+        let mut state = SignalState::new(0.0, 0.0);
+        assert!((state.value(signal, 0.25, 0.5) - 0.99).abs() < 1e-10);
+        assert!((state.value(signal, 0.75, 1.0) - 0.01).abs() < 1e-10);
+        assert!((state.value(signal, 0.75, 1.0) - 0.01).abs() < 1e-10);
+    }
+
+    #[test]
+    fn transformation_preserves_strings_comments_unicode_and_source_lines() {
+        let source = "// gen(ignored)\r\nvar text='🎵 gen(1)';var regex=/gen\\(.*\\)/;\r\n\
+            var s=Synth();s.gain=gen(\r\n0.1 + cycle(.1) * .05\r\n);\r\nconsole.log('after');";
+        let rewritten = transform(source).unwrap();
+        assert!(rewritten.contains("'🎵 gen(1)'"));
+        assert!(rewritten.contains("/gen\\(.*\\)/"));
+        assert_eq!(source.lines().count(), rewritten.lines().count());
+        let program = Runtime::new().unwrap().evaluate(source).unwrap();
+        assert_eq!(program.logs[0].1, "after");
+        Runtime::new()
+            .unwrap()
+            .evaluate("var s=Synth();s.gain=gen(.1+cycle(.1)*.05);s.pan=gen(-cycle(.2)/2);")
+            .unwrap();
+        let source = "// header\r\ngen(.5 + cycle(.1)*.2);\r\nconsole.log('after');";
+        let rewritten = transform(source).unwrap();
+        assert_eq!(source.lines().count(), rewritten.lines().count());
+        Runtime::new().unwrap().evaluate(source).unwrap();
+    }
+
+    #[test]
+    fn unsafe_or_unsupported_signal_expressions_are_explicit_errors() {
+        for source in [
+            "Synth().gain=gen(1/0);",
+            "Synth().gain=gen(.5+cycle(.1));",
+            "Synth().gain=gen(cycle(-1));",
+            "Synth().gain=gen(cycle(101));",
+            "Synth().gain=gen(cycle(beats(0)));",
+            "Synth().gain=gen(Math.random());",
+            "Synth().gain=gen(.2 ** 2);",
+            "Synth().gain=gen(.2, .3);",
+        ] {
+            assert!(
+                Runtime::new().unwrap().evaluate(source).is_err(),
+                "{source}"
+            );
+        }
+    }
+}

@@ -24,6 +24,7 @@ struct Shared {
     bpm: AtomicU64,
     volume: AtomicU64,
     running: AtomicBool,
+    command_error: AtomicBool,
 }
 
 impl Default for Shared {
@@ -37,6 +38,7 @@ impl Default for Shared {
             bpm: AtomicU64::new(120.0_f64.to_bits()),
             volume: AtomicU64::new(0.8_f64.to_bits()),
             running: AtomicBool::new(true),
+            command_error: AtomicBool::new(false),
         }
     }
 }
@@ -220,8 +222,13 @@ impl AudioOutput {
     pub fn clock(&self) -> ClockSnapshot {
         self.shared.clock()
     }
-    pub fn errors(&self) -> impl Iterator<Item = cpal::StreamError> + '_ {
-        self.errors.try_iter()
+    pub fn errors(&self) -> impl Iterator<Item = String> + '_ {
+        self.errors.try_iter().map(|error| error.to_string()).chain(
+            self.shared
+                .command_error
+                .swap(false, Ordering::AcqRel)
+                .then(|| "Rejected cyclic audio effect routing".to_owned()),
+        )
     }
 }
 
@@ -244,7 +251,12 @@ fn consume(
             continue;
         }
         for command in batch.commands() {
-            engine.apply(command.clone());
+            if engine.apply(command.clone()).is_err() {
+                shared.command_error.store(true, Ordering::Release);
+                shared.generation.fetch_add(1, Ordering::AcqRel);
+                engine.reset();
+                return;
+            }
         }
     }
     shared.acknowledged.store(expected, Ordering::Release);
@@ -325,6 +337,42 @@ mod tests {
     }
 
     #[test]
+    fn cyclic_native_routes_publish_an_error_and_invalidate_queued_commands() {
+        let (mut producer, mut consumer) = RingBuffer::new(4);
+        let config = crate::engine::EffectConfig::default();
+        let batch = Arc::new(
+            CommandBatch::new(&[
+                AudioCommand::Effect { id: 0, config },
+                AudioCommand::Effect { id: 1, config },
+                AudioCommand::Connect {
+                    id: 0,
+                    effect: true,
+                    destination: Some(1),
+                    gain: 1.0,
+                },
+                AudioCommand::Connect {
+                    id: 1,
+                    effect: true,
+                    destination: Some(0),
+                    gain: 1.0,
+                },
+            ])
+            .unwrap(),
+        );
+        producer.push(batch.clone()).unwrap();
+        producer.push(batch.clone()).unwrap();
+        let shared = Shared::default();
+        let mut engine = Engine::new(8000).unwrap();
+        let mut generation = 0;
+        consume(&mut consumer, &mut engine, &shared, &mut generation);
+        assert!(shared.command_error.load(Ordering::Acquire));
+        assert_eq!(shared.generation.load(Ordering::Acquire), 1);
+        consume(&mut consumer, &mut engine, &shared, &mut generation);
+        assert_eq!(engine.next_frame(), [0.0; 2]);
+        assert_eq!(consumer.slots(), 0);
+    }
+
+    #[test]
     fn queued_commands_cannot_overwrite_newer_ui_transport_and_volume() {
         let (mut producer, mut consumer) = RingBuffer::new(4);
         let batch = Arc::new(
@@ -359,6 +407,38 @@ mod tests {
             .spawn(move || {
                 consume(&mut consumer, &mut engine, &Shared::default(), &mut 0);
                 assert_eq!(engine.bpm(), 150.0);
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+        assert_eq!(Arc::strong_count(&batch), 1);
+    }
+
+    #[test]
+    fn upstream_example_runs_on_a_small_audio_stack_without_worker_callbacks() {
+        let program = Runtime::new()
+            .unwrap()
+            .evaluate(include_str!("../examples/acid-dorian.js"))
+            .unwrap();
+        assert!(!program.has_onframe);
+        let batch = Arc::new(CommandBatch::new(&program.audio).unwrap());
+        let (mut producer, mut consumer) = RingBuffer::new(4);
+        producer.push(batch.clone()).unwrap();
+        let mut engine = Box::new(Engine::new(8000).unwrap());
+        std::thread::Builder::new()
+            .stack_size(128 * 1024)
+            .spawn(move || {
+                let shared = Shared::default();
+                consume(&mut consumer, &mut engine, &shared, &mut 0);
+                assert!(!shared.command_error.load(Ordering::Acquire));
+                let mut peak = 0.0_f32;
+                for _ in 0..8000 {
+                    for sample in engine.next_frame() {
+                        assert!(sample.is_finite());
+                        peak = peak.max(sample.abs());
+                    }
+                }
+                assert!(peak > 0.001);
             })
             .unwrap()
             .join()

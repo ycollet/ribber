@@ -3261,7 +3261,10 @@ dependencies = [
 name = "ribber"
 version = "0.2.0"
 dependencies = [
+ "boa_ast",
  "boa_engine",
+ "boa_interner",
+ "boa_parser",
  "bytemuck",
  "clap",
  "cpal",
