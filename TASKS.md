@@ -398,6 +398,35 @@ Do not claim complete TidalCycles compatibility.
 **Evidence:** [tidal.js], [intro.js], [soundfont.js].
 **Dependencies:** T03, T06, T12, T15, T20.
 
+#### Investigate reusable JavaScript pattern engines
+
+Prefer [Gibber's tidal.pegjs](https://github.com/gibber-cc/tidal.pegjs) for Gibber compatibility.
+It provides pattern parsing and time-based event queries.
+[TidalJS](https://github.com/hexplus/tidaljs) is a separate implementation with a browser Web Audio layer.
+Neither library currently loads directly into Ribber.
+This proposal requires investigation, not immediate replacement of the native parser.
+
+- [ ] Compare extending Rust's parser with bundling `tidal.pegjs` inside the existing JavaScript worker.
+- [ ] Identify the parser version used by the pinned Gibber bundle before choosing a dependency revision.
+- [ ] Test the generated parser and its dependencies under Boa without browser globals or Node.js.
+- [ ] Define an adapter from queried pattern events to bounded native audio commands.
+- [ ] Preserve rational event times until conversion into native sample positions.
+- [ ] Define bounded query windows, event limits, look-ahead scheduling, and explicit overload errors.
+- [ ] Test tempo changes, pause/resume, pattern replacement, and clear/reset without duplicate or missed events.
+- [ ] Preserve existing `.tidal(...)` calls and avoid colliding with Ribber's `Pattern(values)` helper.
+- [ ] Compare upstream example event traces against both implementations before selecting a default.
+- [ ] Evaluate TidalJS's pattern-only layer separately if broader transformations are needed.
+- [ ] Keep Rust responsible for sound generation and final scheduling; do not run JavaScript in audio callbacks.
+- [ ] Bundle any accepted library locally; do not add automatic downloads or arbitrary library loading.
+- [ ] Verify licenses for the selected revisions, generated bundles, and dependencies; include required notices.
+
+**Proposed example:** `TidalPattern('[0 [1 2]*4 <5 6 7> 8]').query(0, 1)`.
+`TidalPattern` would be a new binding, not an existing Ribber function.
+Both projects declare MIT licensing; verify the complete selected dependency set before distribution.
+**Acceptance:** supported patterns produce correct native event traces offline, without browser audio or a Node.js runtime.
+Integration must preserve worker deadlines, resource bounds, and existing native-pattern behavior.
+**Decision:** choose Rust expansion, a bundled parser adapter, or an optional compatibility backend after the comparison.
+
 ### T22: Add audio analysis and audiovisual mapping
 
 FFT means fast Fourier transform, a method for measuring frequency content.
