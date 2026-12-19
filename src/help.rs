@@ -35,8 +35,17 @@ pub struct HelpViewer {
 
 impl Default for HelpViewer {
     fn default() -> Self {
-        let mut viewer = Self::new(include_str!("../README.md"));
+        let mut viewer = Self::new(include_str!("../DOCUMENTATION.md"));
+        viewer.document_links.push(("DOCUMENTATION.md", 0));
+        viewer.markdown_cache.add_link_hook("DOCUMENTATION.md");
+        for (index, section) in viewer.sections.iter().enumerate() {
+            if section.title == "Run" {
+                viewer.document_links.push(("DOCUMENTATION.md#run", index));
+                viewer.markdown_cache.add_link_hook("DOCUMENTATION.md#run");
+            }
+        }
         for (path, title, body) in [
+            ("README.md", "Quick start", include_str!("../README.md")),
             ("LICENSE", "MIT license", include_str!("../LICENSE")),
             (
                 "compatibility/upstream.toml",
@@ -266,62 +275,92 @@ mod tests {
     }
 
     #[test]
-    fn relative_license_link_opens_the_embedded_license() {
-        let ctx = egui::Context::default();
-        let mut viewer = HelpViewer::default();
-        viewer.open(&ctx);
-        viewer.selected = viewer
-            .sections
-            .iter()
-            .position(|section| section.title == "License")
-            .unwrap();
-        let mut draw = |events| {
-            ctx.run(
-                egui::RawInput {
-                    events,
-                    screen_rect: Some(egui::Rect::from_min_size(
-                        egui::Pos2::ZERO,
-                        egui::vec2(1000.0, 800.0),
-                    )),
-                    ..Default::default()
-                },
-                |ctx| viewer.show(ctx),
-            )
-        };
-        draw(vec![]);
-        let output = draw(vec![]);
-        let pos = rendered_text(&output)
-            .into_iter()
-            .find(|(text, _)| text == "MIT licensed")
-            .expect("license hyperlink should be rendered")
-            .1
-            .center();
-        draw(vec![egui::Event::PointerMoved(pos)]);
-        draw(vec![egui::Event::PointerButton {
-            pos,
-            button: egui::PointerButton::Primary,
-            pressed: true,
-            modifiers: egui::Modifiers::NONE,
-        }]);
-        let output = draw(vec![egui::Event::PointerButton {
-            pos,
-            button: egui::PointerButton::Primary,
-            pressed: false,
-            modifiers: egui::Modifiers::NONE,
-        }]);
-        assert!(
-            !output
-                .platform_output
-                .commands
+    fn relative_links_open_embedded_documents() {
+        for (topic, link, destination, expected) in [
+            (
+                "License",
+                "MIT licensed",
+                "MIT license",
+                "Permission is hereby granted",
+            ),
+            (
+                "Quick start",
+                "native build prerequisites",
+                "Run",
+                "sudo apt-get install",
+            ),
+        ] {
+            let ctx = egui::Context::default();
+            let mut viewer = HelpViewer::default();
+            viewer.open(&ctx);
+            viewer.selected = viewer
+                .sections
                 .iter()
-                .any(|command| { matches!(command, egui::OutputCommand::OpenUrl(_)) })
-        );
-        assert_eq!(viewer.sections[viewer.selected].title, "MIT license");
-        assert!(
-            viewer.sections[viewer.selected]
-                .body
-                .contains("Permission is hereby granted")
-        );
+                .position(|section| section.title == topic)
+                .unwrap();
+            let mut draw = |events| {
+                ctx.run(
+                    egui::RawInput {
+                        events,
+                        screen_rect: Some(egui::Rect::from_min_size(
+                            egui::Pos2::ZERO,
+                            egui::vec2(1000.0, 800.0),
+                        )),
+                        ..Default::default()
+                    },
+                    |ctx| viewer.show(ctx),
+                )
+            };
+            draw(vec![]);
+            let output = draw(vec![]);
+            let pos = rendered_text(&output)
+                .into_iter()
+                .find(|(text, _)| text == link)
+                .expect("document hyperlink should be rendered")
+                .1
+                .center();
+            draw(vec![egui::Event::PointerMoved(pos)]);
+            draw(vec![egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: egui::Modifiers::NONE,
+            }]);
+            let output = draw(vec![egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            }]);
+            assert!(
+                !output
+                    .platform_output
+                    .commands
+                    .iter()
+                    .any(|command| { matches!(command, egui::OutputCommand::OpenUrl(_)) })
+            );
+            assert_eq!(viewer.sections[viewer.selected].title, destination);
+            assert!(viewer.sections[viewer.selected].body.contains(expected));
+        }
+    }
+
+    #[test]
+    fn default_help_search_includes_the_detailed_documentation() {
+        let mut viewer = HelpViewer::default();
+        for (query, topic) in [
+            ("sampler trigger", "Audio and patterns"),
+            ("onframe quality", "Graphics and animation"),
+            ("--seconds --output", "Headless validation and recording"),
+        ] {
+            viewer.query = query.into();
+            assert!(
+                viewer
+                    .matches()
+                    .iter()
+                    .any(|&index| viewer.sections[index].title == topic),
+                "{query}"
+            );
+        }
     }
 
     fn frame(

@@ -48,7 +48,7 @@ def font_copyrights(path):
 
 
 def copy_notices(destination, metadata, licenses):
-    for name in ("LICENSE", "README.md"):
+    for name in ("LICENSE", "README.md", "DOCUMENTATION.md"):
         shutil.copy2(ROOT / name, destination)
     shutil.copy2(licenses, destination / "THIRD_PARTY_LICENSES.html")
     for name in ("examples", "compatibility", "assets"):

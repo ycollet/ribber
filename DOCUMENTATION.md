@@ -1,0 +1,328 @@
+# Ribber documentation
+
+See the [README](README.md) for a quick start.
+
+Ribber is a standalone Rust application for audiovisual live coding.
+It includes a JavaScript editor and a limited Gibber-style application programming interface (API).
+It requires no browser, Node.js, Web Audio, WebGL, or upstream JavaScript libraries at runtime.
+
+**Version 0.2.0** adds isolated script execution, polyphony, drums, local WAV samples, effects, and pattern tools.
+It also adds constructive solid geometry (CSG), animation, editor recovery, and native release packaging.
+CSG combines shapes through operations such as `Difference(Box(0.7), Sphere(0.85))`.
+
+## Compatibility baseline
+
+The behavioral reference is **Gibber 2.1.0**, application commit
+[`f4ec1cce11134ca793eb82b2d73d600b5834f4b2`](https://github.com/gibber-cc/gibber/tree/f4ec1cce11134ca793eb82b2d73d600b5834f4b2),
+dated September 17, 2024.
+[`compatibility/upstream.toml`](compatibility/upstream.toml) records exact reference files and historical dependency versions.
+The committed application bundles, not current library branches, are the reference.
+
+Ribber is an independent, incremental reimplementation, not an upstream release or a drop-in replacement.
+Its presets, envelopes, effects, and renderer are native approximations.
+Neither sound nor pixels are guaranteed to match Gibber.
+
+## Run
+
+Use a current stable Rust toolchain:
+
+```sh
+cargo run --release
+cargo run --release -- --file examples/polyphony.js
+```
+
+On Debian/Ubuntu, install native build prerequisites first:
+
+```sh
+sudo apt-get install build-essential pkg-config libasound2-dev libudev-dev \
+  libxkbcommon-dev libx11-dev libwayland-dev libegl1-mesa-dev
+```
+
+macOS requires the Xcode command-line tools.
+Windows requires the Microsoft Visual C++ (MSVC) Rust toolchain and Visual Studio C++ build tools.
+The native editor needs a working desktop and graphics processing unit (GPU) driver.
+Live sound uses the default audio output device.
+Graphics-only scripts still work without audio; **Retry audio** reconnects.
+Linux file dialogs require a working desktop portal, such as `xdg-desktop-portal`.
+
+After building, the executable is `target/release/ribber` (`ribber.exe` on Windows).
+The binary includes the JavaScript bootstrap and the example menu.
+
+## Editor and live session
+
+- **Run** evaluates the whole editor.
+  **Ctrl/Cmd+Enter** evaluates selected text, or the whole editor when nothing is selected.
+- **Ctrl+Space** opens basic API completion.
+  **Escape** dismisses it.
+- **F1** or **Help (F1)** opens the offline help viewer and focuses its search bar.
+  Search matches topic titles and contents; try `sampler` to find sample instructions.
+  Choose a matching topic to read it.
+  Documentation renders as Markdown, including tables, links, lists, emphasis, and syntax-highlighted code blocks.
+  Bundled documentation links open inside the viewer.
+- **Open**, **Save**, and **Save as** import/export local JavaScript.
+  Saving replaces the file atomically and preserves existing file permissions.
+- **Examples** loads bundled demonstrations without executing them.
+- **Overlay code on graphics** switches to a single canvas with editable code
+  over the graphics, like Gibber. Uncheck it to restore the split view.
+  The setting is remembered with the recovered session.
+- Syntax highlighting runs in the background.
+  Text remains editable while colors refresh.
+  The latest edit replaces obsolete highlighting jobs.
+- **Pause/Resume** freezes/restarts musical time.
+  **Volume** adjusts stereo output.
+- **Stop** cancels JavaScript immediately and resets the entire live session.
+  **Reset** also creates a fresh session.
+  Neither changes editor text.
+
+JavaScript variables persist between successful evaluations.
+Errors, deadlines, or native commit failures reset both JavaScript and native engines.
+This prevents partially updated or stale state.
+A failed evaluation does not restore the previous session.
+
+`console.log` and `console.error` appear in the console.
+For example, `console.log(Clock.bpm)` prints the tempo.
+Reported source locations are clickable.
+Completion and diagnostics are basic, not a language server or debugger.
+Ribber recovers editor text, file path, volume, and overlay preference between launches.
+It saves every ten seconds and on normal exit.
+Recovery never executes code automatically.
+Explicit `--file` overrides recovered editor text.
+
+## Audio and patterns
+
+```javascript
+Gibber.clear();
+Clock.bpm = 120;
+Theory.root = "C3";
+Theory.mode = "minor";
+
+var melody = Synth("square.perc", { gain: 0.12 });
+melody.note.seq(Pattern([0, 2, 4, 7]).reverse(), [1/4, 1/8, 1/8]);
+melody.pan = lfo(0.2, 0.8, 0);
+
+Sphere(0.9).material(Material("blue")).render();
+```
+
+Notes are integer scale degrees, not Musical Instrument Digital Interface (MIDI) note numbers.
+`null` is a rest.
+Rhythm durations are whole-note fractions.
+For example, `1/4` is a quarter note, or 0.5 seconds at 120 beats per minute (BPM).
+Note and rhythm patterns cycle independently.
+
+Low-frequency oscillators (LFOs) vary controls over time.
+For example, `melody.pan = lfo(0.2, 0.8, 0)` moves the sound between channels.
+
+| Area | Supported API |
+| --- | --- |
+| Synths | `Synth(options)`, `Synth("preset", options)`, `Synth[1]` through `Synth[8]`, `Monosynth` |
+| Oscillators | `sine`, `saw`, `square`, `triangle` |
+| Constructor options | `gain`, `pan`, `attack`, `decay`, `sustain`, `release`, `hold`, `voices`, `waveform` |
+| Approximate presets | `sine`, `square.perc`, `bassPad`, `cry`, `short` |
+| Playing | `.note(degree)`, `.chord(degrees)`, `.note.seq(values, durations)`, `.note.tidal(text, duration)` |
+| Controls | Mutable/sequenced/modulated `gain`, `pan`, `frequency`; `loudness` and `loudnessV` alias gain |
+| Drums | `Kick()`, `Snare()`, `Hat()`, each with `.trigger(value)` and `.trigger.seq(values, durations)` |
+| Samples | `Sampler("local.wav", options)`, with the same trigger interface |
+| Effects | `Delay`, `Reverb`, `Filter`, `Distortion`; `.bus()`, `.connect(bus, gain)` |
+| Effect controls | `mix`; filter `cutoff`; delay/reverb `feedback`, including `.seq` and LFO assignment |
+| Theory | `Theory.root`: note name or MIDI root; `Theory.mode`: minor, major, dorian, pentatonic, chromatic, aeolian, ionian |
+| Pattern tools | `Pattern(values).reverse().rotate(n).transpose(n).shuffle()`, `Euclid(pulses, steps, rotation)` |
+| Modulation | `lfo(frequencyHz, amplitude, offset, waveform)`; `sine(frequencyHz, amplitude, offset)` for note patterns |
+| Transport | `Clock.bpm`, `.time` in seconds, `.position` in whole notes, `.pause()`, `.resume()`, `.quantize`; `Out.gain` |
+
+`Clock.quantize = 1/4` aligns new notes and note-sequence starts to a quarter-note boundary.
+`1` aligns them to a whole-note boundary.
+It does **not** defer the entire JavaScript evaluation, effect changes, or scene replacement.
+
+Envelopes have a finite hold/gate.
+This version does not expose arbitrary note-on/note-off control.
+Polyphony replaces existing voices when all available voices are busy.
+
+```javascript
+var echo = Delay({ time: 0.3, feedback: 0.4, mix: 0.35 }).bus();
+var pad = Synth[4]("bassPad", { gain: 0.1 }).connect(echo);
+pad.chord([0, 2, 4, 7]);
+Kick().trigger.seq(1, Euclid(4, 16));
+```
+
+Drum/sample triggers support `1` (play), `0` and `null` (rest), not fractional velocity.
+Samples use regular local Waveform Audio File Format (WAV) files, up to eight mebibytes (MiB).
+Ribber validates mono/stereo pulse-code modulation (PCM) or floating-point data.
+It decodes samples outside the interface and audio threads.
+Relative sample paths resolve beside the opened script.
+Unsaved/bundled scripts resolve paths against the working directory.
+For example, `Sampler("kick.wav").trigger(1)` plays a sample beside your saved script.
+Other codecs and browser addresses are unsupported.
+
+Effects are simple native implementations, not upstream equivalents.
+Synths connect to one destination.
+Effect chains must connect to a later-created live effect or `Out`.
+This prevents feedback routing cycles.
+
+`synth.note.seq.stop()` stops sequencing but preserves the object.
+`synth.stop()` / `.dispose()` retires it and frees its slot.
+Create a new synth instead of using the retired handle.
+`effect.stop()` retires its bus.
+`Gibber.clear()` clears sound, effects, displayed geometry, and `onframe`.
+It retires synth/effect handles, but does not reset JavaScript variables or tempo.
+
+The Tidal-style parser supports integer notes, `~` rests, `[]` subdivisions, `<>` alternation, and `*` repetition.
+Pattern expansion has fixed limits.
+For example, `melody.note.tidal("0 ~ [2 4]", 1/4)` combines notes, a rest, and a subdivision.
+It is not full TidalCycles or Gibber's complete pattern language.
+
+## Graphics and animation
+
+```javascript
+Gibber.clear();
+var shape = Difference(Box(0.7), Sphere(0.85));
+shape.material(Material("metal", [0.25, 0.55, 1])).render();
+shape.rotation.seq([0, 45, 90, 135], 1/4);
+Graphics.camera.pos.z = 6;
+Graphics.camera.fov = 55;
+Graphics.quality = "med";
+```
+
+Supported primitives are `Sphere(radius)`, `Box(x, y, z)` (half-sizes), and `Torus(radius, thickness)`.
+Combine them with `Union`, `Difference`, `Intersection`, `SmoothUnion(a, b, smoothing)`, and `Union2(...shapes)`.
+Transforms are hierarchical: `.translate(x,y,z)`, uniform `.scale(n)`, and `.rotate(degrees,x,y,z)`.
+For example, `Sphere(0.9).translate(1, 0, 0).render()` moves a sphere along the horizontal axis.
+`.color(r,g,b)` and `.material(Material(...))` apply to the geometry subtree.
+Material names include plastic, metal, matte, glow, red, blue, green, white, and gold.
+
+Radius/size, `position.x/y/z`, and Y-axis `rotation` support native property sequencing and LFOs.
+Camera control uses `Graphics.camera.pos.x/y/z`, `.lookAt(x,y,z)`, `.fov`, and `Graphics.fog`.
+`Graphics.quality` accepts `low`, `med`, or `high`, with 48/96/192 marching steps.
+Preview edges have limits of 384/640/960 physical pixels respectively.
+The preview preserves aspect ratio and caches its image between updates.
+It renders approximately 30 times per second at most, except when resized or shown/hidden.
+Editor input redraws the cached image rather than rerunning the ray marcher.
+
+For example, `onframe = t => shape.rotate(t * 30, 0, 1, 0)` rotates a shape.
+The callback runs in the JavaScript worker approximately 30 times per second.
+`t` is native transport seconds, not browser wall time.
+Native graphics property sequencing uses the same musical clock as audio.
+Display and subprocess latency mean graphics are not sample-accurate.
+Pause freezes callbacks and musical animation.
+
+## Headless validation and recording
+
+```sh
+./target/release/ribber check examples/demo.js
+./target/release/ribber render examples/polyphony.js --seconds 10 --output demo.wav
+```
+
+These commands use the isolated worker and need no window, GPU, or audio device.
+Recording produces stereo WAV at 48 kilohertz (kHz), with 32-bit floating-point samples.
+It refuses to overwrite an existing file.
+Recording evaluates the script once.
+It does not execute `onframe` or record graphics.
+Validation checks the supported script/command representation, not compatibility with the complete upstream runtime.
+
+## Architecture and limits
+
+Rust handles the desktop user interface (UI) through egui.
+The Cross-Platform Audio Library (CPAL) handles audio output.
+It provides fixed-capacity digital signal processing (DSP), scheduling, and wgpu CSG ray marching.
+Boa runs JavaScript in a separate Ribber subprocess using a bounded JavaScript Object Notation (JSON) protocol.
+A background reader validates commands and loads WAV data.
+The UI never waits for JavaScript execution.
+Ribber combines scene mutations targeting the same rendered root into one snapshot per evaluation or callback.
+It preserves root changes and `Gibber.clear()` ordering.
+For example, repeated `shape.radius` assignments in one evaluation produce one final scene snapshot.
+Idle UI refresh is reduced.
+Ribber reuses paused, unchanged previews.
+
+Worker polling checks a two-second execution deadline.
+Stop kills the subprocess and collects its exit status.
+Audio reset uses a generation counter, bypassing a full queue.
+Audio receives immutable, reference-counted command batches.
+The UI retains their roots.
+This prevents large batches from overflowing the audio stack or freeing storage in the callback.
+The UI reclaims sample roots after audio acknowledges reset.
+Effect buffers are preallocated, with constant-time tail reset.
+
+This is **process isolation, not an operating-system security sandbox**.
+Only run trusted scripts.
+Local WAV reads are intentionally available.
+
+| Resource | Limit |
+| --- | --- |
+| Active synths | 16 |
+| Voices per synth | 8 |
+| Effect buses | 8 |
+| Pattern entries | 64 |
+| Emitted commands per evaluation | 64 |
+| Queued audio batches | 4 |
+| Retained sample buffers per session | 64 |
+| Script text | 64 kibibytes (KiB) |
+| Protocol response | 2 MiB |
+| Unique geometry nodes | 32 |
+| Expanded geometry nodes | 64 |
+| Geometry depth | 16 |
+
+Reset reclaims retained sample assets.
+Complex loops, repeated scene snapshots, and deeply expanded patterns can hit these limits.
+For example, creating 17 active synths exceeds the synth limit.
+
+Ribber does not implement:
+
+- Arbitrary Gibber compatibility.
+- General signal-expression translation or genish.
+- MIDI, live audio input, collaboration, or browser services.
+- Full Tidal, arbitrary meshes, or upstream DSP/rendering equivalence.
+
+## Checks and distribution
+
+```sh
+cargo fmt --all -- --check
+cargo test --all-targets --locked --quiet
+cargo clippy --all-targets --all-features --locked --quiet -- -D warnings
+```
+
+On a machine with a native GPU and audio device:
+
+```sh
+cargo test --all-targets --quiet -- --include-ignored
+cargo run --quiet -- --smoke-test
+```
+
+The ignored GPU checks cover geometry, distance evaluation, and cached preview rendering.
+The native smoke test starts a silent sequenced synth, executes JavaScript, and renders CSG frames.
+It closes automatically without modifying editor recovery data.
+
+Generate notices, then build packages with Python 3:
+
+```sh
+cargo install cargo-about --version 0.9.3 --locked --features cli
+cargo build --release --locked
+cargo about generate --all-features --locked --fail packaging/licenses.hbs \
+  -o target/THIRD_PARTY_LICENSES.html
+python3 scripts/package.py
+```
+
+Use `--offline` with cargo-about when the dependency sources are cached.
+Packages appear in fresh directories under `target/dist`, with Secure Hash Algorithm 256-bit (SHA-256) checksums.
+
+| Platform | Packages | Additional tool |
+| --- | --- | --- |
+| macOS | `.app` inside a disk image (`.dmg`), plus portable ZIP archive | Native packaging tools |
+| Linux | Portable tar archive and `.deb` | `dpkg-deb` |
+| Windows | Portable ZIP archive and per-user installer | Nullsoft Scriptable Install System (NSIS) |
+
+Packages include the README, documentation, examples, pinned reference, and MIT license.
+They also include dependency notices in Hypertext Markup Language (HTML) and embedded-font copyright and license files.
+The Windows binary currently uses the console subsystem.
+
+[`Native builds`](.github/workflows/build.yml) configures Linux/macOS/Windows checks and release artifacts.
+Actual Windows/Linux builds remain unverified until that workflow runs in a configured GitHub repository.
+The macOS bundle is **ad-hoc signed, not Developer ID signed or notarized**.
+Gatekeeper may block downloaded distributions.
+Public signed releases still require signing credentials and platform verification.
+Windows installers are also unsigned and may trigger SmartScreen warnings.
+
+## License
+
+Ribber's original code is [MIT licensed](LICENSE).
+Dependencies and embedded fonts retain their own licenses.
+This does not relicense upstream projects or third-party assets under MIT.
+Ribber is not affiliated with Gibber.
