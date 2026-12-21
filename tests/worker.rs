@@ -1,5 +1,6 @@
 use ribber::{
     engine::AudioCommand,
+    sequencing::{SequenceAction, SequenceTarget},
     worker::{ClockSnapshot, Completion, Worker},
 };
 use std::{
@@ -34,12 +35,33 @@ fn isolated_worker_preserves_globals_and_returns_validated_commands() {
     let first = finish(&mut worker).unwrap();
     assert_eq!(first.program.logs[0].1, "ready");
     worker
-        .submit("s.note.seq([0,2,4],1/4);".into(), ".".into())
+        .submit(
+            "s.note.seq([0,2,4],1/4);s.note.seq(7,1/8,1,ms(250));".into(),
+            ".".into(),
+        )
         .unwrap();
+    let commands = finish(&mut worker).unwrap().program.audio;
+    assert!(
+        matches!(commands[0], AudioCommand::Sequence { id: 0, schedule,.. } if schedule.number==0 && schedule.delay==0.0)
+    );
+    assert!(
+        matches!(commands[1], AudioCommand::Sequence { id: 0, schedule,.. } if schedule.number==1 && schedule.delay==0.25)
+    );
+    worker
+        .submit("s.stop();s.note[1].start(ms(125));".into(), ".".into())
+        .unwrap();
+    let commands = finish(&mut worker).unwrap().program.audio;
     assert!(matches!(
-        finish(&mut worker).unwrap().program.audio[0],
-        AudioCommand::Sequence { id: 0, .. }
+        commands[0],
+        AudioCommand::SequenceControl {
+            target: SequenceTarget::Synth { id: 0 },
+            number: None,
+            action: SequenceAction::Stop,
+            ..
+        }
     ));
+    assert!(matches!(commands[1],AudioCommand::SequenceControl {
+        target:SequenceTarget::Note{id:0},number:Some(1),action:SequenceAction::Start,delay} if delay==0.125));
     worker
         .submit("s.note(0);throw new Error('abort');".into(), ".".into())
         .unwrap();

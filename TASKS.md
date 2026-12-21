@@ -134,17 +134,20 @@ Full generated note patterns, drum envelope equivalence, and upstream ADSR contr
 
 ### T03: Complete sequence identity, delays, and lifecycle
 
-- [ ] Support `.seq(values, timings, sequenceId, startDelay)` without ignoring later arguments.
-- [ ] Replace only matching sequence identifiers; preserve concurrent sequences on the same target.
-- [ ] Expose sequence objects through entries such as `.note[0]`.
-- [ ] Add upstream-style `.stop()` that preserves reusable instruments.
-- [ ] Keep disposal explicit and cancel all relevant sequences during clear/reset.
+- [x] Support `.seq(values, timings, sequenceId, startDelay)` without ignoring later arguments.
+- [x] Replace only matching sequence identifiers; preserve concurrent sequences on the same target.
+- [x] Expose sequence objects through entries such as `.note[0]`.
+- [x] Add upstream-style `.stop()` that preserves reusable instruments.
+- [x] Keep disposal explicit and cancel all relevant sequences during clear/reset.
 
 **Example:** `syn.note.seq(0, 1/4, 0)` and `syn.note.seq(7, 1/8, 1)` must coexist.
-Ribber currently emits no sequence identifiers.
-Its `.stop()` disposes the instrument, so the sequencing tutorial cannot reuse it.
-**Acceptance:** delayed sequences start at their musical boundaries and stop independently.
-Document migration from Ribber's existing disposal behavior.
+**Completed:** native audio and graphics retain independent, bounded sequence entries.
+Delays capture seconds, respect quantization, and survive tempo changes.
+Sequence handles stop, restart, and clear independently.
+Instruments and effect buses remain reusable after stopping.
+Use `.dispose()` instead of old destructive `.stop()` calls.
+The [manifest](compatibility/gibber/manifest.json) now checks concurrent identifiers as supported native behavior.
+See [sequence identities and lifecycle](DOCUMENTATION.md#sequence-identities-and-lifecycle) for limits and migration examples.
 **Evidence:** [sequencing.js], lines 29 and 77-104; [picksomesamples.js]; [console.js].
 **Dependencies:** T02.
 
@@ -393,7 +396,7 @@ Basic sphere/box/torus shapes, transforms, and constructive solid geometry alrea
 ### T20: Extend graphics sequencing and lifecycle
 
 - [ ] Sequence new geometry, texture, and scene controls without stale scene copies.
-- [ ] Support graphics `.stop()` and `Graphics.clear()` independently from audio.
+- [x] Support graphics `.stop()` and `Graphics.clear()` independently from audio.
 - [ ] Implement camera rotation and review numeric render-distance/quality arguments.
 - [ ] Preserve interactive editing, cached previews, and coalesced scene updates.
 

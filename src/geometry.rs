@@ -2,7 +2,12 @@ use bytemuck::{Pod, Zeroable};
 use glam::{Mat4, Quat, Vec3};
 use serde::{Deserialize, Serialize};
 
-use crate::engine::{Automation, Control};
+use crate::{
+    engine::{Automation, Control},
+    sequencing::{
+        MAX_SEQUENCES, Schedule, SequenceAction, SequenceClock, SequenceTarget, ValueSequence,
+    },
+};
 
 pub const MAX_NODES: usize = 64;
 
@@ -351,11 +356,18 @@ impl GraphicParameter {
 pub enum GraphicsCommand {
     Scene(Scene),
     Clear,
+    Quantize(f64),
     Camera(Camera),
     Control {
         id: u32,
         parameter: GraphicParameter,
         control: Box<Control>,
+    },
+    SequenceControl {
+        target: SequenceTarget,
+        number: Option<u8>,
+        action: SequenceAction,
+        delay: f64,
     },
 }
 
@@ -363,11 +375,24 @@ pub enum GraphicsCommand {
 pub struct World {
     pub scene: Scene,
     controls: Vec<(u32, GraphicParameter, Automation)>,
+    sequences: Vec<(u32, GraphicParameter, SequenceClock, ValueSequence)>,
+    seconds: f64,
+    quantize: f64,
 }
 
 impl World {
     pub fn apply(&mut self, command: GraphicsCommand, position: f64) -> Result<(), String> {
+        self.apply_at(command, position, self.seconds)
+    }
+    pub fn apply_at(
+        &mut self,
+        command: GraphicsCommand,
+        position: f64,
+        seconds: f64,
+    ) -> Result<(), String> {
+        self.seconds = seconds;
         match command {
+            GraphicsCommand::Quantize(grid) => self.quantize = grid,
             GraphicsCommand::Scene(mut scene) => {
                 scene.camera = self.scene.camera;
                 self.scene = scene;
@@ -377,6 +402,7 @@ impl World {
                 self.scene.nodes.clear();
                 self.scene.root = None;
                 self.controls.clear();
+                self.sequences.clear();
             }
             GraphicsCommand::Camera(camera) => {
                 camera.validate()?;
@@ -387,6 +413,25 @@ impl World {
                 parameter,
                 control,
             } => {
+                if let Control::Pattern(pattern) = *control {
+                    pattern.schedule.validate()?;
+                    let sequence = ValueSequence::new(pattern);
+                    let clock =
+                        SequenceClock::new(pattern.schedule, position, seconds, self.quantize);
+                    if let Some(entry) = self.sequences.iter_mut().find(|entry| {
+                        entry.0 == id
+                            && entry.1 == parameter
+                            && entry.2.number == pattern.schedule.number
+                    }) {
+                        entry.2 = clock;
+                        entry.3 = sequence;
+                    } else if self.sequences.len() < MAX_SEQUENCES {
+                        self.sequences.push((id, parameter, clock, sequence));
+                    } else {
+                        return Err("At most 64 graphics sequences are supported".into());
+                    }
+                    return Ok(());
+                }
                 let entry = (id, parameter, Automation::new(*control, position));
                 if let Some(existing) = self
                     .controls
@@ -400,10 +445,70 @@ impl World {
                     return Err("At most 64 graphics property controls are supported".into());
                 }
             }
+            GraphicsCommand::SequenceControl {
+                target,
+                number,
+                action,
+                delay,
+            } => {
+                let mut found = false;
+                target.validate()?;
+                Schedule {
+                    number: number.unwrap_or(0),
+                    delay,
+                }
+                .validate()?;
+                for (id, parameter, clock, _) in &mut self.sequences {
+                    if target.matches(SequenceTarget::Graphic {
+                        id: *id,
+                        property: *parameter,
+                    }) && number.is_none_or(|number| number == clock.number)
+                    {
+                        found = true;
+                        match action {
+                            SequenceAction::Stop | SequenceAction::Clear => clock.running = false,
+                            SequenceAction::Start => {
+                                clock.start(delay, position, seconds, self.quantize)
+                            }
+                        }
+                    }
+                }
+                if !found && number.is_some() {
+                    return Err("Graphics sequence does not exist".into());
+                }
+                if matches!(action, SequenceAction::Clear) {
+                    self.sequences.retain(|(id, parameter, clock, _)| {
+                        !(target.matches(SequenceTarget::Graphic {
+                            id: *id,
+                            property: *parameter,
+                        }) && number.is_none_or(|number| number == clock.number))
+                    });
+                }
+            }
         }
         Ok(())
     }
     pub fn tick(&mut self, position: f64, seconds: f64) -> Result<(), String> {
+        self.tick_with_tempo(position, seconds, 120.0)
+    }
+    pub fn tick_with_tempo(&mut self, position: f64, seconds: f64, bpm: f64) -> Result<(), String> {
+        self.seconds = seconds;
+        for (id, parameter, clock, sequence) in &mut self.sequences {
+            if let Some(value) = sequence.tick(clock, position, seconds, bpm, self.quantize) {
+                let control = Automation::new(Control::Value(value), position);
+                if let Some(entry) = self
+                    .controls
+                    .iter_mut()
+                    .find(|entry| entry.0 == *id && entry.1 == *parameter)
+                {
+                    entry.2 = control;
+                } else if self.controls.len() < 64 {
+                    self.controls.push((*id, *parameter, control));
+                } else {
+                    return Err("At most 64 graphics property controls are supported".into());
+                }
+            }
+        }
         for (id, parameter, control) in &mut self.controls {
             if let Some(node) = self.scene.nodes.iter_mut().find(|node| node.id == *id) {
                 parameter.apply(node, control.value(position, seconds))?;
@@ -451,6 +556,56 @@ mod tests {
         assert!((world.scene.position[0] - 1.0).abs() < 1e-6);
         world.tick(10.25, 0.25).unwrap();
         assert_eq!(world.scene.radius, 1.0);
+    }
+    #[test]
+    fn graphics_sequences_stop_independently_and_clear_keeps_audio_live() {
+        let mut runtime = Runtime::new().unwrap();
+        let mut world = World::default();
+        let program=runtime.evaluate("var s=Synth();s.note.seq(0);var b=Box().render();b.size.seq([.5,1],1/4,0);b.size.seq(.75,1/4,1,1/8);").unwrap();
+        for command in program.graphics {
+            world.apply_at(command, 0.0, 0.0).unwrap();
+        }
+        world.tick_with_tempo(0.0, 0.0, 120.0).unwrap();
+        assert_eq!(world.scene.radius, 0.5);
+        for command in runtime.evaluate("b.size[0].stop();").unwrap().graphics {
+            world.apply_at(command, 0.0, 0.0).unwrap();
+        }
+        world.tick_with_tempo(0.125, 0.25, 120.0).unwrap();
+        assert_eq!(world.scene.radius, 0.75);
+        for command in runtime
+            .evaluate("b.size[0].clear();b.size[1].stop().start();")
+            .unwrap()
+            .graphics
+        {
+            world.apply_at(command, 0.125, 0.25).unwrap();
+        }
+        assert_eq!(world.sequences.len(), 1);
+        let program = runtime.evaluate("Graphics.clear();").unwrap();
+        assert!(program.audio.is_empty());
+        for command in program.graphics {
+            world.apply_at(command, 0.125, 0.25).unwrap();
+        }
+        assert!(!world.scene.visible);
+        assert!(world.sequences.is_empty());
+        runtime.evaluate("s.note[0].stop().start();").unwrap();
+        assert!(runtime.evaluate("b.size[1].start();").is_err());
+    }
+    #[test]
+    fn graphics_delays_capture_seconds_and_quantize_after_tempo_changes() {
+        let mut world = World::default();
+        let program = Runtime::new()
+            .unwrap()
+            .evaluate("Clock.quantize=1/4;var b=Box().render();b.size.seq(.5,1/4,0,1/8);")
+            .unwrap();
+        for command in program.graphics {
+            world.apply_at(command, 0.0, 0.0).unwrap();
+        }
+        world.tick_with_tempo(0.0, 0.0, 120.0).unwrap();
+        assert_eq!(world.scene.radius, 1.0);
+        world.tick_with_tempo(0.125, 0.25, 240.0).unwrap();
+        assert_eq!(world.scene.radius, 1.0);
+        world.tick_with_tempo(0.25, 0.375, 240.0).unwrap();
+        assert_eq!(world.scene.radius, 0.5);
     }
     #[test]
     fn malformed_graphs_and_invalid_cameras_are_rejected() {

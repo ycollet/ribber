@@ -222,9 +222,9 @@ impl App {
         let mut staged = self.world.clone();
         let result = (|| {
             for command in program.graphics {
-                staged.apply(command, clock.position)?;
+                staged.apply_at(command, clock.position, clock.seconds)?;
             }
-            staged.tick(clock.position, clock.seconds)?;
+            staged.tick_with_tempo(clock.position, clock.seconds, clock.bpm)?;
             if self.audio.is_none()
                 && program
                     .audio
@@ -468,7 +468,10 @@ impl eframe::App for App {
         }
         let clock = self.clock();
         self.volume = clock.volume;
-        if let Err(error) = self.world.tick(clock.position, clock.seconds) {
+        if let Err(error) = self
+            .world
+            .tick_with_tempo(clock.position, clock.seconds, clock.bpm)
+        {
             self.failed(error);
         }
         if self

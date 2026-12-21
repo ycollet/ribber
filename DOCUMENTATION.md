@@ -163,12 +163,53 @@ Ribber rejects feedback routing cycles.
 For example, `pad.connect(echo, .25).connect(verb, .125)` sends to two buses.
 Use `pad.fx.add(Distortion({pregain: 2, postgain: .5}))` to insert an effect before its output routes.
 
-`synth.note.seq.stop()` stops sequencing but preserves the object.
-`synth.stop()` / `.dispose()` retires it and frees its slot.
-Create a new synth instead of using the retired handle.
-`effect.stop()` retires its bus.
+`synth.stop()` stops its sequences and pending notes, but preserves the instrument, routes, and finishing voices.
+For example, `synth.stop(); synth.note(7)` reuses the same instrument.
+`effect.stop()` stops its property sequences, but preserves its bus and remaining sound.
+Use `.dispose()` to retire a synth or effect and reclaim its slot.
+For example, replace an old destructive `synth.stop()` call with `synth.dispose()`.
+Disposed handles reject further use.
 `Gibber.clear()` clears sound, effects, displayed geometry, and `onframe`.
 It retires synth/effect handles, but does not reset JavaScript variables or tempo.
+
+### Sequence identities and lifecycle
+
+Use `.seq(values, timings, sequenceId, startDelay)` for notes, chords, triggers, properties, and `Theory.degree`.
+For example, `synth.note.seq(0, 1/4, 0); synth.note.seq(7, 1/8, 1)` creates concurrent sequences.
+Each target supports identifiers from `0` to `7`; omitted identifiers default to `0`.
+Matching target/identifier pairs replace only their previous sequence.
+Different methods and properties keep separate identities.
+For example, `synth.chord.seq([[0,2,4]], 1, 0)` does not replace `synth.note[0]`.
+Configure enough synth voices for simultaneous notes.
+
+Numeric start delays use whole-note fractions and capture seconds at registration tempo.
+For example, `synth.note.seq(0, 1/4, 0, 1/8)` waits 250 milliseconds at 120 beats per minute.
+Use `ms(125)` or `samples(6000)` for explicitly fixed delays.
+Tempo changes preserve captured delays; subsequent intervals follow musical time.
+`Clock.quantize` selects the next grid boundary after a delay expires.
+For example, `Clock.quantize=1/4` aligns eligible starts to quarter-note boundaries.
+Transport pause freezes sequence progress and remaining delays.
+Audio starts within one sample; graphics update at frame resolution, approximately 30 frames per second.
+Graphics estimate missed delay boundaries using the current tempo.
+
+Handles appear at entries such as `synth.note[0]`, `synth.gain[1]`, and `Theory.degree[0]`.
+For example, `synth.note[0].stop(); synth.note[0].start(ms(125))` resumes after another delay.
+Restarting preserves pattern indices; starting an already-running sequence does nothing.
+Use `.clear()` to remove an individual sequence; cleared or replaced handles reject further use.
+For example, `synth.gain[0].clear()` preserves `synth.gain[1]`.
+`synth.note.seq.stop()` stops all identifiers on that method.
+Scalar assignments leave sequences registered; their next events can override the assigned value.
+Simultaneous events follow registration order; replacement preserves the original place.
+Audio applies property and harmony events before note events.
+
+Ribber allows 64 audio sequences and 64 graphics sequences.
+Stopped sequences retain capacity until cleared or disposed.
+For example, `synth.note[0].clear()` reclaims one entry.
+Delays cannot exceed 120 seconds; unsupported later arguments fail explicitly.
+`shape.stop()` stops its geometry sequences without affecting audio.
+`Graphics.clear()` removes displayed geometry and graphics sequences, but preserves audio and `onframe`.
+For example, `Graphics.clear(); synth.note(0)` keeps the instrument available.
+Global clear and session reset cancel all sequence entries.
 
 The Tidal-style parser supports integer notes, `~` rests, `[]` subdivisions, `<>` alternation, and `*` repetition.
 Pattern expansion has fixed limits.

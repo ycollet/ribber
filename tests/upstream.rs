@@ -134,7 +134,7 @@ enum Oracle {
     SizeSequence,
     Onframe,
     IgnoredOctave { control_ranges: Vec<[usize; 2]> },
-    IgnoredSequenceIds { control_ranges: Vec<[usize; 2]> },
+    SequenceIds { control_ranges: Vec<[usize; 2]> },
     IgnoredAnimation,
 }
 
@@ -253,11 +253,7 @@ fn corpus_preserves_all_pinned_sources_and_records_every_disposition() {
         }
         let gap = matches!(
             case.oracle,
-            Some(
-                Oracle::IgnoredOctave { .. }
-                    | Oracle::IgnoredSequenceIds { .. }
-                    | Oracle::IgnoredAnimation
-            )
+            Some(Oracle::IgnoredOctave { .. } | Oracle::IgnoredAnimation)
         );
         assert_eq!(gap, matches!(case.coverage, Coverage::KnownGap));
     }
@@ -389,8 +385,7 @@ fn assert_oracle(case: &Case, oracle: &Oracle, mut runtime: Runtime, program: Pr
                 assert!((world.scene.position[0] - (time * 4.0).sin() as f32).abs() < 1e-6);
             }
         }
-        Oracle::IgnoredOctave { control_ranges }
-        | Oracle::IgnoredSequenceIds { control_ranges } => {
+        Oracle::IgnoredOctave { control_ranges } | Oracle::SequenceIds { control_ranges } => {
             let control = Runtime::new()
                 .unwrap()
                 .evaluate(&selection(&case.path, control_ranges))
@@ -398,9 +393,9 @@ fn assert_oracle(case: &Case, oracle: &Oracle, mut runtime: Runtime, program: Pr
             let actual = render(program, 24_000);
             let expected = render(control, 24_000);
             assert_audio(&actual);
-            assert_eq!(
-                actual, expected,
-                "{} changed; review its known-gap disposition",
+            assert!(
+                (actual == expected) == matches!(oracle, Oracle::IgnoredOctave { .. }),
+                "{}: sequence identity or octave behavior changed",
                 case.id
             );
         }

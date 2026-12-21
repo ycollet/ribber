@@ -16,6 +16,7 @@ use crate::{
     geometry::{Camera, GeometryNode, GraphicParameter, GraphicsCommand, Scene},
     music::{Scale, parse_root},
     patterns,
+    sequencing::{Schedule, SequenceAction, SequenceTarget},
     signals::{self, RawSignal},
 };
 
@@ -38,6 +39,8 @@ pub enum RawControl {
         durations: Vec<f64>,
         #[serde(default)]
         whole_notes: Vec<bool>,
+        #[serde(default)]
+        schedule: Schedule,
     },
     Lfo {
         modulation: Modulation,
@@ -104,10 +107,14 @@ pub enum ScriptCommand {
         id: usize,
         values: Vec<Vec<i32>>,
         durations: Vec<f64>,
+        #[serde(default)]
+        schedule: Schedule,
     },
     Harmony {
         values: Vec<Harmony>,
         durations: Vec<f64>,
+        #[serde(default)]
+        schedule: Schedule,
     },
     Sequence {
         id: usize,
@@ -119,6 +126,16 @@ pub enum ScriptCommand {
         modulation: Option<Modulation>,
         #[serde(default)]
         velocities: Vec<f64>,
+        #[serde(default)]
+        schedule: Schedule,
+        #[serde(default)]
+        target: Option<SequenceTarget>,
+    },
+    SequenceControl {
+        target: SequenceTarget,
+        number: Option<u8>,
+        action: SequenceAction,
+        delay: f64,
     },
     Tidal {
         id: usize,
@@ -177,6 +194,7 @@ pub enum ScriptCommand {
         error: bool,
     },
     Clear,
+    GraphicClear,
 }
 
 pub fn range(value: f64, min: f64, max: f64, name: &str) -> Result<(), String> {
@@ -228,7 +246,9 @@ impl RawControl {
                 values,
                 durations,
                 whole_notes,
+                schedule,
             } => {
+                schedule.validate()?;
                 if values.is_empty()
                     || values.len() > MAX_PATTERN
                     || durations.is_empty()
@@ -264,6 +284,7 @@ impl RawControl {
                     durations: [0.0; MAX_PATTERN],
                     duration_count: durations.len(),
                     whole_notes: [false; MAX_PATTERN],
+                    schedule,
                 };
                 pattern.values[..values.len()].copy_from_slice(&values);
                 pattern.durations[..durations.len()].copy_from_slice(&durations);
@@ -425,6 +446,7 @@ impl Program {
                     if value > 0.0 && value < 1.0 / 1024.0 {
                         return Err("Quantization must be zero or at least 1/1024".into());
                     }
+                    program.graphics.push(GraphicsCommand::Quantize(value));
                     Some(AudioCommand::Quantize(value))
                 }
                 ScriptCommand::Transport { running } => Some(AudioCommand::Transport(running)),
@@ -501,7 +523,9 @@ impl Program {
                     id: slot,
                     values,
                     durations: rhythm,
+                    schedule,
                 } => {
+                    schedule.validate()?;
                     id(slot, MAX_SYNTHS, "Synth")?;
                     if values.is_empty() || values.len() > MAX_PATTERN {
                         return Err("Chord patterns must contain 1 to 64 chords".into());
@@ -519,6 +543,7 @@ impl Program {
                     }
                     Some(AudioCommand::ChordSequence {
                         id: slot,
+                        schedule,
                         pattern: ChordPattern {
                             chords,
                             count: values.len(),
@@ -530,7 +555,9 @@ impl Program {
                 ScriptCommand::Harmony {
                     values,
                     durations: rhythm,
+                    schedule,
                 } => {
+                    schedule.validate()?;
                     if values.is_empty() || values.len() > MAX_PATTERN {
                         return Err("Harmony patterns must contain 1 to 64 entries".into());
                     }
@@ -543,6 +570,7 @@ impl Program {
                         entries[index] = *value;
                     }
                     Some(AudioCommand::Harmony {
+                        schedule,
                         pattern: HarmonyPattern {
                             values: entries,
                             count: values.len(),
@@ -558,10 +586,21 @@ impl Program {
                     gates,
                     modulation,
                     velocities,
+                    schedule,
+                    target,
                 } => {
+                    schedule.validate()?;
                     id(slot, MAX_SYNTHS, "Synth")?;
+                    let target = target.unwrap_or(SequenceTarget::Note { id: slot });
+                    if !matches!(target,SequenceTarget::Note {id} | SequenceTarget::Trigger {id} |
+                        SequenceTarget::Tidal {id} if id==slot)
+                    {
+                        return Err("Note sequence target does not match its instrument".into());
+                    }
                     Some(AudioCommand::Sequence {
                         id: slot,
+                        schedule,
+                        target,
                         pattern: sequence(values, durations, gates, modulation, velocities)?,
                     })
                 }
@@ -574,6 +613,8 @@ impl Program {
                     let (values, durations) = patterns::tidal(&pattern, duration)?;
                     Some(AudioCommand::Sequence {
                         id: slot,
+                        schedule: Schedule::default(),
+                        target: SequenceTarget::Tidal { id: slot },
                         pattern: sequence(values, durations, Vec::new(), None, Vec::new())?,
                     })
                 }
@@ -588,12 +629,46 @@ impl Program {
                     let (values, durations) = patterns::drum_tidal(&pattern, duration, drum)?;
                     Some(AudioCommand::Sequence {
                         id: slot,
+                        schedule: Schedule::default(),
+                        target: SequenceTarget::Tidal { id: slot },
                         pattern: sequence(values, durations, Vec::new(), None, Vec::new())?,
                     })
                 }
                 ScriptCommand::Stop { id: slot } => {
                     id(slot, MAX_SYNTHS, "Synth")?;
                     Some(AudioCommand::Stop { id: slot })
+                }
+                ScriptCommand::SequenceControl {
+                    target,
+                    number,
+                    action,
+                    delay,
+                } => {
+                    target.validate()?;
+                    Schedule {
+                        number: number.unwrap_or(0),
+                        delay,
+                    }
+                    .validate()?;
+                    if matches!(
+                        target,
+                        SequenceTarget::Graphic { .. } | SequenceTarget::Shape { .. }
+                    ) {
+                        program.graphics.push(GraphicsCommand::SequenceControl {
+                            target,
+                            number,
+                            action,
+                            delay,
+                        });
+                        None
+                    } else {
+                        Some(AudioCommand::SequenceControl {
+                            target,
+                            number,
+                            action,
+                            delay,
+                        })
+                    }
                 }
                 ScriptCommand::Dispose { id: slot } => {
                     id(slot, MAX_SYNTHS, "Synth")?;
@@ -699,6 +774,11 @@ impl Program {
                     program.scene = Some(Scene::default());
                     program.graphics.push(GraphicsCommand::Clear);
                     Some(AudioCommand::Clear)
+                }
+                ScriptCommand::GraphicClear => {
+                    program.scene = Some(Scene::default());
+                    program.graphics.push(GraphicsCommand::Clear);
+                    None
                 }
             };
             if let Some(command) = audio {
@@ -918,7 +998,7 @@ mod tests {
         assert_eq!(scene.radius, 0.9);
     }
     #[test]
-    fn live_objects_persist_and_stopped_synth_slots_are_reclaimed() {
+    fn live_objects_persist_and_disposed_synth_slots_are_reclaimed() {
         let mut runtime = Runtime::new().unwrap();
         runtime
             .evaluate("var s=Synth();var sphere=Sphere().render();")
@@ -931,9 +1011,9 @@ mod tests {
             AudioCommand::Sequence { id: 0, .. }
         ));
         assert_eq!(program.scene.unwrap().position, [1.0, 0.0, 0.0]);
-        runtime.evaluate("s.stop();").unwrap();
+        runtime.evaluate("s.dispose();").unwrap();
         for _ in 0..40 {
-            runtime.evaluate("var n=Synth();n.stop();").unwrap();
+            runtime.evaluate("var n=Synth();n.dispose();").unwrap();
         }
         assert!(runtime.evaluate("s.note(0);").is_err());
     }
@@ -942,18 +1022,44 @@ mod tests {
     fn instrument_disposal_reclaims_owned_effects_but_keeps_shared_effects_live() {
         let mut runtime = Runtime::new().unwrap();
         for _ in 0..20 {
-            runtime.evaluate("var p=Synth('rhodes');p.stop();").unwrap();
+            runtime
+                .evaluate("var p=Synth('rhodes');p.dispose();")
+                .unwrap();
         }
         runtime.evaluate(
-            "var a=Synth(),b=Synth(),fx=Distortion();a.fx.add(fx);b.fx.add(fx);a.stop();fx.mix=.5;"
+            "var a=Synth(),b=Synth(),fx=Distortion();a.fx.add(fx);b.fx.add(fx);a.dispose();fx.mix=.5;"
         ).unwrap();
-        runtime.evaluate("b.stop();").unwrap();
+        runtime.evaluate("b.dispose();").unwrap();
         assert!(runtime.evaluate("fx.mix=.5;").is_err());
         for _ in 0..10 {
             runtime
-                .evaluate("var d=Drums();d.fx.add(Distortion());d.stop();")
+                .evaluate("var d=Drums();d.fx.add(Distortion());d.dispose();")
                 .unwrap();
         }
+    }
+    #[test]
+    fn sequence_handles_validate_arguments_and_survive_owner_stop() {
+        let mut runtime = Runtime::new().unwrap();
+        runtime.evaluate("var s=Synth();s.note.seq(0,1/4);s.note.seq(7,1/8,1);s.stop();s.note(2);s.note[1].start();").unwrap();
+        runtime.evaluate("s.gain.seq(.1,1/4,0);s.gain.seq(.2,1/4,1);var cleared=s.gain[0];s.gain[0].clear();s.gain[1].stop().start();").unwrap();
+        assert!(runtime.evaluate("cleared.start();").is_err());
+        for script in [
+            "Synth().note.seq(0,1/4,-1);",
+            "Synth().note.seq(0,1/4,8);",
+            "Synth().note.seq(0,1/4,.5);",
+            "Synth().note.seq(0,1/4,0,-1);",
+            "Synth().note.seq(0,1/4,0,1,2);",
+            "var s=Synth();s.note.seq(0);s.note[0].stop(1);",
+            "var s=Synth();s.note.seq(0);s.note[0].stop();s.note[0].start(-1);",
+            "var s=Synth();for(var n=0;n<9;n++)s.note.seq(0,1/4,n);",
+        ] {
+            assert!(
+                Runtime::new().unwrap().evaluate(script).is_err(),
+                "{script}"
+            );
+        }
+        runtime.evaluate("Gibber.clear();").unwrap();
+        assert!(runtime.evaluate("s.note[1].start();").is_err());
     }
     #[test]
     fn invalid_scripts_never_return_partial_native_commands() {
