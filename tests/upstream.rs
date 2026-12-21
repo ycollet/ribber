@@ -1,0 +1,435 @@
+use std::{collections::BTreeSet, fs, path::PathBuf, process::Command};
+
+use ribber::{
+    engine::Engine,
+    geometry::World,
+    scripting::{Program, Runtime},
+};
+use serde::Deserialize;
+use sha1::{Digest, Sha1};
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Manifest {
+    schema_version: u32,
+    repository: String,
+    commit: String,
+    license: License,
+    examples: Vec<Example>,
+    annotations: Vec<Annotation>,
+    cases: Vec<Case>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct License {
+    path: String,
+    git_blob: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Example {
+    path: String,
+    git_blob: String,
+    kind: ExampleKind,
+    validation: Validation,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum ExampleKind {
+    Script,
+    Tutorial,
+    Reference,
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "outcome", rename_all = "snake_case", deny_unknown_fields)]
+enum Validation {
+    Pass,
+    Unsupported {
+        diagnostic: String,
+        source_line: Option<usize>,
+    },
+    SourceError {
+        diagnostic: String,
+    },
+}
+
+impl Validation {
+    fn assert_result(&self, name: &str, error: Option<&str>) {
+        match self {
+            Self::Pass => assert!(error.is_none(), "{name}: {error:?}"),
+            Self::Unsupported { diagnostic, .. } | Self::SourceError { diagnostic } => {
+                let error = error.unwrap_or_else(|| {
+                    panic!("{name} now validates; review its disposition and native behavior")
+                });
+                assert!(
+                    error.contains(diagnostic),
+                    "{name}: expected {diagnostic:?}, got {error}"
+                );
+                if let Self::Unsupported {
+                    source_line: Some(line),
+                    ..
+                } = self
+                {
+                    assert!(
+                        error.contains(&format!("at <main> (unknown at :{line}:")),
+                        "{name}: the first blocker moved; review its disposition: {error}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Annotation {
+    path: String,
+    kind: AnnotationKind,
+    tasks: Vec<String>,
+    detail: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum AnnotationKind {
+    SemanticGap,
+    TutorialState,
+    ReferenceOnly,
+    DeliberateFailure,
+    SourceError,
+    SourceDefect,
+    ExternalAsset,
+    UnsupportedIntegration,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum Coverage {
+    Supported,
+    KnownGap,
+    Blocked,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Case {
+    id: String,
+    path: String,
+    ranges: Vec<[usize; 2]>,
+    coverage: Coverage,
+    validation: Validation,
+    oracle: Option<Oracle>,
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+enum Oracle {
+    Audio,
+    Retrigger { period_seconds: f64 },
+    Scene { nodes: usize, radius: f32 },
+    SizeSequence,
+    Onframe,
+    IgnoredOctave { control_ranges: Vec<[usize; 2]> },
+    IgnoredSequenceIds { control_ranges: Vec<[usize; 2]> },
+    IgnoredAnimation,
+}
+
+fn root() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("compatibility/gibber")
+}
+
+fn manifest() -> Manifest {
+    serde_json::from_str(include_str!("../compatibility/gibber/manifest.json")).unwrap()
+}
+
+fn fixture(path: &str) -> PathBuf {
+    let name = path.strip_prefix("playground/examples/").unwrap();
+    assert_eq!(std::path::Path::new(name).file_name().unwrap(), name);
+    root().join("examples").join(name)
+}
+
+fn selection(path: &str, ranges: &[[usize; 2]]) -> String {
+    let source = fs::read_to_string(fixture(path)).unwrap();
+    let lines: Vec<_> = source.lines().collect();
+    let mut selected = String::new();
+    assert!(
+        !ranges.is_empty(),
+        "A tutorial case needs explicit boundaries"
+    );
+    for &[start, end] in ranges {
+        assert!(start > 0 && start <= end && end <= lines.len(), "{path}");
+        for line in &lines[start - 1..end] {
+            selected.push_str(line);
+            selected.push('\n');
+        }
+    }
+    selected
+}
+
+fn assert_blob(path: PathBuf, expected: &str) {
+    let bytes = fs::read(&path).unwrap();
+    let mut hash = Sha1::new();
+    hash.update(format!("blob {}\0", bytes.len()));
+    hash.update(bytes);
+    assert_eq!(
+        format!("{:x}", hash.finalize()),
+        expected,
+        "{}",
+        path.display()
+    );
+}
+
+#[test]
+fn corpus_preserves_all_pinned_sources_and_records_every_disposition() {
+    let manifest = manifest();
+    assert_eq!(manifest.schema_version, 1);
+    let pin = include_str!("../compatibility/upstream.toml");
+    assert!(pin.contains(&format!("repository = \"{}\"", manifest.repository)));
+    assert!(pin.contains(&format!("commit = \"{}\"", manifest.commit)));
+    assert_blob(
+        root().join(&manifest.license.path),
+        &manifest.license.git_blob,
+    );
+    let paths: BTreeSet<_> = manifest.examples.iter().map(|e| e.path.clone()).collect();
+    assert_eq!(paths.len(), 37);
+    assert_eq!(paths.len(), manifest.examples.len());
+    let files: BTreeSet<_> = fs::read_dir(root().join("examples"))
+        .unwrap()
+        .map(|entry| {
+            let entry = entry.unwrap();
+            assert!(entry.file_type().unwrap().is_file());
+            format!(
+                "playground/examples/{}",
+                entry.file_name().to_str().unwrap()
+            )
+        })
+        .collect();
+    assert_eq!(files, paths);
+    for example in &manifest.examples {
+        assert_blob(fixture(&example.path), &example.git_blob);
+        if matches!(example.kind, ExampleKind::Reference) {
+            assert!(
+                manifest.annotations.iter().any(|a| {
+                    a.path == example.path && matches!(a.kind, AnnotationKind::ReferenceOnly)
+                }),
+                "Reference-only files must not imply executable coverage"
+            );
+        }
+        if matches!(example.validation, Validation::SourceError { .. }) {
+            assert!(
+                manifest.annotations.iter().any(|a| {
+                    a.path == example.path && matches!(a.kind, AnnotationKind::SourceError)
+                }),
+                "Source errors need a separate explanation"
+            );
+        }
+    }
+    let tasks = include_str!("../TASKS.md");
+    for annotation in &manifest.annotations {
+        assert!(paths.contains(&annotation.path));
+        assert!(!annotation.detail.is_empty() && !annotation.tasks.is_empty());
+        for task in &annotation.tasks {
+            assert!(tasks.contains(&format!("### {task}:")), "{task}");
+        }
+    }
+    let mut ids = BTreeSet::new();
+    for case in &manifest.cases {
+        assert!(ids.insert(&case.id), "Duplicate case {}", case.id);
+        assert!(paths.contains(&case.path));
+        selection(&case.path, &case.ranges);
+        match case.coverage {
+            Coverage::Supported | Coverage::KnownGap => {
+                assert!(matches!(case.validation, Validation::Pass));
+                assert!(case.oracle.is_some(), "{} needs a native oracle", case.id);
+            }
+            Coverage::Blocked => {
+                assert!(!matches!(case.validation, Validation::Pass));
+                assert!(case.oracle.is_none());
+            }
+        }
+        let gap = matches!(
+            case.oracle,
+            Some(
+                Oracle::IgnoredOctave { .. }
+                    | Oracle::IgnoredSequenceIds { .. }
+                    | Oracle::IgnoredAnimation
+            )
+        );
+        assert_eq!(gap, matches!(case.coverage, Coverage::KnownGap));
+    }
+}
+
+#[test]
+fn whole_files_match_recorded_validation_not_a_compatibility_percentage() {
+    for example in manifest().examples {
+        let output = Command::new(env!("CARGO_BIN_EXE_ribber"))
+            .arg("check")
+            .arg(fixture(&example.path))
+            .output()
+            .unwrap();
+        let error = String::from_utf8(output.stderr).unwrap();
+        example.validation.assert_result(
+            &example.path,
+            (!output.status.success()).then_some(error.as_str()),
+        );
+        let expected_code = if matches!(example.validation, Validation::Pass) {
+            0
+        } else {
+            1
+        };
+        assert_eq!(
+            output.status.code(),
+            Some(expected_code),
+            "{}: {error}",
+            example.path
+        );
+        println!(
+            "{}: {}",
+            example.path,
+            if expected_code == 0 {
+                "validates only"
+            } else {
+                "recorded blocker"
+            }
+        );
+    }
+}
+
+fn render(program: Program, frames: usize) -> Vec<[f32; 2]> {
+    let mut engine = Engine::new(8000).unwrap();
+    for command in program.audio {
+        engine.apply(command).unwrap();
+    }
+    (0..frames).map(|_| engine.next_frame()).collect()
+}
+
+fn assert_audio(samples: &[[f32; 2]]) {
+    assert!(
+        samples
+            .iter()
+            .flatten()
+            .all(|s| s.is_finite() && s.abs() <= 1.0)
+    );
+    assert!(samples.iter().flatten().any(|s| s.abs() > 0.001));
+}
+
+fn world(program: Program) -> World {
+    let mut world = World::default();
+    for command in program.graphics {
+        world.apply(command, 0.0).unwrap();
+    }
+    world
+}
+
+fn assert_oracle(case: &Case, oracle: &Oracle, mut runtime: Runtime, program: Program) {
+    match oracle {
+        Oracle::Audio => assert_audio(&render(program, 16_000)),
+        Oracle::Retrigger { period_seconds } => {
+            let period = (period_seconds * 8000.0).round() as usize;
+            let samples = render(program, period * 2 + 128);
+            assert_audio(&samples[..128]);
+            for cycle in 1..=2 {
+                let expected = cycle * period;
+                let window = &samples[expected - 128..expected + 128];
+                let onset = window
+                    .iter()
+                    .position(|frame| frame.iter().any(|s| s.abs() > 1e-9))
+                    .expect("A scheduled hit must produce audio");
+                // The native kick preserves oscillator phase, so compare onset timing rather than waveform identity.
+                assert!(
+                    (127..=129).contains(&onset),
+                    "{}: no native retrigger at {expected}",
+                    case.id
+                );
+                assert_audio(&samples[expected..expected + 128]);
+            }
+        }
+        Oracle::Scene { nodes, radius } => {
+            let mut world = world(program);
+            world.tick(0.0, 0.0).unwrap();
+            assert!(world.scene.visible);
+            assert_eq!(world.scene.nodes.len(), *nodes);
+            assert!((world.scene.radius - radius).abs() < 1e-6);
+            assert_eq!(
+                world.scene.uniform(0.0, 1.0).unwrap().settings[0],
+                *nodes as f32
+            );
+        }
+        Oracle::SizeSequence => {
+            let mut world = world(program);
+            for (position, radius) in [(0.0, 0.25), (0.125 - 1e-9, 0.25), (0.125, 0.5), (0.25, 1.0)]
+            {
+                world.tick(position, position * 2.0).unwrap();
+                assert!(
+                    (world.scene.radius - radius).abs() < 1e-6,
+                    "position {position}"
+                );
+            }
+        }
+        Oracle::Onframe => {
+            let mut world = world(program);
+            for time in [
+                0.0,
+                std::f64::consts::FRAC_PI_8,
+                std::f64::consts::FRAC_PI_4,
+            ] {
+                let (commands, has_onframe) =
+                    runtime.frame(time, time / 2.0, 120.0, 0.8, true).unwrap();
+                let update =
+                    Program::from_commands(commands, &root().join("examples"), has_onframe)
+                        .unwrap();
+                for command in update.graphics {
+                    world.apply(command, time / 2.0).unwrap();
+                }
+                world.tick(time / 2.0, time).unwrap();
+                assert!((world.scene.position[0] - (time * 4.0).sin() as f32).abs() < 1e-6);
+            }
+        }
+        Oracle::IgnoredOctave { control_ranges }
+        | Oracle::IgnoredSequenceIds { control_ranges } => {
+            let control = Runtime::new()
+                .unwrap()
+                .evaluate(&selection(&case.path, control_ranges))
+                .unwrap();
+            let actual = render(program, 24_000);
+            let expected = render(control, 24_000);
+            assert_audio(&actual);
+            assert_eq!(
+                actual, expected,
+                "{} changed; review its known-gap disposition",
+                case.id
+            );
+        }
+        Oracle::IgnoredAnimation => {
+            assert!(program.audio.is_empty() && program.graphics.is_empty());
+        }
+    }
+}
+
+#[test]
+fn isolated_tutorial_cases_check_native_behavior_and_expose_known_gaps() {
+    for case in manifest().cases {
+        let mut runtime = Runtime::new().unwrap();
+        runtime.set_base_dir(root().join("examples"));
+        let result = runtime.evaluate(&selection(&case.path, &case.ranges));
+        case.validation
+            .assert_result(&case.id, result.as_ref().err().map(String::as_str));
+        if let Some(oracle) = &case.oracle {
+            assert_oracle(&case, oracle, runtime, result.unwrap());
+        }
+        println!("{}: {:?}", case.id, case.coverage);
+    }
+}
+
+#[test]
+fn reference_comments_emit_no_native_program() {
+    let program = Runtime::new()
+        .unwrap()
+        .evaluate(&fs::read_to_string(fixture("playground/examples/keymappings.js")).unwrap())
+        .unwrap();
+    assert!(program.audio.is_empty() && program.graphics.is_empty() && !program.has_onframe);
+}

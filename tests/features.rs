@@ -170,7 +170,7 @@ fn csg_depth_limit_bounds_the_gpu_evaluation_stack() {
 
 #[test]
 fn original_acid_dorian_script_renders_through_the_full_harmony_cycle() {
-    let source = include_str!("../examples/acid-dorian.js");
+    let source = include_str!("../compatibility/gibber/examples/acid.js");
     let program = Runtime::new().unwrap().evaluate(source).unwrap();
     let mut engine = Engine::new(8000).unwrap();
     for command in program.audio {
@@ -184,6 +184,8 @@ fn original_acid_dorian_script_renders_through_the_full_harmony_cycle() {
         }
     }
     assert!(peaks.iter().all(|peak| *peak > 0.001), "{peaks:?}");
+    assert!((engine.seconds() - 33.0).abs() < 1e-8);
+    assert!((engine.position() - 16.5).abs() < 1e-8);
     engine.emergency_stop();
     assert_eq!(engine.next_frame(), [0.0; 2]);
     assert!(

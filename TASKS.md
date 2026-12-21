@@ -87,16 +87,25 @@ Complete these before expanding the number of constructors.
 
 ### T01: Build repeatable example coverage
 
-- [ ] Create a manifest containing all 37 paths, the pinned commit, and individual blob identifiers.
-- [ ] Add whole-file checks and separate executable tutorial cases.
-- [ ] Record expected source errors, deliberate failures, external assets, and unsupported integrations separately.
-- [ ] Add native timing, audio, and rendered-scene assertions for supported cases.
+- [x] Create a manifest containing all 37 paths, the pinned commit, and individual blob identifiers.
+- [x] Add whole-file checks and separate executable tutorial cases.
+- [x] Record expected source errors, deliberate failures, external assets, and unsupported integrations separately.
+- [x] Add native timing, audio, and rendered-scene assertions for supported cases.
 
 **Example:** preserve `acid.js` unchanged as a regression fixture.
 **Acceptance:** every upstream file has a recorded disposition.
 Passing checks must not hide ignored arguments or properties.
 **Evidence:** [acid.js], [patternfilters.js], [soundfont.js].
 **Dependencies:** T30 defines tutorial boundaries and source corrections.
+
+**Implemented:** [manifest](compatibility/gibber/manifest.json), [original fixtures](compatibility/gibber/examples), and [coverage tests](tests/upstream.rs).
+The manifest records 22 independent tutorial cases without changing upstream source.
+Known octave, sequence-identifier, and animation gaps remain explicit.
+The existing [acid regression](tests/features.rs) now uses the original fixture.
+The [rendered tutorial test](src/graphics.rs) checks carved geometry and frame movement.
+See [coverage commands](DOCUMENTATION.md#upstream-example-coverage) for offline and hardware-dependent checks.
+T30's source defects and prerequisites are recorded, but its tutorial rewrites remain pending.
+T02's signal-timing correction also remains pending.
 
 ### T02: Correct musical time and signal timing
 

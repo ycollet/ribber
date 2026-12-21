@@ -482,6 +482,39 @@ mod tests {
             .collect()
     }
 
+    fn render_test_scene(
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        resources: &GraphicsResources,
+        scene: &Scene,
+    ) -> Vec<u8> {
+        queue.write_buffer(
+            &resources.buffer,
+            0,
+            bytemuck::bytes_of(&scene.uniform(0.0, 1.0).unwrap()),
+        );
+        let texture = target(device, 64);
+        let view = texture.create_view(&Default::default());
+        let mut encoder = device.create_command_encoder(&Default::default());
+        {
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("Ray marcher test pass"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &view,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                ..Default::default()
+            });
+            resources.draw(&mut pass);
+        }
+        read_pixels(device, queue, encoder, &texture)
+    }
+
     #[test]
     fn ray_marching_shader_is_valid_wgsl() {
         for source in [include_str!("scene.wgsl"), include_str!("preview.wgsl")] {
@@ -526,31 +559,7 @@ mod tests {
                 .unwrap();
             let mut sphere_blue = 0;
             for (scene, hole) in [(scene, false), (carved, true), (stacked, false)] {
-                queue.write_buffer(
-                    &resources.buffer,
-                    0,
-                    bytemuck::bytes_of(&scene.uniform(0.0, 1.0).unwrap()),
-                );
-                let texture = target(&device, 64);
-                let view = texture.create_view(&Default::default());
-                let mut encoder = device.create_command_encoder(&Default::default());
-                {
-                    let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                        label: Some("Ray marcher test pass"),
-                        color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                            view: &view,
-                            depth_slice: None,
-                            resolve_target: None,
-                            ops: wgpu::Operations {
-                                load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
-                                store: wgpu::StoreOp::Store,
-                            },
-                        })],
-                        ..Default::default()
-                    });
-                    resources.draw(&mut pass);
-                }
-                let pixels = read_pixels(&device, &queue, encoder, &texture);
+                let pixels = render_test_scene(&device, &queue, &resources, &scene);
                 let center = &pixels[32 * 256 + 32 * 4..32 * 256 + 32 * 4 + 4];
                 if hole {
                     assert!(
@@ -567,6 +576,84 @@ mod tests {
                     sphere_blue = center[2];
                 }
             }
+        });
+    }
+
+    #[test]
+    #[ignore = "requires a working native GPU"]
+    fn upstream_tutorial_renders_carved_geometry_and_frame_motion() {
+        #[derive(serde::Deserialize)]
+        struct Selection {
+            id: String,
+            path: String,
+            ranges: Vec<[usize; 2]>,
+        }
+        #[derive(serde::Deserialize)]
+        struct Manifest {
+            cases: Vec<Selection>,
+        }
+        let manifest: Manifest =
+            serde_json::from_str(include_str!("../compatibility/gibber/manifest.json")).unwrap();
+        let lines: Vec<_> = include_str!("../compatibility/gibber/examples/graphics.intro.js")
+            .lines()
+            .collect();
+        let selection = |id| {
+            let case = manifest.cases.iter().find(|case| case.id == id).unwrap();
+            assert_eq!(case.path, "playground/examples/graphics.intro.js");
+            case.ranges
+                .iter()
+                .flat_map(|&[start, end]| lines[start - 1..end].iter().copied())
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+        pollster::block_on(async {
+            let (device, queue) = native_device().await;
+            let resources = GraphicsResources::new(&device, wgpu::TextureFormat::Rgba8Unorm);
+            let mut runtime = crate::scripting::Runtime::new().unwrap();
+            let sphere = runtime
+                .evaluate(&selection("graphics-onframe"))
+                .unwrap()
+                .scene
+                .unwrap();
+            let initial = render_test_scene(&device, &queue, &resources, &sphere);
+            let time = std::f64::consts::FRAC_PI_8;
+            let (commands, has_onframe) =
+                runtime.frame(time, time / 2.0, 120.0, 0.8, true).unwrap();
+            let moved = crate::scripting::Program::from_commands(
+                commands,
+                std::path::Path::new("."),
+                has_onframe,
+            )
+            .unwrap()
+            .scene
+            .unwrap();
+            let moved = render_test_scene(&device, &queue, &resources, &moved);
+            let footprint = |pixels: &[u8]| {
+                let positions: Vec<_> = pixels
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, p)| p[2] > 80 && u16::from(p[2]) > u16::from(p[0]) * 2)
+                    .map(|(index, _)| (index % 64) as f32)
+                    .collect();
+                assert!(
+                    positions.len() > 20,
+                    "The tutorial must render visible geometry"
+                );
+                positions.iter().sum::<f32>() / positions.len() as f32
+            };
+            assert!(footprint(&moved) > footprint(&initial) + 5.0);
+            let carved = crate::scripting::Runtime::new()
+                .unwrap()
+                .evaluate(&selection("graphics-difference"))
+                .unwrap()
+                .scene
+                .unwrap();
+            let carved = render_test_scene(&device, &queue, &resources, &carved);
+            footprint(&carved);
+            let center_blue = |pixels: &[u8]| pixels[(32 * 64 + 32) * 4 + 2];
+            assert!(center_blue(&carved) < center_blue(&initial) / 2);
         });
     }
 

@@ -280,6 +280,39 @@ Recording evaluates the script once.
 It does not execute `onframe` or record graphics.
 Validation checks the supported script/command representation, not compatibility with the complete upstream runtime.
 
+## Upstream example coverage
+
+[`compatibility/gibber/manifest.json`](compatibility/gibber/manifest.json) records all 37 pinned examples and their Git blob identifiers.
+[`compatibility/gibber/examples`](compatibility/gibber/examples) preserves the original source bytes.
+Their [upstream MIT license](compatibility/gibber/LICENSE) accompanies the fixtures.
+No remote audio or sound banks are included.
+
+Run the offline corpus and native behavior checks:
+
+```sh
+cargo test --test upstream --test features --locked -- --nocapture
+```
+
+Whole-file checks use a fresh process for each file.
+The manifest also defines 22 isolated tutorial cases through inclusive, one-based line ranges.
+For example, `graphics-sphere` selects line 26 from `graphics.intro.js`.
+Native checks cover audio, musical onsets, geometry sequences, frame callbacks, and the full acid harmony cycle.
+The cases distinguish supported behavior, known gaps, and blocked sections.
+For example, `ignored-octave` confirms that the assignment currently leaves native audio unchanged.
+Known gaps must not count as supported features.
+
+On a machine with a native graphics processing unit, also run the rendered tutorial check:
+
+```sh
+cargo test --lib upstream_tutorial_renders_carved_geometry_and_frame_motion --locked -- --ignored
+```
+
+This check verifies a carved center and visible movement in rendered pixels.
+Default test runs omit it because it needs graphics hardware.
+When implementing a feature, review its manifest disposition and update the native behavior checks.
+Do not remove blockers without checking the later calls and documented caveats.
+[`TASKS.md`](TASKS.md) lists the remaining compatibility work.
+
 ## Architecture and limits
 
 Rust handles the desktop user interface (UI) through egui.

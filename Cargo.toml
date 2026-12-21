@@ -28,3 +28,4 @@ wgpu = { version = "27", default-features = false, features = ["std", "wgsl", "m
 [dev-dependencies]
 naga = { version = "27", features = ["wgsl-in"] }
 pollster = "0.4"
+sha1 = "0.10"
