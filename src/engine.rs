@@ -22,6 +22,44 @@ pub const MAX_COMMANDS: usize = 64;
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, Serialize)]
 #[serde(rename_all = "lowercase")]
+pub enum Compatibility {
+    #[default]
+    Native,
+    Upstream,
+}
+
+impl Compatibility {
+    pub fn degree_limit(self) -> f64 {
+        match self {
+            Self::Native => 28.0,
+            Self::Upstream => 128.0,
+        }
+    }
+    pub fn trigger_limit(self) -> f64 {
+        match self {
+            Self::Native => 1.0,
+            Self::Upstream => 16.0,
+        }
+    }
+    pub fn saturation_limit(self) -> f64 {
+        match self {
+            Self::Native => 100.0,
+            Self::Upstream => 1000.0,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Serialize)]
+#[serde(tag = "parameter", content = "value", rename_all = "lowercase")]
+pub enum SynthSetting {
+    Waveform(Waveform),
+    Octave(i8),
+    Filter(bool),
+    FilterMode(u8),
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
 pub enum Waveform {
     #[default]
     Sine,
@@ -61,6 +99,11 @@ pub enum Instrument {
 #[derive(Clone, Copy, Debug, Deserialize, Serialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct SynthConfig {
+    pub compatibility: Compatibility,
+    pub octave: i8,
+    pub filter_mode: u8,
+    pub filter_locked: bool,
+    pub frequency: Option<f64>,
     pub waveform: Waveform,
     pub instrument: Instrument,
     pub gain: f64,
@@ -81,6 +124,11 @@ pub struct SynthConfig {
 impl Default for SynthConfig {
     fn default() -> Self {
         Self {
+            compatibility: Compatibility::Native,
+            octave: 0,
+            filter_mode: 0,
+            filter_locked: false,
+            frequency: None,
             waveform: Waveform::Sine,
             instrument: Instrument::Synth,
             gain: 0.15,
@@ -272,12 +320,15 @@ pub enum Parameter {
     GainV,
     CutoffV,
     QV,
+    Sustain,
+    Hold,
 }
 
 impl Parameter {
     pub fn bounds(self) -> (f64, f64) {
         match self {
-            Self::Gain | Self::Mix | Self::CutoffV | Self::QV => (0.0, 1.0),
+            Self::Gain | Self::Mix | Self::CutoffV | Self::QV | Self::Sustain => (0.0, 1.0),
+            Self::Hold => (0.0, 10.0),
             Self::GainV => (0.0, 2.0),
             Self::Pick => (0.0, 8.0),
             Self::Pan => (-1.0, 1.0),
@@ -337,6 +388,8 @@ impl Parameter {
                 Self::GainV => 11,
                 Self::CutoffV => 12,
                 Self::QV => 13,
+                Self::Sustain => 14,
+                Self::Hold => 15,
                 _ => unreachable!("validated synth parameter"),
             }
         }
@@ -406,6 +459,10 @@ pub enum AudioCommand {
     Create {
         id: usize,
         config: SynthConfig,
+    },
+    SynthSetting {
+        id: usize,
+        setting: SynthSetting,
     },
     Sample {
         id: usize,
@@ -559,7 +616,7 @@ struct NoteEvent {
     id: usize,
     degrees: [i32; MAX_VOICES],
     count: usize,
-    gate: f64,
+    gate: Option<f64>,
     velocity: f64,
 }
 
@@ -872,7 +929,7 @@ struct SynthSlot {
     voices: [Voice; MAX_VOICES],
     next_voice: usize,
     pending: Option<PendingChord>,
-    controls: [Option<Automation>; 14],
+    controls: [Option<Automation>; 16],
     samples: [Option<Arc<SampleData>>; 8],
     sampled: [f64; 4],
     routes: Routes,
@@ -886,7 +943,7 @@ impl Default for SynthSlot {
             voices: [Voice::default(); MAX_VOICES],
             next_voice: 0,
             pending: None,
-            controls: [None; 14],
+            controls: [None; 16],
             samples: std::array::from_fn(|_| None),
             sampled: [0.0, 1.0, 1.0, 0.0],
             routes: Routes::default(),
@@ -903,7 +960,7 @@ impl SynthSlot {
             self.config.attack + self.config.decay + 1e-6
         };
         let frequency = pitch.scale.frequency(pitch.root, degree)
-            * 2.0_f64.powf(f64::from(pitch.offset) / 12.0);
+            * 2.0_f64.powf(f64::from(pitch.offset) / 12.0 + f64::from(self.config.octave));
         self.voices[self.next_voice].trigger(frequency, gate, velocity);
         let voice = &mut self.voices[self.next_voice];
         let length = self
@@ -940,6 +997,8 @@ impl SynthSlot {
             (7, &mut self.config.saturation),
             (8, &mut self.config.attack),
             (9, &mut self.config.release),
+            (14, &mut self.config.sustain),
+            (15, &mut self.config.hold),
         ] {
             if let Some(control) = &mut self.controls[index] {
                 *value = control.value_with_tempo(position, seconds, bpm);
@@ -960,7 +1019,8 @@ impl SynthSlot {
             });
         let frequency = self.controls[2]
             .as_mut()
-            .map(|control| control.value_with_tempo(position, seconds, bpm));
+            .map(|control| control.value_with_tempo(position, seconds, bpm))
+            .or(self.config.frequency);
         let mut signal = 0.0;
         for voice in &mut self.voices[..self.config.voices] {
             let mut value = voice.sample(
@@ -979,7 +1039,7 @@ impl SynthSlot {
                     (voice.filter[0] + g * (value - voice.filter[1])) / (1.0 + g * (g + damping));
                 let low = voice.filter[1] + g * band;
                 voice.filter = [2.0 * band - voice.filter[0], 2.0 * low - voice.filter[1]];
-                value = low;
+                value = filter_output(self.config.filter_mode, value, low, band, damping);
             }
             signal += value;
         }
@@ -993,13 +1053,23 @@ impl SynthSlot {
             let band = (self.filter[0] + g * (signal - self.filter[1])) / (1.0 + g * (g + damping));
             let low = self.filter[1] + g * band;
             self.filter = [2.0 * band - self.filter[0], 2.0 * low - self.filter[1]];
-            signal = low;
+            signal = filter_output(self.config.filter_mode, signal, low, band, damping);
         }
         let signal = signal * gain;
         [
             signal * ((pan + 1.0) * FRAC_PI_4).cos(),
             signal * ((pan + 1.0) * FRAC_PI_4).sin(),
         ]
+    }
+}
+
+fn filter_output(mode: u8, input: f64, low: f64, band: f64, damping: f64) -> f64 {
+    match mode {
+        0 => low,
+        1 => input - damping * band - low,
+        2 => band,
+        3 => input - damping * band,
+        _ => unreachable!("validated filter mode"),
     }
 }
 
@@ -1309,6 +1379,25 @@ impl Engine {
                     ..Default::default()
                 }
             }
+            AudioCommand::SynthSetting { id, setting } => {
+                let synth = self
+                    .synths
+                    .get_mut(id)
+                    .ok_or("Synth setting target is outside the native slots")?;
+                match setting {
+                    SynthSetting::Waveform(waveform) => synth.config.waveform = waveform,
+                    SynthSetting::Octave(octave) if (-8..=8).contains(&octave) => {
+                        synth.config.octave = octave
+                    }
+                    SynthSetting::Filter(filter) => {
+                        synth.config.filter = filter;
+                        synth.config.filter_locked = true;
+                        synth.filter = [0.0; 2];
+                    }
+                    SynthSetting::FilterMode(mode) if mode <= 3 => synth.config.filter_mode = mode,
+                    _ => return Err("Synth setting is outside its native range"),
+                }
+            }
             AudioCommand::Sample { id, data } => self.synths[id].samples[0] = Some(data),
             AudioCommand::SampleSlot { id, index, data } => {
                 if id >= MAX_SYNTHS || index >= 8 {
@@ -1467,7 +1556,9 @@ impl Engine {
                     self.effects[id].controls[index] =
                         Some(Automation::new(control, self.whole_notes)?);
                 } else {
-                    if matches!(parameter, Parameter::Cutoff | Parameter::Q) {
+                    if matches!(parameter, Parameter::Cutoff | Parameter::Q)
+                        && !self.synths[id].config.filter_locked
+                    {
                         self.synths[id].config.filter = true;
                     }
                     self.synths[id].controls[index] =
@@ -1579,7 +1670,9 @@ impl Engine {
                         if effect {
                             self.effects[id].controls[parameter.index(true)] = Some(control);
                         } else {
-                            if matches!(parameter, Parameter::Cutoff | Parameter::Q) {
+                            if matches!(parameter, Parameter::Cutoff | Parameter::Q)
+                                && !self.synths[id].config.filter_locked
+                            {
                                 self.synths[id].config.filter = true;
                             }
                             self.synths[id].controls[parameter.index(false)] = Some(control);
@@ -1604,7 +1697,7 @@ impl Engine {
                     id,
                     degrees: chord.degrees,
                     count: chord.count,
-                    gate: synth.config.hold,
+                    gate: None,
                     velocity: chord.velocity,
                 });
                 event_count += 1;
@@ -1639,7 +1732,7 @@ impl Engine {
                                     modulation
                                         .value(self.seconds - notes.started_seconds)
                                         .round()
-                                        .clamp(-28.0, 28.0)
+                                        .clamp(-128.0, 128.0)
                                         as i32
                                 })
                                 .or(notes.pattern.notes[notes.note_index]);
@@ -1662,7 +1755,7 @@ impl Engine {
                                     id,
                                     degrees,
                                     count: 1,
-                                    gate: duration * 240.0 / self.bpm * 0.8,
+                                    gate: Some(duration * 240.0 / self.bpm * 0.8),
                                     velocity,
                                 });
                                 event_count += 1;
@@ -1690,7 +1783,7 @@ impl Engine {
                             id,
                             degrees: chord.degrees,
                             count: chord.count,
-                            gate: duration * 240.0 / self.bpm * 0.8,
+                            gate: Some(duration * 240.0 / self.bpm * 0.8),
                             velocity: 1.0,
                         });
                         event_count += 1;
@@ -1732,7 +1825,14 @@ impl Engine {
         let [left, right] = self.next_frame();
         (left + right) * 0.5
     }
-    fn fire_note(&mut self, id: usize, degree: i32, gate: f64, pitch: Pitch, velocity: f64) {
+    fn fire_note(
+        &mut self,
+        id: usize,
+        degree: i32,
+        gate: Option<f64>,
+        pitch: Pitch,
+        velocity: f64,
+    ) {
         for index in &self.sequence_order[..self.sequence_count] {
             let sequence = self.sequences[*index]
                 .as_mut()
@@ -1752,7 +1852,9 @@ impl Engine {
                     self.quantize,
                 )
             {
-                if matches!(parameter, Parameter::Cutoff | Parameter::Q) {
+                if matches!(parameter, Parameter::Cutoff | Parameter::Q)
+                    && !self.synths[id].config.filter_locked
+                {
                     self.synths[id].config.filter = true;
                 }
                 self.synths[id].controls[parameter.index(false)] =
@@ -1760,6 +1862,7 @@ impl Engine {
             }
         }
         self.synths[id].update_controls(self.whole_notes, self.seconds, self.bpm);
+        let gate = gate.unwrap_or(self.synths[id].config.hold);
         self.synths[id].trigger(degree, gate, pitch, velocity);
     }
 }
@@ -2706,6 +2809,127 @@ mod tests {
             engine.effects[0].sample([1.0, 2.0], position, seconds, 8000.0, 120.0)[1],
             1.5
         );
+    }
+    #[test]
+    fn upstream_pan_maps_assignments_sequences_signals_lfos_and_fades_to_native_audio() {
+        for (native, upstream) in [
+            ("s.pan=-.5;", "s.pan=.25;"),
+            ("s.pan.seq([-.5,.5],1/8);", "s.pan.seq([.25,.75],1/8);"),
+            ("s.pan=gen(cycle(.5)*.5);", "s.pan=gen(.5+cycle(.5)*.25);"),
+            ("s.pan=lfo(.5,.5,0);", "s.pan=lfo(.5,.25,.5);"),
+            ("s.pan.fade(-.5,.5,1/4);", "s.pan.fade(.25,.75,1/4);"),
+        ] {
+            let mut expected =
+                engine_with_script(&format!("var s=Synth();{native}s.note.seq(0,1/8);"));
+            let mut actual = engine_with_script(&format!(
+                "Gibber.compatibility='upstream';var s=Synth();{upstream}s.note.seq(0,1/8);"
+            ));
+            for _ in 0..5000 {
+                let expected = expected.next_frame();
+                let actual = actual.next_frame();
+                for channel in 0..2 {
+                    assert!(
+                        (expected[channel] - actual[channel]).abs() < 1e-6,
+                        "{upstream}"
+                    );
+                }
+            }
+        }
+        let mut expected = engine_with_script("var b=Bus2({pan:-.5});Synth().connect(b).note(0);");
+        let mut actual = engine_with_script(
+            "Gibber.compatibility='upstream';var b=Bus2({pan:.25});Synth().connect(b).note(0);",
+        );
+        for _ in 0..1000 {
+            assert_eq!(expected.next_frame(), actual.next_frame());
+        }
+    }
+    #[test]
+    fn octave_waveform_and_filter_settings_change_native_rendering() {
+        let mut engine = engine_with_script("var s=Synth({octave:-2});s.note(0);");
+        engine.next_frame();
+        assert_eq!(
+            engine.synths[0].voices[0].frequency,
+            Scale::Minor.frequency(48, 0) / 4.0
+        );
+        engine
+            .apply(AudioCommand::SynthSetting {
+                id: 0,
+                setting: SynthSetting::Octave(1),
+            })
+            .unwrap();
+        engine
+            .apply(AudioCommand::SynthSetting {
+                id: 0,
+                setting: SynthSetting::Waveform(Waveform::Square),
+            })
+            .unwrap();
+        engine
+            .apply(AudioCommand::Note { id: 0, degree: 0 })
+            .unwrap();
+        engine.next_frame();
+        assert_eq!(
+            engine.synths[0].voices[0].frequency,
+            Scale::Minor.frequency(48, 0) * 2.0
+        );
+        let mut sine = engine_with_script("Synth({octave:1}).note(0);");
+        assert!((0..100).any(|_| (engine.next_sample() - sine.next_sample()).abs() > 0.001));
+        let mut outputs = Vec::new();
+        for mode in 0..4 {
+            let mut engine = engine_with_script(&format!(
+                "Synth({{waveform:'saw',cutoff:.2,Q:.8,filterModel:3,filterMode:{mode}}}).note(0);"
+            ));
+            let samples = (0..1000).map(|_| engine.next_sample()).collect::<Vec<_>>();
+            assert!(
+                samples
+                    .iter()
+                    .all(|sample| sample.is_finite() && sample.abs() <= 1.0)
+            );
+            assert!(samples.iter().any(|sample| sample.abs() > 0.001));
+            assert!(outputs.iter().all(|previous| previous != &samples));
+            outputs.push(samples);
+        }
+        let mut bypass =
+            engine_with_script("var s=Synth({filterModel:0});s.cutoff=.2;s.Q=.8;s.note(0);");
+        let mut dry = engine_with_script("Synth().note(0);");
+        for _ in 0..1000 {
+            assert_eq!(bypass.next_frame(), dry.next_frame());
+        }
+        let mut frequency = engine_with_script("Synth({frequency:440}).note(0);");
+        frequency.next_frame();
+        assert_eq!(frequency.synths[0].voices[0].glide_frequency, 440.0);
+    }
+    #[test]
+    fn wider_upstream_limits_render_finite_audio_without_expanding_storage() {
+        for rate in [8000, 48000] {
+            let mut engine = engine_with_rate(
+                "Gibber.compatibility='upstream';Synth({voices:4,saturation:1000}).chord.seq([[-128,32,96,128]],1/8);\
+                 Kick().trigger.seq([2,16],1/8);Synth().note.seq(gen(128),1/8);",
+                rate,
+            );
+            let mut peak = 0.0_f32;
+            for _ in 0..rate / 2 {
+                for sample in engine.next_frame() {
+                    assert!(sample.is_finite() && sample.abs() <= 1.0);
+                    peak = peak.max(sample.abs());
+                }
+            }
+            assert!(peak > 0.001);
+        }
+    }
+    #[test]
+    fn sustain_and_hold_sequences_are_sampled_before_direct_note_envelopes() {
+        let mut engine = engine_with_script(
+            "var s=Synth({voices:2});s.sustainLevel.seq([.2,.8]);s.hold.seq([.1,.5]);s.note(0);",
+        );
+        engine.next_frame();
+        assert_eq!(engine.synths[0].voices[0].gate, 0.1);
+        assert_eq!(engine.synths[0].voices[0].envelope.unwrap()[2], 0.2);
+        engine
+            .apply(AudioCommand::Note { id: 0, degree: 2 })
+            .unwrap();
+        engine.next_frame();
+        assert_eq!(engine.synths[0].voices[1].gate, 0.5);
+        assert_eq!(engine.synths[0].voices[1].envelope.unwrap()[2], 0.8);
     }
     #[test]
     fn variadic_chains_and_constructor_inputs_render_every_effect() {

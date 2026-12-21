@@ -101,7 +101,7 @@ Passing checks must not hide ignored arguments or properties.
 
 **Implemented:** [manifest](compatibility/gibber/manifest.json), [original fixtures](compatibility/gibber/examples), and [coverage tests](tests/upstream.rs).
 The manifest records 22 independent tutorial cases without changing upstream source.
-Known octave, sequence-identifier, and animation gaps remain explicit.
+Octave and sequence identifiers now work; unsupported graphics animation produces an explicit error.
 The existing [acid regression](tests/features.rs) now uses the original fixture.
 The [rendered tutorial test](src/graphics.rs) checks carved geometry and frame movement.
 See [coverage commands](DOCUMENTATION.md#upstream-example-coverage) for offline and hardware-dependent checks.
@@ -196,14 +196,24 @@ See [effect chains and stereo buses](DOCUMENTATION.md#effect-chains-and-stereo-b
 
 ### T06: Eliminate silent differences and define compatibility settings
 
-- [ ] Reject unsupported native properties and extra arguments instead of accepting ineffective assignments.
-- [ ] Audit constructor options and mutable properties separately.
-- [ ] Provide upstream pan semantics while preserving Ribber's existing native convention through an explicit setting.
-- [ ] Review default root, waveform, filtering, envelope, and voice settings against upstream.
-- [ ] Review safe limits that reject ordinary upstream examples.
+- [x] Reject unsupported native properties and extra arguments instead of accepting ineffective assignments.
+- [x] Audit constructor options and mutable properties separately.
+- [x] Provide upstream pan semantics while preserving Ribber's existing native convention through an explicit setting.
+- [x] Review default root, waveform, filtering, envelope, and voice settings against upstream.
+- [x] Review safe limits that reject ordinary upstream examples.
 
-**Examples:** `s.octave = -2` currently emits no native update.
-`s.attack`, `s.waveform`, `s.filterModel`, and `s.filterMode` have similar assignment gaps.
+**Completion:** unsupported constructor options, assignments, and extra arguments now fail explicitly.
+Constructor validation precedes slot reservation.
+Octave, waveform, filter selection, and filter modes now emit native updates.
+Sustain level and direct-note hold support per-note control snapshots.
+`Gibber.compatibility = "upstream"` selects upstream pan and wider bounded numeric ranges.
+Objects capture their compatibility mode when created.
+Native mode and native defaults remain unchanged.
+The default audit documents root, oscillator, filter, envelope, and voice differences.
+Unsupported filter models and envelope shapes remain explicit T08 work.
+Larger constructor families and storage limits remain T07 and T14 work.
+See [compatibility settings](DOCUMENTATION.md#compatibility-settings) for supported controls, defaults, and limits.
+**Examples:** `s.octave = -2` transposes new notes by two octaves.
 Upstream pan uses `0` for left, `.5` for center, and `1` for right.
 Ribber uses `-1`, `0`, and `1`.
 Examples also use trigger strengths above `1`, saturation `150`, and notes beyond degree `28`.
@@ -258,7 +268,8 @@ The existing native envelope and resonant low-pass filter provide only partial c
 - [ ] Add lydian, phrygian, mixolydian, locrian, and the required degree suffixes.
 - [ ] Support `Theory.mode = null` and `Theory.tuning`.
 - [ ] Implement the demonstrated `ji_12`, `pyth_12`, `bach2`, and `slendro` tunings.
-- [ ] Add constructor/mutable octave, direct-frequency `notef`, and interpolated-degree `notec`.
+- [x] Add constructor and mutable octave controls through T06.
+- [ ] Add direct-frequency `notef` and interpolated-degree `notec`.
 - [ ] Verify Roman-degree changes against the current scale rather than assuming minor-key offsets.
 
 **Example:** `Theory.degree = 'IV7'` or `Synth().notec.seq([0, .25, .5], 1/8)`.

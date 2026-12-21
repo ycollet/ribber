@@ -133,9 +133,8 @@ enum Oracle {
     Scene { nodes: usize, radius: f32 },
     SizeSequence,
     Onframe,
-    IgnoredOctave { control_ranges: Vec<[usize; 2]> },
+    Octave { control_ranges: Vec<[usize; 2]> },
     SequenceIds { control_ranges: Vec<[usize; 2]> },
-    IgnoredAnimation,
 }
 
 fn root() -> PathBuf {
@@ -251,11 +250,6 @@ fn corpus_preserves_all_pinned_sources_and_records_every_disposition() {
                 assert!(case.oracle.is_none());
             }
         }
-        let gap = matches!(
-            case.oracle,
-            Some(Oracle::IgnoredOctave { .. } | Oracle::IgnoredAnimation)
-        );
-        assert_eq!(gap, matches!(case.coverage, Coverage::KnownGap));
     }
 }
 
@@ -385,7 +379,7 @@ fn assert_oracle(case: &Case, oracle: &Oracle, mut runtime: Runtime, program: Pr
                 assert!((world.scene.position[0] - (time * 4.0).sin() as f32).abs() < 1e-6);
             }
         }
-        Oracle::IgnoredOctave { control_ranges } | Oracle::SequenceIds { control_ranges } => {
+        Oracle::Octave { control_ranges } | Oracle::SequenceIds { control_ranges } => {
             let control = Runtime::new()
                 .unwrap()
                 .evaluate(&selection(&case.path, control_ranges))
@@ -394,13 +388,25 @@ fn assert_oracle(case: &Case, oracle: &Oracle, mut runtime: Runtime, program: Pr
             let expected = render(control, 24_000);
             assert_audio(&actual);
             assert!(
-                (actual == expected) == matches!(oracle, Oracle::IgnoredOctave { .. }),
+                actual != expected,
                 "{}: sequence identity or octave behavior changed",
                 case.id
             );
-        }
-        Oracle::IgnoredAnimation => {
-            assert!(program.audio.is_empty() && program.graphics.is_empty());
+            if matches!(oracle, Oracle::Octave { .. }) {
+                let crossings = |samples: &[[f32; 2]]| {
+                    samples[..1000]
+                        .windows(2)
+                        .filter(|pair| {
+                            pair[0][0].is_sign_positive() != pair[1][0].is_sign_positive()
+                        })
+                        .count() as i32
+                };
+                assert!(
+                    (crossings(&expected) - 4 * crossings(&actual)).abs() <= 4,
+                    "{}: expected two octaves lower",
+                    case.id
+                );
+            }
         }
     }
 }

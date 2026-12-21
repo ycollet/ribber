@@ -13,6 +13,7 @@ struct Parser {
     tokens: Vec<String>,
     position: usize,
     drum: Option<usize>,
+    degree_limit: i32,
 }
 
 impl Parser {
@@ -61,8 +62,11 @@ impl Parser {
                         let degree = note
                             .parse::<i32>()
                             .map_err(|_| format!("Unsupported Tidal token: {note}"))?;
-                        if !(-28..=28).contains(&degree) {
-                            return Err("Tidal notes must be scale degrees from -28 to 28".into());
+                        if !(-self.degree_limit..=self.degree_limit).contains(&degree) {
+                            return Err(format!(
+                                "Tidal notes must be scale degrees from -{} to {}",
+                                self.degree_limit, self.degree_limit
+                            ));
                         }
                         Node::Note(Some(degree))
                     }
@@ -202,7 +206,18 @@ fn expand(
 }
 
 pub fn tidal(source: &str, cycle_duration: f64) -> Result<(Vec<Option<i32>>, Vec<f64>), String> {
-    parse(source, cycle_duration, None)
+    tidal_with_limit(source, cycle_duration, 28)
+}
+
+pub fn tidal_with_limit(
+    source: &str,
+    cycle_duration: f64,
+    degree_limit: i32,
+) -> Result<(Vec<Option<i32>>, Vec<f64>), String> {
+    if !(1..=128).contains(&degree_limit) {
+        return Err("Tidal degree limit must be from 1 to 128".into());
+    }
+    parse(source, cycle_duration, None, degree_limit)
 }
 
 pub fn drum_tidal(
@@ -213,13 +228,14 @@ pub fn drum_tidal(
     if drum >= 3 {
         return Err("Drums supports kick, snare, and hat tracks".into());
     }
-    parse(source, cycle_duration, Some(drum))
+    parse(source, cycle_duration, Some(drum), 28)
 }
 
 fn parse(
     source: &str,
     cycle_duration: f64,
     drum: Option<usize>,
+    degree_limit: i32,
 ) -> Result<(Vec<Option<i32>>, Vec<f64>), String> {
     if source.len() > 2048
         || !cycle_duration.is_finite()
@@ -248,6 +264,7 @@ fn parse(
         tokens,
         position: 0,
         drum,
+        degree_limit,
     };
     let root = Node::Group(parser.group(None, 0)?);
     let mut notes = Vec::new();

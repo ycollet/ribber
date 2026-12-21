@@ -116,15 +116,16 @@ For example, `melody.pan = lfo(0.2, 0.8, 0)` moves the sound between channels.
 | --- | --- |
 | Synths | `Synth(options)`, `Synth("preset", options)`, `Synth[1]` through `Synth[8]`, `Monosynth` |
 | Oscillators | `sine`, `saw`, `square`, `triangle` |
-| Constructor options | `gain`, `pan`, `attack`, `decay`, `sustain`, `release`, `hold`, `voices`, `waveform`, `saturation`, `glide`, `cutoff`, `Q` |
+| Constructor options | `gain`, `pan`, `attack`, `decay`, `sustainLevel`, native `sustain`, `release`, `hold`, `voices`, `waveform`, `octave`, `frequency`, `saturation`, `glide`, `cutoff`, `Q`, `filter`, `filterModel`, `filterMode` |
 | Approximate presets | `sine`, `square.perc`, `bassPad`, `cry`, `short`, `acidBass2`, `rhodes` |
 | Playing | `.note(degree)`, `.chord(degrees)`, `.note.seq(values, durations)`, `.chord.seq(chords, durations)`, `.note.tidal(text, duration)` |
-| Controls | Mutable/sequenced/modulated `gain`, `pan`, `frequency`, `attack`, `decay`, `release`, `glide`, `cutoff`, `Q`, `saturation`; `loudness` and `loudnessV` alias gain |
+| Controls | Mutable/sequenced/modulated `gain`, `pan`, `frequency`, `attack`, `decay`, `sustainLevel`, `hold`, `release`, `glide`, `cutoff`, `Q`, `saturation`; `loudness` and `loudnessV` alias gain |
+| Discrete synth settings | Mutable `octave`, `waveform`, `filter`, `filterModel`, `filterMode`; instrument restrictions apply |
 | Drums | `Kick()`, `Snare()`, `Hat()`; `.trigger(value)` and `.trigger.seq(values, durations)`; `Drums().tidal(text)` |
 | Samples | `Sampler("local.wav", options)`, with the same trigger interface |
 | Effects | `Delay`, `Reverb`, `Filter`, `Distortion`; `.bus()`, multiple sends, variadic `.fx.add(effect1, effect2)` |
 | Stereo buses | `Bus2(options)`, named presets, `gain`, `pan`, and effect collections |
-| Effect controls | `mix`; filter `cutoff`; delay/reverb `feedback`; delay `time`; `.seq`, modulation, and `.fade` |
+| Effect controls | `gain`, `pan`, `mix`; filter `cutoff`; delay/reverb `feedback`; delay `time`; `.seq`, modulation, and `.fade` |
 | Theory | `Theory.root`: note name or MIDI root; `Theory.mode`: minor, major, dorian, pentatonic, chromatic, aeolian, ionian; `Theory.degree.seq(values, durations)` |
 | Pattern tools | `Pattern(values).reverse().rotate(n).transpose(n).shuffle()`, `Euclid(pulses, steps, rotation)` |
 | Modulation | `lfo(frequencyHz, amplitude, offset, waveform)`; `sine(frequencyHz, amplitude, offset)` for note patterns |
@@ -183,7 +184,7 @@ Bus pan ranges from `-1` (left) to `1` (right), matching Ribber's existing conve
 Center pan multiplies each channel by `1 / sqrt(2)`.
 Panning attenuates stereo channels instead of moving sound between them.
 For example, `Bus2({gain: .5, pan: -1})` outputs only its left channel at half gain.
-Upstream's `0` to `1` pan convention remains separate compatibility work.
+Select upstream's `0` to `1` convention through [compatibility settings](#compatibility-settings) before creating a bus.
 
 ```javascript
 var group = Bus2({gain: .5}).fx.add(Filter({cutoff: 1200}));
@@ -399,7 +400,7 @@ Unsupported operations, unsafe division, and out-of-range signals produce errors
 | Synth time-valued `gen`/LFO controls | Quarter-note values at assignment tempo, matching upstream's transform | `s.decay=gen(1)` means 0.5 seconds |
 | Native drum and sampler envelopes | Seconds; approximate upstream sound | `Hat({decay:.125})` uses a 0.125-second native decay |
 | Native `hold` | Seconds | `Synth({sustain:.5,hold:1}).note(0)` holds a note for one second |
-| Native `sustain` | Level, not upstream's sustain duration | `Synth({sustain:.5})` uses a half-strength sustain level |
+| `sustainLevel`, native `sustain` alias | Level, not upstream's sustain duration | `Synth({sustainLevel:.5})` uses a half-strength sustain level |
 | Native `glide` | Milliseconds, unlike upstream's sample-count control | `s.glide=100` selects 100 ms smoothing |
 | Delay `time` | Whole-note fractions, or explicit `ms`/`samples` | `Delay({time:1/8})` delays sound by 0.25 seconds |
 | Property `.fade(from,to,duration)` | Whole-note fractions, or explicit `ms`/`samples` | `s.gain.fade(0,.2,4)` takes eight seconds |
@@ -534,6 +535,97 @@ Recording evaluates the script once.
 It does not execute `onframe` or record graphics.
 Validation checks the supported script/command representation, not compatibility with the complete upstream runtime.
 
+## Compatibility settings
+
+`Gibber.compatibility` defaults to `"native"`.
+Set it before creating instruments, effects, or buses.
+Each object captures its mode, including later assignments, sequences, modulation, and fades.
+Changing the global mode does not reinterpret existing objects.
+This setting provides partial compatibility, not upstream sound or complete constructor defaults.
+
+```javascript
+Gibber.compatibility = "upstream";
+var bass = Synth({pan: .5, saturation: 150});
+bass.octave = -2;
+bass.note.seq([0, 32], 1/8);
+Gibber.compatibility = "native";
+bass.pan = 0; // The existing object still uses upstream pan.
+var nativeBass = Synth({pan: -1});
+```
+
+| Setting | Native mode | Upstream mode |
+| --- | --- | --- |
+| Pan | `-1` left, `0` center, `1` right | `0` left, `.5` center, `1` right |
+| Note degrees | `-28..28` | `-128..128` |
+| Trigger strength | `0..1` | `0..16` |
+| Saturation | `0..100` | `0..1000` |
+| `sustain` | Native level alias | Unsupported upstream duration; use `sustainLevel` and `hold` |
+
+Pan getters retain the selected convention.
+For example, upstream `bass.pan = .25` sends native pan `-.5`.
+Generated pan conversion counts toward the existing 32-node signal limit.
+For example, `bass.pan = gen(.5 + cycle(1) * .25)` moves between upstream `.25` and `.75`.
+Wider numeric limits do not increase storage capacities.
+Instruments still support eight voices, and patterns still support 64 entries.
+Larger constructor families and polyphony remain separate tasks.
+
+### Supported settings and explicit errors
+
+Constructor options and mutable properties use separate supported-field checks.
+Unknown options fail before reserving native slots.
+Unsupported assignments and excess method arguments produce errors.
+For example, `Synth({detune2: .1})`, `bass.filterMult = 2`, and `bass.note(0, 1)` fail explicitly.
+Native methods and sequence metadata cannot be replaced through public assignments.
+For example, `bass.note = () => {}` fails instead of disabling native playback silently.
+Fades accept a legacy fourth argument only when it equals zero.
+
+`octave` accepts integers from `-8` through `8` and transposes newly played notes.
+`waveform` accepts `"sine"`, `"saw"`, `"square"`, or `"triangle"`.
+For example, `bass.waveform = "square"` changes the native oscillator.
+Native drums reject pitch and waveform options because their sounds use fixed oscillators.
+Rhodes and Sampler also reject unsupported waveform options.
+For example, `Kick({frequency: 440})` fails instead of ignoring the requested pitch.
+
+`filterModel = 0` disables filtering, even after cutoff or resonance assignments.
+`filterModel = 3` selects Ribber's native state-variable filter.
+This filter maintains lowpass and bandpass state to derive its output.
+Other upstream filter models remain unsupported.
+`filterMode` selects `0` lowpass, `1` highpass, `2` bandpass, or `3` notch.
+For example, `Synth({filterModel: 3, filterMode: 1, cutoff: .2})` selects native highpass filtering.
+These modes do not reproduce upstream Moog, TB303, or biquad filters.
+
+`sustainLevel` controls envelope level in both compatibility modes.
+`hold` controls direct-note gate length in seconds.
+Timed note sequences use their scheduled gate lengths instead.
+For example, `Synth({sustainLevel: .5, hold: 1}).note(0)` holds a half-strength sustain level for one second.
+Both controls support per-note sequences, modulation, and fades.
+For example, `bass.sustainLevel.seq([.2, .8])` snapshots a different level for each played note.
+Upstream sustain-duration and arbitrary envelope-shape controls remain unsupported.
+
+### Retained defaults
+
+The comparison below uses the pinned upstream `Synth` defaults.
+Both compatibility modes retain Ribber's native defaults.
+Presets retain their existing native approximations.
+
+| Setting | Ribber default | Pinned upstream default |
+| --- | --- | --- |
+| Theory root | C3, MIDI 48 | A4, 440 Hz |
+| Waveform | Sine | Saw |
+| Gain | `.15` | `.5` |
+| Pan | Center | Center |
+| Filter | Disabled | Model `1`, lowpass |
+| Cutoff / resonance | `1` / `0` | `.5` / `.25` |
+| Attack / decay / release | `.01` / `0` / `.15` seconds | Approximately `.001` / `.5` / `.5` seconds |
+| Sustain level | `0` | `.6` |
+| Hold / sustain duration | `.2` seconds | `1` second |
+| Voices | `1`, maximum `8` | Single voice; larger families exist |
+
+Upstream stores its envelope durations in samples at 44100 Hz.
+Ribber does not silently switch root, envelopes, waveform, or filtering when compatibility changes.
+For example, select `Theory.root = "A4"` and `Synth({waveform: "saw", gain: .5})` explicitly.
+Upstream's default filter model remains unsupported, so this example does not reproduce its complete sound.
+
 ## Upstream example coverage
 
 [`compatibility/gibber/manifest.json`](compatibility/gibber/manifest.json) records all 37 pinned examples and their Git blob identifiers.
@@ -552,7 +644,7 @@ The manifest also defines 22 isolated tutorial cases through inclusive, one-base
 For example, `graphics-sphere` selects line 26 from `graphics.intro.js`.
 Native checks cover audio, musical onsets, geometry sequences, frame callbacks, and the full acid harmony cycle.
 The cases distinguish supported behavior, known gaps, and blocked sections.
-For example, `ignored-octave` confirms that the assignment currently leaves native audio unchanged.
+For example, `mutable-octave` confirms that assigning `-2` lowers the native pitch by two octaves.
 Known gaps must not count as supported features.
 
 On a machine with a native graphics processing unit, also run the rendered tutorial check:

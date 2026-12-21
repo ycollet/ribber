@@ -1,5 +1,5 @@
 use ribber::{
-    engine::{AudioCommand, Control, Engine},
+    engine::{AudioCommand, Compatibility, Control, Engine, SynthSetting},
     sequencing::{SequenceAction, SequenceTarget},
     worker::{ClockSnapshot, Completion, Worker},
 };
@@ -114,6 +114,71 @@ fn isolated_worker_returns_renderable_bus_chains_and_bus_controls() {
         peak = peak.max(left.abs());
     }
     assert!(peak > 0.001);
+}
+#[test]
+fn isolated_worker_preserves_compatibility_and_native_settings_across_submissions() {
+    let mut worker = ready();
+    worker
+        .submit(
+            "Gibber.compatibility='upstream';var s=Synth({pan:.25}),k=Kick();".into(),
+            ".".into(),
+        )
+        .unwrap();
+    let first = finish(&mut worker).unwrap().program;
+    assert!(matches!(first.audio[0],AudioCommand::Create{config,..}
+        if matches!(config.compatibility,Compatibility::Upstream)&&config.pan== -0.5));
+    let mut engine = Engine::new(8000).unwrap();
+    for command in first.audio {
+        engine.apply(command).unwrap();
+    }
+    worker
+        .submit(
+            "Gibber.compatibility='native';s.octave=-2;s.waveform='square';\
+         s.filterModel=3;s.filterMode=2;s.cutoff=.2;s.Q=.5;s.pan=0;s.saturation=150;\
+         s.note(32);k.trigger(2);console.log([Number(s.pan),s.octave,s.filterModel]);"
+                .into(),
+            ".".into(),
+        )
+        .unwrap();
+    let second = finish(&mut worker).unwrap().program;
+    assert_eq!(second.logs[0].1, "[0,-2,3]");
+    assert!(second.audio.iter().any(|command| matches!(
+        command,
+        AudioCommand::SynthSetting {
+            id: 0,
+            setting: SynthSetting::Octave(-2)
+        }
+    )));
+    assert!(
+        second
+            .audio
+            .iter()
+            .any(|command| matches!(command, AudioCommand::Note { id: 0, degree: 32 }))
+    );
+    let mut peak = 0.0_f32;
+    for command in second.audio {
+        engine.apply(command).unwrap();
+    }
+    for _ in 0..2000 {
+        for sample in engine.next_frame() {
+            assert!(sample.is_finite() && sample.abs() <= 1.0);
+            peak = peak.max(sample.abs());
+        }
+    }
+    assert!(peak > 0.001);
+    for (source, expected) in [
+        ("Synth().note(32);", "28"),
+        ("Kick().trigger(2);", "1"),
+        ("s.pan=-.1;", "0"),
+        ("s.filterMult=2;", "Unsupported Synth property"),
+        ("s.note(0,1);", "accepts at most 1"),
+    ] {
+        worker.submit(source.into(), ".".into()).unwrap();
+        let error = finish(&mut worker)
+            .err()
+            .expect("unsupported native input must fail");
+        assert!(error.contains(expected), "{source}: {error}");
+    }
 }
 #[test]
 fn cancelling_pending_javascript_is_prompt_and_a_new_session_has_no_stale_objects() {

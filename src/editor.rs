@@ -95,6 +95,7 @@ pub const COMPLETIONS: &[&str] = &[
     "Clock.mstos(500)",
     "Clock.btoms(2)",
     "Clock.sampleRate",
+    "Gibber.compatibility",
     "Theory.root",
     "Theory.mode",
     "Gibber.clear()",
@@ -102,6 +103,12 @@ pub const COMPLETIONS: &[&str] = &[
     "onframe",
 ];
 const MEMBERS: &[&str] = &[
+    "octave",
+    "waveform",
+    "sustainLevel",
+    "hold",
+    "filterModel",
+    "filterMode",
     "note(0)",
     "note.seq([0,2,4],1/4)",
     "note.seq(gen(cycle(1)*7),1/4)",

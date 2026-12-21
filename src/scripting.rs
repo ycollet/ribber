@@ -9,9 +9,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     engine::{
-        AudioCommand, Chord, ChordPattern, Control, EffectConfig, Harmony, HarmonyPattern,
-        MAX_COMMANDS, MAX_EFFECTS, MAX_PATTERN, MAX_SYNTHS, MAX_VOICES, Modulation, Parameter,
-        SampleData, Sequence, SynthConfig, ValuePattern, validate_routing,
+        AudioCommand, Chord, ChordPattern, Compatibility, Control, EffectConfig, Harmony,
+        HarmonyPattern, MAX_COMMANDS, MAX_EFFECTS, MAX_PATTERN, MAX_SYNTHS, MAX_VOICES, Modulation,
+        Parameter, SampleData, Sequence, SynthConfig, SynthSetting, ValuePattern, validate_routing,
     },
     geometry::{Camera, GeometryNode, GraphicParameter, GraphicsCommand, Scene},
     music::{Scale, parse_root},
@@ -95,6 +95,10 @@ pub enum ScriptCommand {
         id: usize,
         config: SynthConfig,
     },
+    SynthSetting {
+        id: usize,
+        setting: SynthSetting,
+    },
     Sample {
         id: usize,
         path: PathBuf,
@@ -107,14 +111,20 @@ pub enum ScriptCommand {
     Note {
         id: usize,
         value: i32,
+        #[serde(default)]
+        compatibility: Compatibility,
     },
     Chord {
         id: usize,
         values: Vec<i32>,
+        #[serde(default)]
+        compatibility: Compatibility,
     },
     Trigger {
         id: usize,
         value: f64,
+        #[serde(default)]
+        compatibility: Compatibility,
     },
     ChordSequence {
         id: usize,
@@ -124,6 +134,8 @@ pub enum ScriptCommand {
         schedule: Schedule,
         #[serde(default)]
         signals: Vec<RawSignal>,
+        #[serde(default)]
+        compatibility: Compatibility,
     },
     Harmony {
         values: Vec<Harmony>,
@@ -151,6 +163,8 @@ pub enum ScriptCommand {
         signals: Vec<RawSignal>,
         #[serde(default)]
         signal_indices: Vec<Option<u8>>,
+        #[serde(default)]
+        compatibility: Compatibility,
     },
     SequenceControl {
         target: SequenceTarget,
@@ -162,6 +176,8 @@ pub enum ScriptCommand {
         id: usize,
         pattern: String,
         duration: f64,
+        #[serde(default)]
+        compatibility: Compatibility,
     },
     DrumTidal {
         id: usize,
@@ -180,6 +196,8 @@ pub enum ScriptCommand {
         effect: bool,
         parameter: Parameter,
         control: RawControl,
+        #[serde(default)]
+        compatibility: Compatibility,
     },
     Effect {
         id: usize,
@@ -400,6 +418,7 @@ fn sequence(
     gates: Vec<bool>,
     modulation: Option<Modulation>,
     velocities: Vec<f64>,
+    compatibility: Compatibility,
 ) -> Result<Sequence, String> {
     if values.is_empty()
         || values.len() > MAX_PATTERN
@@ -409,7 +428,12 @@ fn sequence(
         return Err("Patterns must contain 1 to 64 entries".into());
     }
     for degree in values.iter().flatten() {
-        range(f64::from(*degree), -28.0, 28.0, "Scale degree")?;
+        range(
+            f64::from(*degree),
+            -compatibility.degree_limit(),
+            compatibility.degree_limit(),
+            "Scale degree",
+        )?;
     }
     for duration in &durations {
         range(*duration, 1.0 / 1024.0, 16.0, "Duration")?;
@@ -418,13 +442,19 @@ fn sequence(
         return Err("Euclidean gates must match the duration pattern".into());
     }
     if let Some(modulation) = modulation {
-        RawControl::Lfo { modulation }.compile(-28.0, 28.0)?;
+        RawControl::Lfo { modulation }
+            .compile(-compatibility.degree_limit(), compatibility.degree_limit())?;
     }
     if !velocities.is_empty() && velocities.len() != values.len() {
         return Err("Trigger velocities must match the note pattern".into());
     }
     for velocity in &velocities {
-        range(*velocity, 0.0, 1.0, "Trigger velocity")?;
+        range(
+            *velocity,
+            0.0,
+            compatibility.trigger_limit(),
+            "Trigger velocity",
+        )?;
     }
     let mut pattern = Sequence {
         notes: [None; MAX_PATTERN],
@@ -559,12 +589,22 @@ impl Program {
                     id(slot, MAX_SYNTHS, "Synth")?;
                     range(config.gain, 0.0, 1.0, "Gain")?;
                     range(config.pan, -1.0, 1.0, "Pan")?;
+                    if let Some(frequency) = config.frequency {
+                        range(frequency, 20.0, 10000.0, "Frequency")?;
+                    }
                     range(config.attack, 1.0 / 384_000.0, 120.0, "Attack seconds")?;
                     range(config.decay, 0.0, 120.0, "Decay seconds")?;
                     range(config.sustain, 0.0, 1.0, "Sustain")?;
                     range(config.release, 1.0 / 384_000.0, 120.0, "Release seconds")?;
                     range(config.hold, 0.0, 10.0, "Hold")?;
-                    range(config.saturation, 0.0, 100.0, "Saturation")?;
+                    range(
+                        config.saturation,
+                        0.0,
+                        config.compatibility.saturation_limit(),
+                        "Saturation",
+                    )?;
+                    range(f64::from(config.octave), -8.0, 8.0, "Octave")?;
+                    range(f64::from(config.filter_mode), 0.0, 3.0, "Filter mode")?;
                     range(config.glide, 0.0, 1000.0, "Glide milliseconds")?;
                     range(config.cutoff, 0.0, 1.0, "Synth cutoff")?;
                     range(config.q, 0.0, 1.0, "Synth Q")?;
@@ -572,6 +612,19 @@ impl Program {
                         return Err("Synths require 1 to 8 voices".into());
                     }
                     Some(AudioCommand::Create { id: slot, config })
+                }
+                ScriptCommand::SynthSetting { id: slot, setting } => {
+                    id(slot, MAX_SYNTHS, "Synth setting")?;
+                    match setting {
+                        SynthSetting::Octave(value) => {
+                            range(f64::from(value), -8.0, 8.0, "Octave")?
+                        }
+                        SynthSetting::FilterMode(value) => {
+                            range(f64::from(value), 0.0, 3.0, "Filter mode")?
+                        }
+                        _ => {}
+                    }
+                    Some(AudioCommand::SynthSetting { id: slot, setting })
                 }
                 ScriptCommand::Sample { id: slot, path } => {
                     id(slot, MAX_SYNTHS, "Synth")?;
@@ -608,21 +661,39 @@ impl Program {
                         data: load_sample(&path)?,
                     })
                 }
-                ScriptCommand::Note { id: slot, value } => {
+                ScriptCommand::Note {
+                    id: slot,
+                    value,
+                    compatibility,
+                } => {
                     id(slot, MAX_SYNTHS, "Synth")?;
-                    range(f64::from(value), -28.0, 28.0, "Scale degree")?;
+                    range(
+                        f64::from(value),
+                        -compatibility.degree_limit(),
+                        compatibility.degree_limit(),
+                        "Scale degree",
+                    )?;
                     Some(AudioCommand::Note {
                         id: slot,
                         degree: value,
                     })
                 }
-                ScriptCommand::Chord { id: slot, values } => {
+                ScriptCommand::Chord {
+                    id: slot,
+                    values,
+                    compatibility,
+                } => {
                     id(slot, MAX_SYNTHS, "Synth")?;
                     if values.is_empty() || values.len() > MAX_VOICES {
                         return Err("Chords require 1 to 8 notes".into());
                     }
                     for value in &values {
-                        range(f64::from(*value), -28.0, 28.0, "Chord degree")?;
+                        range(
+                            f64::from(*value),
+                            -compatibility.degree_limit(),
+                            compatibility.degree_limit(),
+                            "Chord degree",
+                        )?;
                     }
                     let mut degrees = [0; MAX_VOICES];
                     degrees[..values.len()].copy_from_slice(&values);
@@ -632,9 +703,18 @@ impl Program {
                         count: values.len(),
                     })
                 }
-                ScriptCommand::Trigger { id: slot, value } => {
+                ScriptCommand::Trigger {
+                    id: slot,
+                    value,
+                    compatibility,
+                } => {
                     id(slot, MAX_SYNTHS, "Synth")?;
-                    range(value, 0.0, 1.0, "Trigger velocity")?;
+                    range(
+                        value,
+                        0.0,
+                        compatibility.trigger_limit(),
+                        "Trigger velocity",
+                    )?;
                     Some(AudioCommand::Trigger {
                         id: slot,
                         velocity: value,
@@ -646,6 +726,7 @@ impl Program {
                     durations: rhythm,
                     schedule,
                     signals,
+                    compatibility,
                 } => {
                     schedule.validate()?;
                     id(slot, MAX_SYNTHS, "Synth")?;
@@ -663,7 +744,11 @@ impl Program {
                     let compiled_signals = if signals.is_empty() {
                         None
                     } else {
-                        Some(RawSignal::compile_many(&signals, -28.0, 28.0)?)
+                        Some(RawSignal::compile_many(
+                            &signals,
+                            -compatibility.degree_limit(),
+                            compatibility.degree_limit(),
+                        )?)
                     };
                     let mut chords = [Chord::default(); MAX_PATTERN];
                     for (index, notes) in values.iter().enumerate() {
@@ -671,7 +756,12 @@ impl Program {
                             return Err("Chords require 1 to 8 notes".into());
                         }
                         for note in notes {
-                            range(f64::from(*note), -28.0, 28.0, "Chord degree")?;
+                            range(
+                                f64::from(*note),
+                                -compatibility.degree_limit(),
+                                compatibility.degree_limit(),
+                                "Chord degree",
+                            )?;
                         }
                         chords[index].degrees[..notes.len()].copy_from_slice(notes);
                         chords[index].count = notes.len();
@@ -727,6 +817,7 @@ impl Program {
                     signal,
                     signals,
                     signal_indices,
+                    compatibility,
                 } => {
                     schedule.validate()?;
                     id(slot, MAX_SYNTHS, "Synth")?;
@@ -741,8 +832,14 @@ impl Program {
                         schedule,
                         target,
                         pattern: {
-                            let mut pattern =
-                                sequence(values, durations, gates, modulation, velocities)?;
+                            let mut pattern = sequence(
+                                values,
+                                durations,
+                                gates,
+                                modulation,
+                                velocities,
+                                compatibility,
+                            )?;
                             let (signal, indices) = compile_generators(
                                 signal,
                                 &signals,
@@ -751,12 +848,12 @@ impl Program {
                                 if matches!(target, SequenceTarget::Trigger { .. }) {
                                     0.0
                                 } else {
-                                    -28.0
+                                    -compatibility.degree_limit()
                                 },
                                 if matches!(target, SequenceTarget::Trigger { .. }) {
-                                    1.0
+                                    compatibility.trigger_limit()
                                 } else {
-                                    28.0
+                                    compatibility.degree_limit()
                                 },
                             )?;
                             pattern.signal = signal;
@@ -769,14 +866,26 @@ impl Program {
                     id: slot,
                     pattern,
                     duration,
+                    compatibility,
                 } => {
                     id(slot, MAX_SYNTHS, "Synth")?;
-                    let (values, durations) = patterns::tidal(&pattern, duration)?;
+                    let (values, durations) = patterns::tidal_with_limit(
+                        &pattern,
+                        duration,
+                        compatibility.degree_limit() as i32,
+                    )?;
                     Some(AudioCommand::Sequence {
                         id: slot,
                         schedule: Schedule::default(),
                         target: SequenceTarget::Tidal { id: slot },
-                        pattern: sequence(values, durations, Vec::new(), None, Vec::new())?,
+                        pattern: sequence(
+                            values,
+                            durations,
+                            Vec::new(),
+                            None,
+                            Vec::new(),
+                            compatibility,
+                        )?,
                     })
                 }
                 ScriptCommand::DrumTidal {
@@ -792,7 +901,14 @@ impl Program {
                         id: slot,
                         schedule: Schedule::default(),
                         target: SequenceTarget::Tidal { id: slot },
-                        pattern: sequence(values, durations, Vec::new(), None, Vec::new())?,
+                        pattern: sequence(
+                            values,
+                            durations,
+                            Vec::new(),
+                            None,
+                            Vec::new(),
+                            Compatibility::Native,
+                        )?,
                     })
                 }
                 ScriptCommand::Stop { id: slot } => {
@@ -840,13 +956,17 @@ impl Program {
                     effect,
                     parameter,
                     control,
+                    compatibility,
                 } => {
                     id(
                         slot,
                         if effect { MAX_EFFECTS } else { MAX_SYNTHS },
                         "Parameter target",
                     )?;
-                    let (min, max) = parameter.target_bounds(effect)?;
+                    let (min, mut max) = parameter.target_bounds(effect)?;
+                    if matches!(parameter, Parameter::Saturation) {
+                        max = compatibility.saturation_limit();
+                    }
                     Some(AudioCommand::Param {
                         id: slot,
                         effect,
@@ -1073,6 +1193,120 @@ impl Runtime {
 mod tests {
     use super::*;
 
+    #[test]
+    fn unsupported_assignments_and_extra_arguments_are_explicit_errors() {
+        for source in [
+            "Synth().filterMult=2;",
+            "Synth().shape='exponential';",
+            "Synth().unknown=1;",
+            "Synth().filterModel=2;",
+            "Synth().filterMode=4;",
+            "Synth().waveform='pwm';",
+            "Reverb().roomSize=.9;",
+            "Delay().cutoff=100;",
+            "Graphics.animate=true;",
+            "Theory.tuning='et';",
+            "Sphere().position.w=1;",
+            "Synth().note=()=>{};",
+            "Synth().note.unknown=1;",
+            "Synth().note.seq=()=>{};",
+            "Synth().gain.unknown=1;",
+            "Synth().gain.seq=()=>{};",
+            "Kick().trigger.unknown=1;",
+            "Object.defineProperty(Synth(),'gain',{value:.5});",
+            "var s=Synth();s.note.seq(0,1/4);s.note[0].number=2;",
+            "Synth().note(0,1);",
+            "Synth().connect(Out,1,0);",
+            "Synth().dispose(1);",
+            "Synth({},{});",
+            "Synth('sine',null);",
+            "Synth[2]({},{});",
+            "Synth[2]('sine',false);",
+            "Delay({},1);",
+            "Drums().tidal('kd',1,2);",
+            "Gibber.clear(1);",
+            "Sphere().render(1);",
+            "cycle(1,2);",
+            "sine(1,7,0,1);",
+            "Pattern([0]).rotate(1,2);",
+            "Synth().gain.seq.stop(1);",
+            "Gibber.compatibility='invalid';",
+        ] {
+            assert!(
+                Runtime::new().unwrap().evaluate(source).is_err(),
+                "{source}"
+            );
+        }
+        let mut runtime = Runtime::new().unwrap();
+        for source in [
+            "Synth({unknown:1});",
+            "Synth({gain:Infinity});",
+            "Reverb({time:1});",
+            "Synth({waveform:'pwm'});",
+            "Synth({Q:.5,q:.5});",
+            "Synth({filterModel:1});",
+            "Synth({octave:.5});",
+            "Kick({frequency:440});",
+            "Synth('rhodes',{waveform:'saw'});",
+        ] {
+            assert!(runtime.evaluate(source).is_err(), "{source}");
+        }
+        runtime.evaluate("for(var i=0;i<16;i++)Synth();").unwrap();
+        runtime.evaluate("for(var i=0;i<8;i++)Delay();").unwrap();
+    }
+    #[test]
+    fn compatibility_is_explicit_and_captured_by_each_instrument() {
+        let mut runtime = Runtime::new().unwrap();
+        let program = runtime
+            .evaluate(
+                "var native=Synth();Gibber.compatibility='upstream';var upstream=Synth({pan:.25});\
+             console.log([Number(native.pan),Number(upstream.pan)]);\
+             Gibber.compatibility='native';upstream.note(32);upstream.saturation=150;",
+            )
+            .unwrap();
+        assert_eq!(program.logs[0].1, "[0,0.25]");
+        assert!(
+            program.audio.iter().any(
+                |command| matches!(command,AudioCommand::Create{config,..} if config.pan== -0.5)
+            )
+        );
+        assert!(runtime.evaluate("native.note(32);").is_err());
+        assert!(
+            runtime
+                .evaluate("native.pan=.5;native.saturation=150;")
+                .is_err()
+        );
+        let ownership = runtime
+            .evaluate("console.log(upstream.gain.seq(.5,1/4)===upstream);")
+            .unwrap();
+        assert_eq!(ownership.logs[0].1, "true");
+        for source in [
+            "Gibber.compatibility='upstream';Synth().note(129);",
+            "Gibber.compatibility='upstream';Kick().trigger(17);",
+            "Gibber.compatibility='upstream';Synth().saturation=1001;",
+            "Gibber.compatibility='upstream';Synth({pan:-.1});",
+            "Gibber.compatibility='upstream';Synth({sustain:1});",
+        ] {
+            assert!(
+                Runtime::new().unwrap().evaluate(source).is_err(),
+                "{source}"
+            );
+        }
+        let program=Runtime::new().unwrap().evaluate(
+            "Gibber.compatibility='upstream';var s=Synth({voices:4,saturation:150,sustainLevel:.5});\
+             s.chord.seq(()=>[32,64,96,128],1/4);s.note.tidal('32 -32');Kick().trigger.seq(gen(2),1/8);").unwrap();
+        assert!(!program.audio.is_empty());
+        for source in [
+            "__ribberCommands.push({op:'note',id:0,value:32});",
+            "__ribberCommands.push({op:'trigger',id:0,value:2});",
+            "__ribberCommands.push({op:'synthsetting',id:0,setting:{parameter:'filtermode',value:4}});",
+        ] {
+            assert!(
+                Runtime::new().unwrap().evaluate(source).is_err(),
+                "{source}"
+            );
+        }
+    }
     #[test]
     fn time_conversions_use_quarter_notes_whole_notes_and_the_native_sample_rate() {
         for rate in [8_000, 48_000, 96_000] {
