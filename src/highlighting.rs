@@ -62,9 +62,9 @@ impl BackgroundHighlighter {
                             .expect("A highlighting request is queued")
                     };
                     let mut job = None;
-                    let _ = ctx.run(Default::default(), |ctx| {
+                    let _ = ctx.run_ui(Default::default(), |ui| {
                         job = Some(highlight(
-                            ctx,
+                            ui.ctx(),
                             &request.style,
                             &request.theme,
                             &request.source,
@@ -245,7 +245,7 @@ mod tests {
     fn background_output_matches_syntect_and_refreshes_source_and_theme() {
         let ctx = egui::Context::default();
         let mut highlighter = BackgroundHighlighter::new(ctx.clone()).unwrap();
-        let style = ctx.style();
+        let style = ctx.style_of(egui::Theme::Dark);
         for (source, theme) in [
             (
                 "var caf\u{e9} = 'hello';\n// comment",

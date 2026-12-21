@@ -120,8 +120,8 @@ impl GraphicsResources {
         });
         let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("Ray marcher pipeline layout"),
-            bind_group_layouts: &[&bindings_layout],
-            push_constant_ranges: &[],
+            bind_group_layouts: &[Some(&bindings_layout)],
+            immediate_size: 0,
         });
         let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("Ray marcher pipeline"),
@@ -141,7 +141,7 @@ impl GraphicsResources {
             primitive: Default::default(),
             depth_stencil: None,
             multisample: Default::default(),
-            multiview: None,
+            multiview_mask: None,
             cache: None,
         });
         let buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
@@ -185,8 +185,8 @@ impl GraphicsResources {
         let preview_pipeline_layout =
             device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
                 label: Some("Preview pipeline layout"),
-                bind_group_layouts: &[&preview_layout],
-                push_constant_ranges: &[],
+                bind_group_layouts: &[Some(&preview_layout)],
+                immediate_size: 0,
             });
         let preview_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("Preview blit"),
@@ -210,7 +210,7 @@ impl GraphicsResources {
             primitive: Default::default(),
             depth_stencil: None,
             multisample: Default::default(),
-            multiview: None,
+            multiview_mask: None,
             cache: None,
         });
         let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
@@ -402,9 +402,9 @@ mod tests {
     use super::*;
 
     async fn native_device() -> (wgpu::Device, wgpu::Queue) {
-        let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor {
+        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
             backends: wgpu::Backends::PRIMARY,
-            ..Default::default()
+            ..wgpu::InstanceDescriptor::new_without_display_handle()
         });
         let adapter = instance
             .request_adapter(&wgpu::RequestAdapterOptions::default())

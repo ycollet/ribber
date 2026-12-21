@@ -240,8 +240,8 @@ mod tests {
     fn markdown_renders_inline_formatting_tables_and_fenced_code() {
         let ctx = egui::Context::default();
         let mut cache = CommonMarkCache::default();
-        let output = ctx.run(egui::RawInput::default(), |ctx| {
-            egui::CentralPanel::default().show(ctx, |ui| {
+        let output = ctx.run_ui(egui::RawInput::default(), |ui| {
+            egui::CentralPanel::default().show(ui, |ui| {
                 show_body(ui, &mut cache, "**Strong** and *emphasis* with `inline()` and [documentation](https://example.org).\n\n| Name | Value |\n| --- | --- |\n| Synth | 16 |\n\n- List entry\n\n```javascript\nvar value = 42;\n```");
             });
         });
@@ -301,7 +301,7 @@ mod tests {
                 .position(|section| section.title == topic)
                 .unwrap();
             let mut draw = |events| {
-                ctx.run(
+                ctx.run_ui(
                     egui::RawInput {
                         events,
                         screen_rect: Some(egui::Rect::from_min_size(
@@ -310,7 +310,7 @@ mod tests {
                         )),
                         ..Default::default()
                     },
-                    |ctx| viewer.show(ctx),
+                    |ui| viewer.show(ui.ctx()),
                 )
             };
             draw(vec![]);
@@ -371,7 +371,7 @@ mod tests {
         events: Vec<egui::Event>,
         focus_editor: bool,
     ) {
-        let _ = ctx.run(
+        let _ = ctx.run_ui(
             egui::RawInput {
                 screen_rect: Some(egui::Rect::from_min_size(
                     egui::Pos2::ZERO,
@@ -380,9 +380,9 @@ mod tests {
                 events,
                 ..Default::default()
             },
-            |ctx| {
-                viewer.handle_shortcut(ctx);
-                egui::CentralPanel::default().show(ctx, |ui| {
+            |ui| {
+                viewer.handle_shortcut(ui.ctx());
+                egui::CentralPanel::default().show(ui, |ui| {
                     let mut source = String::from("Synth()");
                     let response = ui.add(
                         egui::TextEdit::singleline(&mut source).id(egui::Id::new("test.editor")),
@@ -391,7 +391,7 @@ mod tests {
                         response.request_focus();
                     }
                 });
-                viewer.show(ctx);
+                viewer.show(ui.ctx());
             },
         );
     }

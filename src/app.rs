@@ -320,30 +320,36 @@ impl App {
         egui::ScrollArea::both()
             .auto_shrink([!self.overlay_code; 2])
             .show(ui, |ui| {
-                let mut output = egui::TextEdit::multiline(&mut self.source)
+                let editor = egui::TextEdit::multiline(&mut self.source)
                     .id(egui::Id::new("ribber.source"))
                     .code_editor()
-                    .frame(!self.overlay_code)
                     .layouter(&mut layouter)
                     .desired_width(f32::INFINITY)
-                    .desired_rows(34)
-                    .show(ui);
-                let cursor = output.cursor_range.map_or(0, |range| range.primary.index);
+                    .desired_rows(34);
+                let editor = if self.overlay_code {
+                    editor.frame(egui::Frame::NONE.inner_margin(egui::Margin::symmetric(4, 2)))
+                } else {
+                    editor
+                };
+                let mut output = editor.show(ui);
+                let cursor = output
+                    .cursor_range
+                    .map_or(0, |range| usize::from(range.primary.index));
                 if shortcut && let Some(range) = output.cursor_range {
                     let [start, end] = range.sorted_cursors();
                     if start.index != end.index {
                         selection_line = self
                             .source
                             .chars()
-                            .take(start.index)
+                            .take(start.index.into())
                             .filter(|ch| *ch == '\n')
                             .count()
                             + 1;
                         selection = Some(
                             self.source
                                 .chars()
-                                .skip(start.index)
-                                .take(end.index - start.index)
+                                .skip(start.index.into())
+                                .take(usize::from(end.index - start.index))
                                 .collect::<String>(),
                         );
                     }
@@ -392,19 +398,19 @@ impl App {
 
     fn show_workspace(
         &mut self,
-        ctx: &egui::Context,
+        ui: &mut egui::Ui,
         time: f32,
         shortcut: bool,
     ) -> (Option<String>, usize) {
         let mut selection = (None, 1);
         if !self.overlay_code {
-            egui::SidePanel::left("editor")
+            egui::Panel::left("editor")
                 .resizable(true)
-                .default_width(600.0)
-                .min_width(260.0)
-                .show(ctx, |ui| selection = self.show_editor(ui, shortcut));
+                .default_size(600.0)
+                .min_size(260.0)
+                .show(ui, |ui| selection = self.show_editor(ui, shortcut));
         }
-        egui::CentralPanel::default().show(ctx, |ui| {
+        egui::CentralPanel::default().show(ui, |ui| {
             ui.strong(if self.overlay_code {
                 "Code + graphics"
             } else {
@@ -430,7 +436,7 @@ impl App {
 }
 
 impl eframe::App for App {
-    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.highlighter.poll();
         if let Some(audio) = &mut self.audio {
             audio.maintain();
@@ -465,6 +471,20 @@ impl eframe::App for App {
         if let Err(error) = self.world.tick(clock.position, clock.seconds) {
             self.failed(error);
         }
+        if self
+            .worker
+            .as_ref()
+            .is_some_and(|worker| !worker.ready() || worker.busy())
+        {
+            ctx.request_repaint_after(Duration::from_millis(16));
+        } else if clock.running {
+            ctx.request_repaint_after(Duration::from_millis(250));
+        }
+    }
+
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        let ctx = &ui.ctx().clone();
+        let clock = self.clock();
         if self.help.handle_shortcut(ctx) {
             self.completing = false;
         }
@@ -484,7 +504,7 @@ impl eframe::App for App {
             .as_ref()
             .is_some_and(|worker| worker.ready() && !worker.busy());
         let mut run_all = false;
-        egui::TopBottomPanel::top("toolbar").show(ctx, |ui| {
+        egui::Panel::top("toolbar").show(ui, |ui| {
             ui.horizontal_wrapped(|ui| {
                 ui.heading("Ribber");
                 run_all = ui.add_enabled(ready, egui::Button::new("Run")).clicked();
@@ -587,10 +607,10 @@ impl eframe::App for App {
                 }
             });
         });
-        egui::TopBottomPanel::bottom("console")
+        egui::Panel::bottom("console")
             .resizable(true)
-            .default_height(140.0)
-            .show(ctx, |ui| {
+            .default_size(140.0)
+            .show(ui, |ui| {
                 ui.horizontal(|ui| {
                     ui.strong("Console");
                     if self.audio.is_none() {
@@ -620,7 +640,7 @@ impl eframe::App for App {
                         }
                     });
             });
-        let (selection, selection_line) = self.show_workspace(ctx, clock.seconds as f32, shortcut);
+        let (selection, selection_line) = self.show_workspace(ui, clock.seconds as f32, shortcut);
         self.help.show(ctx);
         let clock = self.clock();
         if run_all || shortcut {
@@ -756,7 +776,7 @@ mod tests {
             .unwrap_or_default();
         let mut checkbox = egui::Rect::NOTHING;
         let mut selection = (None, 1);
-        let output = ctx.run(
+        let output = ctx.run_ui(
             egui::RawInput {
                 events,
                 modifiers,
@@ -766,10 +786,9 @@ mod tests {
                 )),
                 ..Default::default()
             },
-            |ctx| {
-                egui::TopBottomPanel::top("toolbar")
-                    .show(ctx, |ui| checkbox = app.overlay_toggle(ui).rect);
-                selection = app.show_workspace(ctx, 0.0, shortcut);
+            |ui| {
+                egui::Panel::top("toolbar").show(ui, |ui| checkbox = app.overlay_toggle(ui).rect);
+                selection = app.show_workspace(ui, 0.0, shortcut);
             },
         );
         (output, checkbox, selection)
@@ -928,6 +947,9 @@ mod tests {
             fn set_string(&mut self, key: &str, value: String) {
                 assert_eq!(key, "ribber.session");
                 self.0 = Some(value);
+            }
+            fn remove_string(&mut self, _key: &str) {
+                self.0 = None;
             }
             fn flush(&mut self) {}
         }
