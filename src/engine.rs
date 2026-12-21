@@ -125,6 +125,8 @@ pub struct Sequence {
     pub gates: [bool; MAX_PATTERN],
     pub modulation: Option<Modulation>,
     pub velocities: [f64; MAX_PATTERN],
+    pub signal: Option<Signal>,
+    pub signal_indices: [Option<u8>; MAX_PATTERN],
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -139,6 +141,7 @@ pub struct ChordPattern {
     pub count: usize,
     pub durations: [f64; MAX_PATTERN],
     pub duration_count: usize,
+    pub signals: Option<Signal>,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize)]
@@ -164,6 +167,10 @@ pub struct ValuePattern {
     pub duration_count: usize,
     pub whole_notes: [bool; MAX_PATTERN],
     pub schedule: Schedule,
+    pub signal: Option<Signal>,
+    pub signal_indices: [Option<u8>; MAX_PATTERN],
+    pub note_triggered: bool,
+    pub rests: [bool; MAX_PATTERN],
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -178,24 +185,41 @@ pub enum Control {
 }
 
 #[derive(Clone, Copy, Debug)]
+// Keep patterns in sequencers to avoid large audio-thread stack frames.
+// Inline signals prevent allocation and reclamation in the audio callback.
+#[allow(clippy::large_enum_variant)]
+pub enum AutomationSource {
+    Value(f64),
+    Lfo(Modulation),
+    Signal(Signal),
+    Fade { from: f64, to: f64, seconds: f64 },
+}
+
+#[derive(Clone, Copy, Debug)]
 pub struct Automation {
-    pub source: Control,
-    index: usize,
-    rhythm: usize,
-    next_at: f64,
-    value: f64,
+    pub source: AutomationSource,
     signal_state: Option<SignalState>,
     started_seconds: Option<f64>,
 }
 
 impl Automation {
-    pub fn new(source: Control, at: f64) -> Self {
-        Self {
+    pub fn new(source: Control, _at: f64) -> Result<Self, &'static str> {
+        let source = match source {
+            Control::Value(value) => AutomationSource::Value(value),
+            Control::Lfo(value) => AutomationSource::Lfo(value),
+            Control::Signal(value) => AutomationSource::Signal(value),
+            Control::Fade { from, to, seconds } => AutomationSource::Fade { from, to, seconds },
+            Control::Pattern(_) => return Err("Patterns require the native sequence scheduler"),
+        };
+        Ok(Self {
             source,
-            index: 0,
-            rhythm: 0,
-            next_at: at,
-            value: 0.0,
+            signal_state: None,
+            started_seconds: None,
+        })
+    }
+    pub fn constant(value: f64) -> Self {
+        Self {
+            source: AutomationSource::Value(value),
             signal_state: None,
             started_seconds: None,
         }
@@ -205,56 +229,24 @@ impl Automation {
         self.value_with_tempo(whole_notes, seconds, 120.0)
     }
 
-    pub fn value_with_tempo(&mut self, whole_notes: f64, seconds: f64, bpm: f64) -> f64 {
+    pub fn value_with_tempo(&mut self, _whole_notes: f64, seconds: f64, _bpm: f64) -> f64 {
         match self.source {
-            Control::Value(value) => value,
-            Control::Lfo(modulation) => {
+            AutomationSource::Value(value) => value,
+            AutomationSource::Lfo(modulation) => {
                 let start = *self.started_seconds.get_or_insert(seconds);
                 modulation.value(seconds - start)
             }
-            Control::Signal(signal) => self
+            AutomationSource::Signal(signal) => self
                 .signal_state
                 .get_or_insert_with(|| SignalState::new(seconds))
                 .value(signal, seconds),
-            Control::Fade {
+            AutomationSource::Fade {
                 from,
                 to,
                 seconds: duration,
             } => {
                 let start = *self.started_seconds.get_or_insert(seconds);
                 from + (to - from) * ((seconds - start) / duration).clamp(0.0, 1.0)
-            }
-            Control::Pattern(pattern) => {
-                let cycle: f64 = pattern.durations[..pattern.duration_count].iter().sum();
-                if whole_notes >= self.next_at + cycle {
-                    let cycles = ((whole_notes - self.next_at) / cycle).floor() as u64;
-                    self.next_at += cycles as f64 * cycle;
-                    self.index = (self.index
-                        + (cycles % pattern.value_count as u64) as usize * pattern.duration_count)
-                        % pattern.value_count;
-                    let index = (self.index + pattern.value_count - 1) % pattern.value_count;
-                    self.value = pattern.values[index]
-                        * if pattern.whole_notes[index] {
-                            240.0 / bpm
-                        } else {
-                            1.0
-                        };
-                }
-                for _ in 0..MAX_PATTERN {
-                    if whole_notes + 1e-10 < self.next_at {
-                        break;
-                    }
-                    self.value = pattern.values[self.index]
-                        * if pattern.whole_notes[self.index] {
-                            240.0 / bpm
-                        } else {
-                            1.0
-                        };
-                    self.next_at += pattern.durations[self.rhythm];
-                    self.index = (self.index + 1) % pattern.value_count;
-                    self.rhythm = (self.rhythm + 1) % pattern.duration_count;
-                }
-                self.value
             }
         }
     }
@@ -276,12 +268,18 @@ pub enum Parameter {
     Attack,
     Release,
     Time,
+    Pick,
+    GainV,
+    CutoffV,
+    QV,
 }
 
 impl Parameter {
     pub fn bounds(self) -> (f64, f64) {
         match self {
-            Self::Gain | Self::Mix => (0.0, 1.0),
+            Self::Gain | Self::Mix | Self::CutoffV | Self::QV => (0.0, 1.0),
+            Self::GainV => (0.0, 2.0),
+            Self::Pick => (0.0, 8.0),
             Self::Pan => (-1.0, 1.0),
             Self::Frequency => (20.0, 10_000.0),
             Self::Cutoff => (20.0, 20_000.0),
@@ -330,6 +328,10 @@ impl Parameter {
                 Self::Saturation => 7,
                 Self::Attack => 8,
                 Self::Release => 9,
+                Self::Pick => 10,
+                Self::GainV => 11,
+                Self::CutoffV => 12,
+                Self::QV => 13,
                 _ => unreachable!("validated synth parameter"),
             }
         }
@@ -397,6 +399,11 @@ pub enum AudioCommand {
     },
     Sample {
         id: usize,
+        data: Arc<SampleData>,
+    },
+    SampleSlot {
+        id: usize,
+        index: usize,
         data: Arc<SampleData>,
     },
     Note {
@@ -493,6 +500,8 @@ struct RunningSequence {
     note_index: usize,
     duration_index: usize,
     started_seconds: f64,
+    signal_state: SignalState,
+    current: [f64; MAX_VOICES],
 }
 
 #[derive(Clone, Copy)]
@@ -508,6 +517,8 @@ struct RunningChords {
     pattern: ChordPattern,
     index: usize,
     rhythm: usize,
+    signal_state: SignalState,
+    current: [f64; MAX_VOICES],
 }
 
 #[derive(Clone, Copy)]
@@ -532,6 +543,14 @@ struct ScheduledSequence {
     target: SequenceTarget,
     clock: SequenceClock,
     body: SequenceBody,
+}
+#[derive(Clone, Copy)]
+struct NoteEvent {
+    id: usize,
+    degrees: [i32; MAX_VOICES],
+    count: usize,
+    gate: f64,
+    velocity: f64,
 }
 
 #[derive(Clone, Copy)]
@@ -661,6 +680,12 @@ struct Voice {
     previous_noise: f64,
     velocity: f64,
     glide_frequency: f64,
+    sample_index: usize,
+    gain_v: f64,
+    cutoff_v: Option<f64>,
+    q_v: Option<f64>,
+    filter: [f64; 2],
+    envelope: Option<[f64; 4]>,
 }
 
 impl Default for Voice {
@@ -681,6 +706,12 @@ impl Default for Voice {
             previous_noise: 0.0,
             velocity: 1.0,
             glide_frequency: 0.0,
+            sample_index: 0,
+            gain_v: 1.0,
+            cutoff_v: None,
+            q_v: None,
+            filter: [0.0; 2],
+            envelope: None,
         }
     }
 }
@@ -715,6 +746,13 @@ impl Voice {
     ) -> f64 {
         if !self.active {
             return 0.0;
+        }
+        let mut config = config;
+        if let Some([attack, decay, sustain, release]) = self.envelope {
+            config.attack = attack;
+            config.decay = decay;
+            config.sustain = sustain;
+            config.release = release;
         }
         let dt = 1.0 / rate;
         self.age += dt;
@@ -824,8 +862,9 @@ struct SynthSlot {
     voices: [Voice; MAX_VOICES],
     next_voice: usize,
     pending: Option<PendingChord>,
-    controls: [Option<Automation>; 10],
-    sample: Option<Arc<SampleData>>,
+    controls: [Option<Automation>; 14],
+    samples: [Option<Arc<SampleData>>; 8],
+    sampled: [f64; 4],
     routes: Routes,
     filter: [f64; 2],
 }
@@ -837,8 +876,9 @@ impl Default for SynthSlot {
             voices: [Voice::default(); MAX_VOICES],
             next_voice: 0,
             pending: None,
-            controls: [None; 10],
-            sample: None,
+            controls: [None; 14],
+            samples: std::array::from_fn(|_| None),
+            sampled: [0.0, 1.0, 1.0, 0.0],
             routes: Routes::default(),
             filter: [0.0; 2],
         }
@@ -855,10 +895,33 @@ impl SynthSlot {
         let frequency = pitch.scale.frequency(pitch.root, degree)
             * 2.0_f64.powf(f64::from(pitch.offset) / 12.0);
         self.voices[self.next_voice].trigger(frequency, gate, velocity);
+        let voice = &mut self.voices[self.next_voice];
+        let length = self
+            .samples
+            .iter()
+            .take_while(|sample| sample.is_some())
+            .count()
+            .max(1);
+        // Match musical boundary tolerance when a ramp lands just below an integer.
+        voice.sample_index = ((self.sampled[0] + 1e-10).floor() as usize) % length;
+        voice.gain_v = self.sampled[1];
+        voice.envelope = Some([
+            self.config.attack,
+            self.config.decay,
+            self.config.sustain,
+            self.config.release,
+        ]);
+        voice.cutoff_v = self.controls[12].is_some().then_some(self.sampled[2]);
+        voice.q_v = self.controls[13].is_some().then_some(self.sampled[3]);
         self.next_voice = (self.next_voice + 1) % self.config.voices;
     }
 
     fn update_controls(&mut self, position: f64, seconds: f64, bpm: f64) {
+        for (index, value) in self.sampled.iter_mut().enumerate() {
+            if let Some(control) = &mut self.controls[index + 10] {
+                *value = control.value_with_tempo(position, seconds, bpm);
+            }
+        }
         for (index, value) in [
             (3, &mut self.config.decay),
             (4, &mut self.config.glide),
@@ -890,7 +953,25 @@ impl SynthSlot {
             .map(|control| control.value_with_tempo(position, seconds, bpm));
         let mut signal = 0.0;
         for voice in &mut self.voices[..self.config.voices] {
-            signal += voice.sample(self.config, rate, frequency, self.sample.as_deref());
+            let mut value = voice.sample(
+                self.config,
+                rate,
+                frequency,
+                self.samples[voice.sample_index].as_deref(),
+            ) * voice.gain_v;
+            if voice.cutoff_v.is_some() || voice.q_v.is_some() {
+                let cutoff = voice.cutoff_v.unwrap_or(self.config.cutoff);
+                let q = voice.q_v.unwrap_or(self.config.q);
+                let frequency = (20.0 * 1000.0_f64.powf(cutoff)).min(rate * 0.45);
+                let g = (std::f64::consts::PI * frequency / rate).tan();
+                let damping = 2.0 - 1.9 * q;
+                let band =
+                    (voice.filter[0] + g * (value - voice.filter[1])) / (1.0 + g * (g + damping));
+                let low = voice.filter[1] + g * band;
+                voice.filter = [2.0 * band - voice.filter[0], 2.0 * low - voice.filter[1]];
+                value = low;
+            }
+            signal += value;
         }
         if self.config.saturation > 0.0 {
             signal = (signal * self.config.saturation.max(1.0)).tanh();
@@ -1086,7 +1167,9 @@ impl Engine {
             synth.voices.fill(Voice::default());
             synth.routes = Routes::default();
             synth.controls.fill(None);
+            synth.sampled = [0.0, 1.0, 1.0, 0.0];
             synth.filter = [0.0; 2];
+            synth.samples.fill(None);
         }
         for effect in &mut self.effects {
             effect.reset();
@@ -1189,7 +1272,13 @@ impl Engine {
                     ..Default::default()
                 }
             }
-            AudioCommand::Sample { id, data } => self.synths[id].sample = Some(data),
+            AudioCommand::Sample { id, data } => self.synths[id].samples[0] = Some(data),
+            AudioCommand::SampleSlot { id, index, data } => {
+                if id >= MAX_SYNTHS || index >= 8 {
+                    return Err("Sample slot is outside the native bank");
+                }
+                self.synths[id].samples[index] = Some(data);
+            }
             AudioCommand::Note { id, degree } => {
                 let mut degrees = [0; MAX_VOICES];
                 degrees[0] = degree;
@@ -1228,6 +1317,8 @@ impl Engine {
                         pattern,
                         index: 0,
                         rhythm: 0,
+                        signal_state: SignalState::new(self.seconds),
+                        current: [0.0; MAX_VOICES],
                     }),
                 )?;
             }
@@ -1256,6 +1347,8 @@ impl Engine {
                         note_index: 0,
                         duration_index: 0,
                         started_seconds: self.seconds,
+                        signal_state: SignalState::new(self.seconds),
+                        current: [0.0; MAX_VOICES],
                     }),
                 )?;
             }
@@ -1335,13 +1428,13 @@ impl Engine {
                 let index = parameter.index(effect);
                 if effect {
                     self.effects[id].controls[index] =
-                        Some(Automation::new(control, self.whole_notes));
+                        Some(Automation::new(control, self.whole_notes)?);
                 } else {
                     if matches!(parameter, Parameter::Cutoff | Parameter::Q) {
                         self.synths[id].config.filter = true;
                     }
                     self.synths[id].controls[index] =
-                        Some(Automation::new(control, self.whole_notes));
+                        Some(Automation::new(control, self.whole_notes)?);
                 }
             }
             AudioCommand::Effect { id, config } => {
@@ -1400,11 +1493,23 @@ impl Engine {
         }
         let mut mix = [0.0; 2];
         let mut sends = [[0.0; 2]; MAX_EFFECTS];
+        let mut events = [None; MAX_SEQUENCES + MAX_SYNTHS];
+        let mut event_count = 0;
         for index in &self.sequence_order[..self.sequence_count] {
             let sequence = self.sequences[*index]
                 .as_mut()
                 .expect("live sequence index");
             match &mut sequence.body {
+                SequenceBody::Notes(notes) => {
+                    if let Some(signal) = notes.pattern.signal {
+                        notes.current = notes.signal_state.values(signal, self.seconds);
+                    }
+                }
+                SequenceBody::Chords(chords) => {
+                    if let Some(signal) = chords.pattern.signals {
+                        chords.current = chords.signal_state.values(signal, self.seconds);
+                    }
+                }
                 SequenceBody::Harmony(harmony)
                     if sequence.clock.due(
                         self.whole_notes,
@@ -1433,7 +1538,7 @@ impl Engine {
                         parameter,
                     } = sequence.target
                     {
-                        let control = Automation::new(Control::Value(value), self.whole_notes);
+                        let control = Automation::constant(value);
                         if effect {
                             self.effects[id].controls[parameter.index(true)] = Some(control);
                         } else {
@@ -1452,15 +1557,20 @@ impl Engine {
             scale: self.scale,
             offset: self.offset,
         };
-        for synth in self.synths.iter_mut() {
+        for (id, synth) in self.synths.iter_mut().enumerate() {
             synth.update_controls(self.whole_notes, self.seconds, self.bpm);
             if let Some(chord) = synth.pending
                 && self.whole_notes + 1e-10 >= chord.at
             {
                 synth.pending = None;
-                for degree in &chord.degrees[..chord.count] {
-                    synth.trigger(*degree, synth.config.hold, pitch, chord.velocity);
-                }
+                events[event_count] = Some(NoteEvent {
+                    id,
+                    degrees: chord.degrees,
+                    count: chord.count,
+                    gate: synth.config.hold,
+                    velocity: chord.velocity,
+                });
+                event_count += 1;
             }
         }
         for index in &self.sequence_order[..self.sequence_count] {
@@ -1496,13 +1606,29 @@ impl Engine {
                                         as i32
                                 })
                                 .or(notes.pattern.notes[notes.note_index]);
+                            let (degree, velocity) = if let Some(index) =
+                                notes.pattern.signal_indices[notes.note_index]
+                            {
+                                let current = notes.current[usize::from(index)];
+                                if matches!(sequence.target, SequenceTarget::Trigger { .. }) {
+                                    (if current > 0.0 { Some(0) } else { None }, current)
+                                } else {
+                                    (Some((current + 0.5).floor() as i32), velocity)
+                                }
+                            } else {
+                                (degree, velocity)
+                            };
                             if let Some(degree) = degree {
-                                self.synths[id].trigger(
-                                    degree,
-                                    duration * 240.0 / self.bpm * 0.8,
-                                    pitch,
+                                let mut degrees = [0; MAX_VOICES];
+                                degrees[0] = degree;
+                                events[event_count] = Some(NoteEvent {
+                                    id,
+                                    degrees,
+                                    count: 1,
+                                    gate: duration * 240.0 / self.bpm * 0.8,
                                     velocity,
-                                );
+                                });
+                                event_count += 1;
                             }
                             notes.note_index = (notes.note_index + 1) % notes.pattern.note_count;
                         }
@@ -1514,22 +1640,34 @@ impl Engine {
                         let SequenceTarget::Chord { id } = sequence.target else {
                             unreachable!("validated chord target")
                         };
-                        let chord = chords.pattern.chords[chords.index];
-                        let duration = chords.pattern.durations[chords.rhythm];
-                        for degree in &chord.degrees[..chord.count] {
-                            self.synths[id].trigger(
-                                *degree,
-                                duration * 240.0 / self.bpm * 0.8,
-                                pitch,
-                                1.0,
-                            );
+                        let mut chord = chords.pattern.chords[chords.index];
+                        if chords.pattern.signals.is_some() {
+                            for (index, degree) in
+                                chord.degrees[..chord.count].iter_mut().enumerate()
+                            {
+                                *degree = (chords.current[index] + 0.5).floor() as i32;
+                            }
                         }
+                        let duration = chords.pattern.durations[chords.rhythm];
+                        events[event_count] = Some(NoteEvent {
+                            id,
+                            degrees: chord.degrees,
+                            count: chord.count,
+                            gate: duration * 240.0 / self.bpm * 0.8,
+                            velocity: 1.0,
+                        });
+                        event_count += 1;
                         sequence.clock.next_at += duration;
                         chords.index = (chords.index + 1) % chords.pattern.count;
                         chords.rhythm = (chords.rhythm + 1) % chords.pattern.duration_count;
                     }
                     _ => unreachable!("note or chord sequence"),
                 }
+            }
+        }
+        for event in events[..event_count].iter().flatten() {
+            for degree in &event.degrees[..event.count] {
+                self.fire_note(event.id, *degree, event.gate, pitch, event.velocity);
             }
         }
         for synth in self.synths.iter_mut() {
@@ -1557,6 +1695,36 @@ impl Engine {
         let [left, right] = self.next_frame();
         (left + right) * 0.5
     }
+    fn fire_note(&mut self, id: usize, degree: i32, gate: f64, pitch: Pitch, velocity: f64) {
+        for index in &self.sequence_order[..self.sequence_count] {
+            let sequence = self.sequences[*index]
+                .as_mut()
+                .expect("live sequence index");
+            if let SequenceTarget::Param {
+                id: owner,
+                effect: false,
+                parameter,
+            } = sequence.target
+                && owner == id
+                && let SequenceBody::Values(values) = &mut sequence.body
+                && let Some(value) = values.fire(
+                    &mut sequence.clock,
+                    self.whole_notes,
+                    self.seconds,
+                    self.bpm,
+                    self.quantize,
+                )
+            {
+                if matches!(parameter, Parameter::Cutoff | Parameter::Q) {
+                    self.synths[id].config.filter = true;
+                }
+                self.synths[id].controls[parameter.index(false)] =
+                    Some(Automation::constant(value));
+            }
+        }
+        self.synths[id].update_controls(self.whole_notes, self.seconds, self.bpm);
+        self.synths[id].trigger(degree, gate, pitch, velocity);
+    }
 }
 
 #[cfg(test)]
@@ -1576,6 +1744,290 @@ mod tests {
             engine.apply(command).unwrap();
         }
         engine
+    }
+    #[test]
+    fn generated_notes_and_callable_chords_sample_native_graphs() {
+        let mut engine = engine_with_rate(
+            "var base=2;var pattern=()=>base+cycle(1)*2;Synth().note.seq(pattern,1/16);",
+            8000,
+        );
+        engine.next_frame();
+        assert_eq!(
+            engine.synths[0].voices[0].frequency,
+            Scale::Minor.frequency(48, 2)
+        );
+        for _ in 1..1000 {
+            engine.next_frame();
+        }
+        engine.next_frame();
+        assert_eq!(
+            engine.synths[0].voices[0].frequency,
+            Scale::Minor.frequency(48, 3)
+        );
+        let mut engine = engine_with_rate("Synth().note.seq(gen(-.5),1/4);", 8000);
+        engine.next_frame();
+        assert_eq!(
+            engine.synths[0].voices[0].frequency,
+            Scale::Minor.frequency(48, 0)
+        );
+        let mut engine = engine_with_rate(
+            "Synth({voices:3}).chord.seq(()=>[cycle(1)*2,2,4],1/16);",
+            8000,
+        );
+        engine.next_frame();
+        for (voice, degree) in engine.synths[0].voices.iter().zip([0, 2, 4]) {
+            assert_eq!(voice.frequency, Scale::Minor.frequency(48, degree));
+        }
+        for _ in 1..1000 {
+            engine.next_frame();
+        }
+        engine.next_frame();
+        assert_eq!(
+            engine.synths[0].voices[0].frequency,
+            Scale::Minor.frequency(48, 1)
+        );
+        for source in [
+            "function pattern(){return 4;}Synth().note.seq(pattern,1/4);",
+            "Synth().note.seq(function(){return 4;},1/4);",
+            "Synth({voices:3}).chord.seq([[gen(4),2,0]],1/4);",
+        ] {
+            let mut engine = engine_with_rate(source, 8000);
+            engine.next_frame();
+            assert_eq!(
+                engine.synths[0].voices[0].frequency,
+                Scale::Minor.frequency(48, 4)
+            );
+        }
+    }
+    #[test]
+    fn generated_entries_mix_with_static_values_and_rests() {
+        let mut engine = engine_with_rate(
+            "var s=Synth({voices:4});s.note.seq([gen(2),()=>4,_,0],1/16);\
+             s.loudnessV.seq([gen(.25),()=>.5,.75]);",
+            8000,
+        );
+        for _ in 0..3001 {
+            engine.next_frame();
+        }
+        for (index, (degree, gain)) in [(2, 0.25), (4, 0.5), (0, 0.75)].into_iter().enumerate() {
+            assert_eq!(
+                engine.synths[0].voices[index].frequency,
+                Scale::Minor.frequency(48, degree)
+            );
+            assert_eq!(engine.synths[0].voices[index].gain_v, gain);
+        }
+        assert!(!engine.synths[0].voices[3].active);
+        let mut engine = engine_with_rate(
+            "var h=Hat({voices:2});h.trigger.seq([gen(0),()=>.5,1],1/16);",
+            8000,
+        );
+        for _ in 0..2001 {
+            engine.next_frame();
+        }
+        assert_eq!(engine.synths[0].voices[0].velocity, 0.5);
+        assert_eq!(engine.synths[0].voices[1].velocity, 1.0);
+        let mut engine = engine_with_rate(
+            "var s=Synth({voices:2});s.loudnessV.seq([()=>null,()=>.5]);s.note.seq([()=>null,()=>_,0,2],1/16);",
+            8000,
+        );
+        for _ in 0..3001 {
+            engine.next_frame();
+        }
+        assert_eq!(
+            engine.synths[0].voices[0].frequency,
+            Scale::Minor.frequency(48, 0)
+        );
+        assert_eq!(engine.synths[0].voices[0].gain_v, 1.0);
+        assert_eq!(
+            engine.synths[0].voices[1].frequency,
+            Scale::Minor.frequency(48, 2)
+        );
+        assert_eq!(engine.synths[0].voices[1].gain_v, 0.5);
+        let mut engine = engine_with_rate(
+            "var chord=[0,2,4];Synth({voices:3}).chord.seq(()=>chord,1/4);",
+            8000,
+        );
+        engine.next_frame();
+        assert_eq!(
+            engine.synths[0].voices[2].frequency,
+            Scale::Minor.frequency(48, 4)
+        );
+    }
+    #[test]
+    fn mixed_generated_envelope_entries_keep_their_event_time_units() {
+        let mut engine = engine_with_rate(
+            "var s=Synth({voices:2});s.decay.seq([ms(50),gen(1/16)]);\
+             s.note.seq([0,2],1/16);",
+            8000,
+        );
+        for _ in 0..1001 {
+            engine.next_frame();
+        }
+        assert_eq!(engine.synths[0].voices[0].envelope.unwrap()[1], 0.05);
+        assert_eq!(engine.synths[0].voices[1].envelope.unwrap()[1], 0.125);
+        assert!(
+            Runtime::new()
+                .unwrap()
+                .evaluate("Synth().attack.seq([ms(50),gen(100)]);")
+                .is_err()
+        );
+    }
+    #[test]
+    fn rests_do_not_consume_note_sampled_controls_and_zero_is_a_note() {
+        let mut engine = engine_with_rate(
+            "var s=Synth({voices:2});s.loudnessV.seq([.2,.8]);s.note.seq([_,0,null,1],1/16);",
+            8000,
+        );
+        for _ in 0..1000 {
+            engine.next_frame();
+        }
+        assert_eq!(engine.synths[0].next_voice, 0);
+        engine.next_frame();
+        assert_eq!(
+            engine.synths[0].voices[0].frequency,
+            Scale::Minor.frequency(48, 0)
+        );
+        assert_eq!(engine.synths[0].voices[0].gain_v, 0.2);
+        for _ in 1001..3000 {
+            engine.next_frame();
+        }
+        engine.next_frame();
+        assert_eq!(engine.synths[0].voices[1].gain_v, 0.8);
+        assert_eq!(
+            engine.synths[0].voices[1].frequency,
+            Scale::Minor.frequency(48, 1)
+        );
+        let mut engine = engine_with_rate(
+            "var h=Hat({voices:2});h.loudnessV.seq([.2,.8]);h.trigger.seq([_,0,1,.5],1/16);",
+            8000,
+        );
+        for _ in 0..2000 {
+            engine.next_frame();
+        }
+        assert_eq!(engine.synths[0].next_voice, 0);
+        engine.next_frame();
+        assert_eq!(engine.synths[0].voices[0].gain_v, 0.2);
+    }
+    #[test]
+    fn note_sampled_controls_are_captured_by_each_voice() {
+        let mut engine = engine_with_rate(
+            "var s=Synth({voices:2,sustain:.7});s.loudnessV.seq([.25,.75]);\
+             s.cutoffV.seq([.2,.8],null);s.QV.seq(gen(.5+cycle(1)*.25));\
+             s.decay.seq([1/8,1/4]);s.note.seq([0,2],1/16);",
+            8000,
+        );
+        engine.next_frame();
+        assert_eq!(engine.synths[0].voices[0].gain_v, 0.25);
+        assert_eq!(engine.synths[0].voices[0].cutoff_v, Some(0.2));
+        assert_eq!(engine.synths[0].voices[0].q_v, Some(0.5));
+        assert_eq!(engine.synths[0].voices[0].envelope.unwrap()[1], 0.25);
+        for _ in 1..1000 {
+            engine.next_frame();
+        }
+        engine.next_frame();
+        let [first, second, ..] = engine.synths[0].voices;
+        assert_eq!(first.gain_v, 0.25);
+        assert_eq!(first.cutoff_v, Some(0.2));
+        assert_eq!(first.q_v, Some(0.5));
+        assert_eq!(first.envelope.unwrap()[1], 0.25);
+        assert_eq!(second.gain_v, 0.75);
+        assert_eq!(second.cutoff_v, Some(0.8));
+        assert!(
+            (second.q_v.unwrap() - (0.5 + std::f64::consts::FRAC_1_SQRT_2 * 0.25)).abs() < 1e-9
+        );
+        assert_eq!(second.envelope.unwrap()[1], 0.5);
+        assert!(first.filter.iter().any(|value| value.abs() > 1e-6));
+    }
+    #[test]
+    fn simultaneous_notes_sample_controls_individually_after_timed_events() {
+        let mut engine = engine_with_rate(
+            "var s=Synth({voices:2});s.note.seq(0,1/4,0);s.note.seq(7,1/4,1);\
+             s.gain.seq(.1,1/4);s.loudnessV.seq([.2,.8]);",
+            8000,
+        );
+        engine.next_frame();
+        assert_eq!(engine.synths[0].voices[0].gain_v, 0.2);
+        assert_eq!(engine.synths[0].voices[1].gain_v, 0.8);
+        assert_eq!(
+            engine.synths[0].controls[0]
+                .as_mut()
+                .unwrap()
+                .value(0.0, 0.0),
+            0.1
+        );
+        let mut engine = engine_with_rate(
+            "var s=Synth({voices:2});s.note.seq([0,2],1/16);s.loudnessV.seq([.2,.8],1/16);",
+            8000,
+        );
+        engine.next_frame();
+        assert_eq!(engine.synths[0].voices[0].gain_v, 0.2);
+        for _ in 1..1000 {
+            engine.next_frame();
+        }
+        engine.next_frame();
+        assert_eq!(engine.synths[0].voices[1].gain_v, 0.8);
+    }
+    #[test]
+    fn sample_choices_remain_bound_to_their_allocated_voices_and_clear_releases_banks() {
+        let mut engine = engine_with_rate("Synth({voices:2,sustain:1,hold:1});", 8000);
+        let first = Arc::new(SampleData {
+            samples: vec![0.5; 8000].into_boxed_slice(),
+            sample_rate: 8000,
+        });
+        let second = Arc::new(SampleData {
+            samples: vec![-0.5; 8000].into_boxed_slice(),
+            sample_rate: 8000,
+        });
+        for (index, data) in [first.clone(), second.clone()].into_iter().enumerate() {
+            engine
+                .apply(AudioCommand::SampleSlot { id: 0, index, data })
+                .unwrap();
+        }
+        engine
+            .apply(AudioCommand::Note { id: 0, degree: 0 })
+            .unwrap();
+        engine.next_frame();
+        engine
+            .apply(AudioCommand::Param {
+                id: 0,
+                effect: false,
+                parameter: Parameter::Pick,
+                control: Control::Value(1.0),
+            })
+            .unwrap();
+        engine
+            .apply(AudioCommand::Note { id: 0, degree: 0 })
+            .unwrap();
+        engine.next_frame();
+        assert_eq!(engine.synths[0].voices[0].sample_index, 0);
+        assert_eq!(engine.synths[0].voices[1].sample_index, 1);
+        engine
+            .apply(AudioCommand::Param {
+                id: 0,
+                effect: false,
+                parameter: Parameter::Pick,
+                control: Control::Value(0.0),
+            })
+            .unwrap();
+        engine.next_frame();
+        assert_eq!(engine.synths[0].voices[1].sample_index, 1);
+        engine.reset();
+        assert_eq!(Arc::strong_count(&first), 1);
+        assert_eq!(Arc::strong_count(&second), 1);
+    }
+    #[test]
+    fn delayed_note_sampled_controls_wait_for_an_eligible_note() {
+        let mut engine = engine_with_rate(
+            "var s=Synth({voices:4});s.loudnessV.seq([.2,.8],null,0,ms(125));s.note.seq(0,1/32);",
+            8000,
+        );
+        for _ in 0..1501 {
+            engine.next_frame();
+        }
+        assert_eq!(engine.synths[0].voices[0].gain_v, 1.0);
+        assert_eq!(engine.synths[0].voices[1].gain_v, 1.0);
+        assert_eq!(engine.synths[0].voices[2].gain_v, 0.2);
+        assert_eq!(engine.synths[0].voices[3].gain_v, 0.8);
     }
     #[test]
     fn envelope_stages_and_delay_taps_use_their_documented_time_units() {
@@ -1637,7 +2089,6 @@ mod tests {
             engine.next_frame();
         }
         assert_eq!(engine.synths[0].config.decay, 0.125);
-        assert_eq!(engine.synths[0].controls[3].unwrap().index, 0);
     }
 
     #[test]
@@ -1706,7 +2157,7 @@ mod tests {
         let before = engine.synths[0].controls[0].unwrap();
         let phase = before.signal_state.unwrap().value(
             match before.source {
-                Control::Signal(signal) => signal,
+                AutomationSource::Signal(signal) => signal,
                 _ => unreachable!(),
             },
             clock.1,

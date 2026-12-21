@@ -1,9 +1,11 @@
 use std::ops::ControlFlow;
 
 use boa_ast::{
-    Position, Spanned,
+    Position, Spanned, StatementListItem,
     expression::Expression,
+    function::{FunctionBody, FunctionDeclaration},
     scope::Scope,
+    statement::Statement,
     visitor::{VisitWith, Visitor},
 };
 use boa_interner::{Interner, ToInternedString};
@@ -36,6 +38,7 @@ enum Operation {
     Cycle,
     Ramp,
     Phasor,
+    Output(usize),
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -45,6 +48,29 @@ pub struct Signal {
 }
 
 impl RawSignal {
+    pub fn compile_many(values: &[Self], min: f64, max: f64) -> Result<Signal, String> {
+        if values.is_empty() || values.len() > 8 {
+            return Err("Generated chords require one to eight values".into());
+        }
+        let mut signal = Signal {
+            operations: [Operation::default(); MAX_NODES],
+            len: 0,
+        };
+        for (index, value) in values.iter().enumerate() {
+            let (low, high) = value.append(&mut signal, 0)?;
+            if low < min || high > max {
+                return Err("Generated chord degrees exceed their native range".into());
+            }
+            if signal.len == MAX_NODES {
+                return Err(
+                    "Generated chords allow at most 32 signal nodes including outputs".into(),
+                );
+            }
+            signal.operations[signal.len] = Operation::Output(index);
+            signal.len += 1;
+        }
+        Ok(signal)
+    }
     pub fn compile(&self, min: f64, max: f64) -> Result<Signal, String> {
         let mut signal = Signal {
             operations: [Operation::default(); MAX_NODES],
@@ -143,12 +169,22 @@ impl SignalState {
     }
 
     pub fn value(&mut self, signal: Signal, seconds: f64) -> f64 {
+        self.values(signal, seconds)[0]
+    }
+    pub fn values(&mut self, signal: Signal, seconds: f64) -> [f64; 8] {
         let dt = (seconds - self.seconds).max(0.0);
         self.seconds = seconds;
         let mut stack = [0.0; MAX_NODES];
         let mut count = 0;
+        let mut outputs = [0.0; 8];
+        let mut multiple = false;
         for (index, operation) in signal.operations[..signal.len].iter().enumerate() {
             match *operation {
+                Operation::Output(index) => {
+                    outputs[index] = stack[count - 1];
+                    count -= 1;
+                    multiple = true;
+                }
                 Operation::Constant(value) => {
                     stack[count] = value;
                     count += 1;
@@ -181,7 +217,10 @@ impl SignalState {
                 }
             }
         }
-        stack[0]
+        if !multiple {
+            outputs[0] = stack[0];
+        }
+        outputs
     }
 }
 
@@ -247,9 +286,13 @@ fn expression(source: &Expression, interner: &Interner, depth: usize) -> Result<
         },
         Expression::Call(call) => {
             let name = call.function().to_interned_string(interner);
+            if name=="gen" && call.args().len()==1 {
+                return child(&call.args()[0]);
+            }
             if !matches!(name.as_str(), "cycle" | "beats" | "phasor" | "btof") || call.args().len() != 1 {
                 return Err("gen supports cycle(frequency), beats(period), phasor(frequency), and btof(period) calls".into());
             }
+
             if matches!(name.as_str(), "beats" | "btof") {
                 return Ok(format!("{name}({})", numeric_expression(&call.args()[0], interner, depth + 1)?));
             }
@@ -265,6 +308,35 @@ fn expression(source: &Expression, interner: &Interner, depth: usize) -> Result<
             "Unsupported gen expression; use numbers, properties, arithmetic, cycle, beats, phasor, and btof"
                 .into(),
         ),
+    }
+}
+
+fn generator_body(body: &FunctionBody, interner: &Interner) -> Result<String, String> {
+    let [StatementListItem::Statement(statement)] = body.statements() else {
+        return Err("Generators require a single return expression".into());
+    };
+    let Statement::Return(value) = statement.as_ref() else {
+        return Err("Generators require a return expression".into());
+    };
+    let value = value.target().ok_or("Generators must return a value")?;
+    if let Expression::ArrayLiteral(array) = value {
+        let values = array
+            .as_ref()
+            .iter()
+            .map(|value| {
+                expression(
+                    value
+                        .as_ref()
+                        .ok_or("Generated chords cannot contain empty entries")?,
+                    interner,
+                    0,
+                )
+                .map(|value| format!("__ribberGeneratedExpression({value})"))
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(format!("[{}]", values.join(",")))
+    } else {
+        expression(value, interner, 0).map(|value| format!("__ribberGeneratedExpression({value})"))
     }
 }
 
@@ -294,7 +366,13 @@ fn offset(source: &str, target: Position) -> Result<usize, String> {
 }
 
 pub fn transform(source: &str) -> Result<String, String> {
-    if !source.contains("gen") && !source.contains("\\u") {
+    transform_inner(source, true)
+}
+fn transform_inner(source: &str, callables: bool) -> Result<String, String> {
+    if !source.contains("gen")
+        && !source.contains("\\u")
+        && !(callables && (source.contains("=>") || source.contains("function")))
+    {
         return Ok(source.into());
     }
     let mut interner = Interner::default();
@@ -305,10 +383,66 @@ pub fn transform(source: &str) -> Result<String, String> {
         interner: &'a Interner,
         source: &'a str,
         replacements: Vec<(usize, usize, String)>,
+        callables: bool,
     }
     impl<'ast> Visitor<'ast> for Collector<'_> {
         type BreakTy = String;
+        fn visit_function_declaration(
+            &mut self,
+            node: &'ast FunctionDeclaration,
+        ) -> ControlFlow<String> {
+            if self.callables
+                && node.parameters().as_ref().is_empty()
+                && let Ok(build) = generator_body(node.body(), self.interner)
+            {
+                match offset(self.source, node.body().span().end()) {
+                    Ok(end) => self.replacements.push((
+                        end,
+                        end,
+                        format!(
+                            ";__ribberCallable({},()=>({build}));",
+                            node.name().to_interned_string(self.interner)
+                        ),
+                    )),
+                    Err(error) => return ControlFlow::Break(error),
+                }
+            }
+            node.visit_with(self)
+        }
         fn visit_expression(&mut self, node: &'ast Expression) -> ControlFlow<String> {
+            if self.callables {
+                let body = match node {
+                    Expression::ArrowFunction(value) if value.parameters().as_ref().is_empty() => {
+                        Some(value.body())
+                    }
+                    Expression::FunctionExpression(value)
+                        if value.parameters().as_ref().is_empty() =>
+                    {
+                        Some(value.body())
+                    }
+                    _ => None,
+                };
+                if let Some(body) = body
+                    && let Ok(build) = generator_body(body, self.interner)
+                {
+                    let rewrite = || -> Result<_, String> {
+                        let start = offset(self.source, node.span().start())?;
+                        let end = offset(self.source, node.span().end())?;
+                        let original =
+                            transform_inner(&format!("({})", &self.source[start..end]), false)?;
+                        Ok((
+                            start,
+                            end,
+                            format!("__ribberCallable({original},()=>({build}))"),
+                        ))
+                    };
+                    match rewrite() {
+                        Ok(replacement) => self.replacements.push(replacement),
+                        Err(error) => return ControlFlow::Break(error),
+                    }
+                    return ControlFlow::Continue(());
+                }
+            }
             if let Expression::Call(call) = node
                 && matches!(call.function(), Expression::Identifier(_))
                 && call.function().to_interned_string(self.interner) == "gen"
@@ -342,6 +476,7 @@ pub fn transform(source: &str) -> Result<String, String> {
         interner: &interner,
         source,
         replacements: Vec::new(),
+        callables,
     };
     if let ControlFlow::Break(error) = script.visit_with(&mut collector) {
         return Err(error);

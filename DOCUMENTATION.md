@@ -153,6 +153,14 @@ Relative sample paths resolve beside the opened script.
 Unsaved/bundled scripts resolve paths against the working directory.
 For example, `Sampler("kick.wav").trigger(1)` plays a sample beside your saved script.
 Other codecs and browser addresses are unsupported.
+Pass an array of local paths to create a sample bank with up to eight entries.
+For example, `drums=Sampler(["kick.wav","snare.wav"], {voices:2})` loads two local sounds.
+`drums.length` reports the entry count.
+Use `drums.pick(1)` to choose a sound, or `drums.pick.seq([0,1], null)` to choose before each trigger.
+Selection rounds down and wraps by the bank length.
+For example, index `2` selects the first sound in a two-entry bank.
+Each voice retains its selected buffer until the next note replaces it.
+Named upstream sample catalogs remain separate work.
 
 Effects are simple native implementations, not upstream equivalents.
 Synths and effects can send to multiple destinations.
@@ -210,6 +218,67 @@ Delays cannot exceed 120 seconds; unsupported later arguments fail explicitly.
 `Graphics.clear()` removes displayed geometry and graphics sequences, but preserves audio and `onframe`.
 For example, `Graphics.clear(); synth.note(0)` keeps the instrument available.
 Global clear and session reset cancel all sequence entries.
+
+### Generated patterns and per-note controls
+
+Sequence values accept native `gen` signals, `sine` patterns, and bounded callable generators.
+For example, `synth.note.seq(gen(cycle(1)*7), 1/16)` samples an oscillator at each scheduled note.
+Arrays can mix generated entries, static values, and rests.
+For example, `synth.note.seq([gen(2),()=>4,_,0], 1/16)` combines all three.
+Generated arrays share 32 graph nodes and support at most eight generated entries.
+For example, eight constant generators fit alongside additional static notes.
+Generated notes round to the nearest scale degree, with half-way values rounding toward positive infinity.
+For example, `gen(-.5)` produces note `0`.
+Signals advance while individual sequences stop; transport pause freezes them.
+For example, `synth.note[0].stop().start()` resumes the signal's current phase.
+
+Callable generators need no arguments and one pure return expression.
+Supported expressions use numbers, captured properties, native signal operations, or chord arrays.
+For example, `function melody(){return 2+cycle(1)*4}` can feed `synth.note.seq(melody, 1/8)`.
+Define callable generators before assigning them to sequences.
+Ordinary calls retain their original JavaScript behavior.
+For example, `f=()=>3; f()` still returns `3`.
+Ribber builds the signal when registering the sequence; it never invokes the function from audio rendering.
+State changes, loops, arbitrary function calls, and generated timings remain unsupported.
+For example, `synth.note.seq(()=>++counter, 1/4)` fails explicitly.
+
+Generated chord arrays share one bounded signal graph.
+For example, `Synth({voices:3}).chord.seq(()=>[cycle(1)*2,2,4], 1/4)` generates three simultaneous notes.
+Arrays such as `[[gen(cycle(1)*2),2,4]]` also work for a single generated chord.
+Chords support eight notes and 32 graph nodes, including output markers.
+For example, eight constant outputs fit; eight complex oscillator expressions can exceed the node limit.
+
+Omitted or `null` synth-property timings sample values immediately before each played note.
+For example, `synth.decay.seq([1/8,1/4], null)` alternates envelope times on note events.
+Rests do not advance these property sequences.
+Effects and graphics retain their native quarter-note default; note and chord methods retain their existing defaults.
+Explicit timings still schedule property updates independently.
+For example, `synth.gain.seq([.1,.2], 1/4)` runs on quarter-note boundaries.
+
+Use `loudnessV`, `cutoffV`, and `QV` for controls captured by each allocated voice.
+For example, `synth.cutoffV.seq(gen(.5+cycle(6)*.45))` chooses a filter setting for every new note.
+Already-playing voices retain their previous settings.
+`loudnessV` multiplies voice strength from `0` to `2`.
+For example, `synth.loudnessV.seq([.25,1.25])` alternates quieter and stronger notes.
+`cutoffV` and `QV` use normalized values from `0` to `1`.
+Their native per-voice filter runs before the existing shared synth filter.
+For example, `synth.QV=.5` sets resonance for future voices without changing older voices.
+Envelope attack, decay, sustain level, and release also stay captured for each note.
+
+Timed harmony and property events run before note events.
+Each simultaneous note then samples note-triggered properties in sequence registration order.
+For example, two concurrent notes consume successive entries from `synth.loudnessV.seq([.2,.8])`.
+Each chord note also samples these properties separately.
+For example, a three-note chord consumes three entries from a note-triggered loudness pattern.
+
+Use `_` or `null` as rests in note, chord, trigger, and property sequences.
+For example, `synth.note.seq([_,0,null,2], 1/8)` plays two notes, including the valid zero degree.
+Callable generators can also return `_` or `null`.
+For example, `synth.note.seq([()=>null,()=>0], 1/8)` alternates a rest with note zero.
+Zero trigger strength means a rest; zero property values remain ordinary values.
+For example, `synth.loudnessV.seq([0,1])` mutes every other note without removing it.
+Sample-selection generators follow the same note-triggered rules.
+For example, `drums.pick.seq(gen(beats(4)*drums.length), null)` samples the bank index before each trigger.
 
 The Tidal-style parser supports integer notes, `~` rests, `[]` subdivisions, `<>` alternation, and `*` repetition.
 Pattern expansion has fixed limits.

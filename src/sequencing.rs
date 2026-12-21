@@ -3,6 +3,7 @@ use serde::{Deserialize, Serialize};
 use crate::{
     engine::{MAX_EFFECTS, MAX_PATTERN, MAX_SYNTHS, Parameter, ValuePattern},
     geometry::GraphicParameter,
+    signals::SignalState,
 };
 
 pub const MAX_SEQUENCE_IDS: u8 = 8;
@@ -177,6 +178,8 @@ pub struct ValueSequence {
     pub pattern: ValuePattern,
     index: usize,
     rhythm: usize,
+    signal_state: Option<SignalState>,
+    current: [f64; 8],
 }
 
 impl ValueSequence {
@@ -185,6 +188,47 @@ impl ValueSequence {
             pattern,
             index: 0,
             rhythm: 0,
+            signal_state: None,
+            current: [0.0; 8],
+        }
+    }
+    fn advance(&mut self, seconds: f64) {
+        if let Some(signal) = self.pattern.signal {
+            self.current = self
+                .signal_state
+                .get_or_insert_with(|| SignalState::new(seconds))
+                .values(signal, seconds);
+        }
+    }
+    fn sample(&mut self, bpm: f64) -> Option<f64> {
+        let index = self.index;
+        self.index = (self.index + 1) % self.pattern.value_count;
+        if self.pattern.rests[index] {
+            return None;
+        }
+        Some(
+            self.pattern.signal_indices[index].map_or(self.pattern.values[index], |output| {
+                self.current[usize::from(output)]
+            }) * if self.pattern.whole_notes[index] {
+                240.0 / bpm
+            } else {
+                1.0
+            },
+        )
+    }
+    pub fn fire(
+        &mut self,
+        clock: &mut SequenceClock,
+        position: f64,
+        seconds: f64,
+        bpm: f64,
+        grid: f64,
+    ) -> Option<f64> {
+        self.advance(seconds);
+        if self.pattern.note_triggered && clock.due(position, seconds, bpm, grid) {
+            self.sample(bpm)
+        } else {
+            None
         }
     }
 
@@ -196,7 +240,8 @@ impl ValueSequence {
         bpm: f64,
         grid: f64,
     ) -> Option<f64> {
-        if !clock.due(position, seconds, bpm, grid) {
+        self.advance(seconds);
+        if self.pattern.note_triggered || !clock.due(position, seconds, bpm, grid) {
             return None;
         }
         let cycle: f64 = self.pattern.durations[..self.pattern.duration_count]
@@ -215,16 +260,10 @@ impl ValueSequence {
             if position + 1e-10 < clock.next_at {
                 break;
             }
-            value = Some(
-                self.pattern.values[self.index]
-                    * if self.pattern.whole_notes[self.index] {
-                        240.0 / bpm
-                    } else {
-                        1.0
-                    },
-            );
+            if let Some(sample) = self.sample(bpm) {
+                value = Some(sample);
+            }
             clock.next_at += self.pattern.durations[self.rhythm];
-            self.index = (self.index + 1) % self.pattern.value_count;
             self.rhythm = (self.rhythm + 1) % self.pattern.duration_count;
         }
         value

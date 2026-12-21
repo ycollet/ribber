@@ -45,6 +45,48 @@ fn local_samples_load_relative_to_the_script_and_play_in_the_native_engine() {
     );
 }
 #[test]
+fn generated_sample_selection_plays_distinct_local_buffers() {
+    let dir = tempfile::tempdir().unwrap();
+    for (name, value) in [("positive.wav", 0.5_f32), ("negative.wav", -0.5)] {
+        let mut writer = hound::WavWriter::create(
+            dir.path().join(name),
+            hound::WavSpec {
+                channels: 1,
+                sample_rate: 8000,
+                bits_per_sample: 32,
+                sample_format: hound::SampleFormat::Float,
+            },
+        )
+        .unwrap();
+        for _ in 0..8000 {
+            writer.write_sample(value).unwrap();
+        }
+        writer.finalize().unwrap();
+    }
+    let mut runtime = Runtime::new().unwrap();
+    runtime.set_base_dir(dir.path().into());
+    let program = runtime
+        .evaluate(
+            "var s=Sampler(['positive.wav','negative.wav'],{voices:2});\
+         s.pick.seq(gen(beats(1)*s.length),null);s.trigger.seq(1,1/8);",
+        )
+        .unwrap();
+    assert!(!program.has_onframe);
+    let mut engine = Engine::new(8000).unwrap();
+    for command in program.audio {
+        engine.apply(command).unwrap();
+    }
+    let audio = (0..5000).map(|_| engine.next_sample()).collect::<Vec<_>>();
+    assert!(audio[100..500].iter().all(|value| *value > 0.01));
+    assert!(audio[2100..2500].iter().all(|value| *value < -0.01));
+    assert!(audio[4100..4500].iter().all(|value| *value > 0.01));
+    runtime
+        .evaluate("s.pick[0].stop();s.pick(1);s.pick[0].start();s.dispose();")
+        .unwrap();
+    assert!(runtime.evaluate("s.pick[0].start();").is_err());
+}
+
+#[test]
 fn malformed_and_nonfinite_samples_are_rejected_before_commands_are_committed() {
     let dir = tempfile::tempdir().unwrap();
     fs::write(dir.path().join("bad.wav"), b"not a WAV").unwrap();

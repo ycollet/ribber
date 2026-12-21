@@ -8,6 +8,47 @@ var __ribberRoot = null;
 var __ribberPendingScene = null;
 var onframe = null;
 var __ribberSequences = [];
+const _ = -987654321;
+
+function __ribberCallable(fn,build) {
+  Object.defineProperty(fn,"__ribberBuild",{value:build});
+  return fn;
+}
+function __ribberGeneratorValue(value) {
+  if(typeof value!=="function")return value;
+  if(!value.__ribberBuild)throw new TypeError("Sequence generators require a pure, zero-argument return expression");
+  return value.__ribberBuild();
+}
+function __ribberGeneratedExpression(value) {
+  if(value===null || value===_ || value && (value.__gen || value.__signal || value.__sine))return value;
+  if(Array.isArray(value))return value.map(__ribberGeneratedExpression);
+  return __ribberSignal("add",value,0);
+}
+function __ribberGenerated(value) {
+  value=__ribberGeneratorValue(value);
+  if(value && value.__sine) {
+    const m=value.modulation;
+    value=__ribberSignal("add",m.offset,__ribberSignal("mul",cycle(m.frequency),m.amplitude));
+  }
+  if(value && value.__gen) return value.expression;
+  if(value && value.__signal) return value.expression;
+  return null;
+}
+function __ribberGeneratedValues(values) {
+  values=__ribberGeneratorValue(values);
+  const signal=__ribberGenerated(values);
+  if(signal)return {values:[0],signal,signals:[],signal_indices:[0]};
+  const signals=[],signal_indices=[];
+  values=__ribberArray(values,"sequence").map(value=>{
+    value=__ribberGeneratorValue(value);
+    const generated=__ribberGenerated(value);
+    signal_indices.push(generated ? signals.length : null);
+    if(generated){signals.push(generated);return 0;}
+    return value;
+  });
+  if(signals.length>8)throw new RangeError("Sequences support at most eight generated entries");
+  return {values,signal:null,signals,signal_indices};
+}
 
 function __ribberSchedule(number=0,delay=0,extra=[]) {
   if(extra.length) throw new TypeError("seq expects values, timings, sequenceId, and startDelay");
@@ -142,23 +183,30 @@ function __ribberTimeControl(value,min,max) {
   }
   return {kind:"value",value:__ribberSeconds(value,"time property",min,max)};
 }
-function __ribberProperty(object, name, initial, min, max, send, musicalTime=false,target=null) {
+function __ribberProperty(object, name, initial, min, max, send, musicalTime=false,target=null,callable=false) {
   let current = initial;
-  const number = new Number(initial);
+  const number = callable ? function(value){object[name]=value;return object;} : new Number(initial);
   number.valueOf = () => current;
   number.toJSON = () => current;
   number.toString = () => String(current);
-  number.seq = (values, durations = 1/4,sequenceId=0,startDelay=0,...extra) => {
+  number.seq = (values, durations = null,sequenceId=0,startDelay=0,...extra) => {
     const schedule=__ribberSchedule(sequenceId,startDelay,extra);
+    const generated=__ribberGeneratedValues(values);
+    const {signal,signals,signal_indices}=generated;
+    values=generated.values;
     const whole_notes=[];
-    values = __ribberArray(values, name).map(value => {
+    values = values.map((value,index) => {
+      if(value===_ || value===null){whole_notes.push(false);return null;}
+      if(signal_indices[index]!==null){whole_notes.push(musicalTime);return 0;}
       const wholeNotes=musicalTime && typeof value==="number";
       whole_notes.push(wholeNotes);
       return wholeNotes ? __ribberNumber(value,name,0,10)
         : musicalTime ? __ribberSeconds(value,name,min,max)
         : __ribberNumber(Number(value),name,min,max);
     });
-    const control={kind:"pattern", values, durations:__ribberRhythm(durations).durations, whole_notes,schedule};
+    const note_triggered=durations===null && target.kind==="param" && !target.effect;
+    const control={kind:"pattern", values, durations:__ribberRhythm(durations===null?1/4:durations).durations,
+      whole_notes,schedule,signal,signals,signal_indices,note_triggered};
     if(object.__check)object.__check();
     __ribberRegisterSequence(number,target,schedule);
     send(control);
@@ -273,7 +321,7 @@ var Out = {
 
 function __ribberSignal(op, left, right) {
   const node = value => {
-    if (value && value.__signal) return value.expression;
+    if (value && (value.__signal || value.__gen)) return value.expression;
     return {op:"constant",value:__ribberNumber(Number(value),"signal constant",-1000000,1000000)};
   };
   const expression = ["add","sub","mul","div"].includes(op)
@@ -281,7 +329,7 @@ function __ribberSignal(op, left, right) {
   return {__signal:true,expression,valueOf(){throw new TypeError("Use signal arithmetic inside gen(...)");}};
 }
 function gen(value) {
-  const expression = value && value.__signal ? value.expression
+  const expression = value && (value.__signal || value.__gen) ? value.expression
     : {op:"constant",value:__ribberNumber(Number(value),"gen constant",-1000000,1000000)};
   return {__gen:true,expression};
 }
@@ -400,8 +448,6 @@ function lfo(frequency = 1, amplitude = 1, offset = 0, waveform = "sine") {
 }
 function sine(frequency = 1, amplitude = 7, offset = 0) {
   const modulation = lfo(frequency, amplitude, offset);
-  __ribberNumber(offset-Math.abs(amplitude),"sine minimum",-28,28);
-  __ribberNumber(offset+Math.abs(amplitude),"sine maximum",-28,28);
   return {__sine:true, modulation:{frequency,amplitude,offset,waveform:"sine"}};
 }
 function Pattern(values) {
@@ -416,7 +462,7 @@ function Pattern(values) {
     },
     transpose(amount) {
       __ribberDegree(amount);
-      this.values=this.values.map(value => value === null ? null : __ribberDegree(value+amount)); return this;
+      this.values=this.values.map(value => value === null || value===_ ? value : __ribberDegree(value+amount)); return this;
     },
     shuffle() {
       for (let i=this.values.length-1;i>0;i--) {
@@ -484,12 +530,13 @@ function __ribberSynth(preset={},options,convertTime=true) {
     check();
     const schedule=__ribberSchedule(sequenceId,startDelay,extra);
     let modulation=null;
-    if (values && values.__sine) { modulation=values.modulation; values=[0]; }
-    else values=__ribberArray(values,"note").map(value=>value===null ? null : __ribberDegree(value));
+    const generated=__ribberGeneratedValues(values);
+    const {signal,signals,signal_indices}=generated;
+    values=generated.values.map(value=>value===null || value===_ ? null : __ribberDegree(value));
     const rhythm=__ribberRhythm(durations);
     const target={kind:"note",id};
     __ribberRegisterSequence(note,target,schedule);
-    __ribberCommands.push({op:"sequence",id,values,durations:rhythm.durations,gates:rhythm.gates,modulation,target,schedule});
+    __ribberCommands.push({op:"sequence",id,values,durations:rhythm.durations,gates:rhythm.gates,modulation,target,schedule,signal,signals,signal_indices});
     return synth;
   };
   note.seq.stop=()=>{check();__ribberStopSequences({kind:"note",id});return synth;};
@@ -505,14 +552,26 @@ function __ribberSynth(preset={},options,convertTime=true) {
   chord.seq=(values,durations=1,sequenceId=0,startDelay=0,...extra)=>{
     check();
     const schedule=__ribberSchedule(sequenceId,startDelay,extra);
+    if(typeof values==="function"){
+      if(!values.__ribberBuild)throw new TypeError("Chord generators require a pure, zero-argument return expression");
+      values=values.__ribberBuild();
+    }
+    if(Array.isArray(values) && values.length===1 && Array.isArray(values[0]) &&
+        values[0].some(value=>value && (value.__gen || value.__signal)))values=values[0];
+    const signals=Array.isArray(values) && values.length &&
+      values.some(value=>value && (value.__gen || value.__signal)) &&
+      values.every(value=>typeof value==="number" || value && (value.__gen || value.__signal))
+      ? values.map(value=>__ribberGenerated(value) || {op:"constant",value:__ribberDegree(value)}) : [];
+    if(signals.length) values=[Array(signals.length).fill(0)];
     values=__ribberArray(values,"chord").map(notes=>{
+      if(notes===null || notes===_)return [];
       notes=__ribberArray(notes,"chord notes").map(__ribberDegree);
       if (notes.length>config.voices) throw new RangeError("Chord exceeds the synth's configured voices");
       return notes;
     });
     const rhythm=__ribberRhythm(durations);
     __ribberRegisterSequence(chord,{kind:"chord",id},schedule);
-    __ribberCommands.push({op:"chordsequence",id,values,durations:rhythm.durations,schedule});
+    __ribberCommands.push({op:"chordsequence",id,values,durations:rhythm.durations,schedule,signals});
     return synth;
   };
   chord.seq.stop=()=>{check();__ribberStopSequences({kind:"chord",id});return synth;};
@@ -556,7 +615,11 @@ function __ribberSynth(preset={},options,convertTime=true) {
       {kind:"param",id,effect:false,parameter:property==="Q" ? "q" : property});
   }
   Object.defineProperty(synth,"loudness",{get:()=>synth.gain,set:value=>{synth.gain=value;}});
-  Object.defineProperty(synth,"loudnessV",{get:()=>synth.gain,set:value=>{synth.gain=value;}});
+  for(const [property,parameter,initial,max] of [
+    ["loudnessV","gainv",1,2],["cutoffV","cutoffv",1,1],["QV","qv",0,1]
+  ]) __ribberProperty(synth,property,initial,0,max,control=>{
+    check();__ribberCommands.push({op:"param",id,effect:false,parameter,control});
+  },false,{kind:"param",id,effect:false,parameter});
   __ribberSynths[id]=synth;
   synth.fx=__ribberFx([synth]);
   if (preset==="rhodes") synth.fx.add(Delay({time:ms(120),feedback:0.25,mix:0.18}));
@@ -580,8 +643,11 @@ function __ribberTrigger(synth) {
   }
   trigger.seq=(values=1,durations=1/4,sequenceId=0,startDelay=0,...extra)=>{
     const schedule=__ribberSchedule(sequenceId,startDelay,extra);
-    const velocities=__ribberArray(values,"trigger").map(value=>{
-      if (value===null || value===0) return null;
+    const generated=__ribberGeneratedValues(values);
+    const {signal,signals,signal_indices}=generated;
+    const velocities=generated.values.map((value,index)=>{
+      if(signal_indices[index]!==null)return 1;
+      if (value===null || value===0 || value===_) return null;
       return __ribberNumber(value,"trigger velocity",0,1);
     });
     synth.__check();
@@ -589,7 +655,7 @@ function __ribberTrigger(synth) {
     const target={kind:"trigger",id:synth.__id};
     __ribberRegisterSequence(trigger,target,schedule);
     __ribberCommands.push({op:"sequence",id:synth.__id,values:velocities.map(value=>value===null ? null : 0),
-      velocities:velocities.map(value=>value===null ? 0 : value),durations:rhythm.durations,gates:rhythm.gates,target,schedule});
+      velocities:velocities.map(value=>value===null ? 0 : value),durations:rhythm.durations,gates:rhythm.gates,target,schedule,signal,signals,signal_indices});
     return synth;
   };
   trigger.seq.stop=()=>{synth.__check();__ribberStopSequences({kind:"trigger",id:synth.__id});return synth;};
@@ -625,9 +691,15 @@ function Drums(options={}) {
   return drums;
 }
 function Sampler(path,options={}) {
-  if (typeof path!=="string" || !path.length || path.length>4096) throw new TypeError("Sampler expects a local WAV path");
+  const paths=Array.isArray(path)?path:[path];
+  if(!paths.length || paths.length>8 || paths.some(path=>typeof path!=="string" || !path.length || path.length>4096))
+    throw new TypeError("Sampler expects one to eight local WAV paths");
   const synth=__ribberSynth(Object.assign({attack:0.001,decay:0,sustain:1,hold:10,release:0.02},options),undefined,false);
-  __ribberCommands.push({op:"sample",id:synth.__id,path});
+  paths.forEach((path,index)=>__ribberCommands.push({op:"sampleslot",id:synth.__id,index,path}));
+  Object.defineProperty(synth,"length",{value:paths.length});
+  __ribberProperty(synth,"pick",0,0,8,control=>{
+    synth.__check();__ribberCommands.push({op:"param",id:synth.__id,effect:false,parameter:"pick",control});
+  },false,{kind:"param",id:synth.__id,effect:false,parameter:"pick"},true);
   return __ribberTrigger(synth);
 }
 

@@ -1,5 +1,5 @@
 use ribber::{
-    engine::AudioCommand,
+    engine::{AudioCommand, Control},
     sequencing::{SequenceAction, SequenceTarget},
     worker::{ClockSnapshot, Completion, Worker},
 };
@@ -36,7 +36,7 @@ fn isolated_worker_preserves_globals_and_returns_validated_commands() {
     assert_eq!(first.program.logs[0].1, "ready");
     worker
         .submit(
-            "s.note.seq([0,2,4],1/4);s.note.seq(7,1/8,1,ms(250));".into(),
+            "s.note.seq([0,2,4],1/4);s.note.seq(()=>7,1/8,1,ms(250));s.loudnessV.seq(gen(.5+cycle(1)*.25));".into(),
             ".".into(),
         )
         .unwrap();
@@ -46,6 +46,10 @@ fn isolated_worker_preserves_globals_and_returns_validated_commands() {
     );
     assert!(
         matches!(commands[1], AudioCommand::Sequence { id: 0, schedule,.. } if schedule.number==1 && schedule.delay==0.25)
+    );
+    assert!(matches!(commands[1],AudioCommand::Sequence{pattern,..} if pattern.signal.is_some()));
+    assert!(
+        matches!(commands[2],AudioCommand::Param{control:Control::Pattern(pattern),..} if pattern.signal.is_some() && pattern.note_triggered)
     );
     worker
         .submit("s.stop();s.note[1].start(ms(125));".into(), ".".into())

@@ -17,7 +17,7 @@ use crate::{
     music::{Scale, parse_root},
     patterns,
     sequencing::{Schedule, SequenceAction, SequenceTarget},
-    signals::{self, RawSignal},
+    signals::{self, RawSignal, Signal},
 };
 
 pub struct Program {
@@ -35,12 +35,20 @@ pub enum RawControl {
         value: f64,
     },
     Pattern {
-        values: Vec<f64>,
+        values: Vec<Option<f64>>,
         durations: Vec<f64>,
         #[serde(default)]
         whole_notes: Vec<bool>,
         #[serde(default)]
         schedule: Schedule,
+        #[serde(default)]
+        signal: Option<RawSignal>,
+        #[serde(default)]
+        signals: Vec<RawSignal>,
+        #[serde(default)]
+        signal_indices: Vec<Option<u8>>,
+        #[serde(default)]
+        note_triggered: bool,
     },
     Lfo {
         modulation: Modulation,
@@ -91,6 +99,11 @@ pub enum ScriptCommand {
         id: usize,
         path: PathBuf,
     },
+    SampleSlot {
+        id: usize,
+        index: usize,
+        path: PathBuf,
+    },
     Note {
         id: usize,
         value: i32,
@@ -109,6 +122,8 @@ pub enum ScriptCommand {
         durations: Vec<f64>,
         #[serde(default)]
         schedule: Schedule,
+        #[serde(default)]
+        signals: Vec<RawSignal>,
     },
     Harmony {
         values: Vec<Harmony>,
@@ -130,6 +145,12 @@ pub enum ScriptCommand {
         schedule: Schedule,
         #[serde(default)]
         target: Option<SequenceTarget>,
+        #[serde(default)]
+        signal: Option<RawSignal>,
+        #[serde(default)]
+        signals: Vec<RawSignal>,
+        #[serde(default)]
+        signal_indices: Vec<Option<u8>>,
     },
     SequenceControl {
         target: SequenceTarget,
@@ -247,6 +268,10 @@ impl RawControl {
                 durations,
                 whole_notes,
                 schedule,
+                signal,
+                signals,
+                signal_indices,
+                note_triggered,
             } => {
                 schedule.validate()?;
                 if values.is_empty()
@@ -258,6 +283,12 @@ impl RawControl {
                     return Err("Property patterns must contain 1 to 64 entries".into());
                 }
                 for (index, value) in values.iter().enumerate() {
+                    let Some(value) = value else { continue };
+                    if signal_indices.get(index).is_some_and(Option::is_some)
+                        || (signal.is_some() && signal_indices.is_empty())
+                    {
+                        continue;
+                    }
                     if whole_notes.get(index).copied().unwrap_or(false) {
                         range(
                             *value * 240.0 / 20.0,
@@ -278,6 +309,29 @@ impl RawControl {
                 for value in &durations {
                     range(*value, 1.0 / 1024.0, 16.0, "Property duration")?;
                 }
+                let signal_whole_notes = if signal_indices.is_empty() {
+                    whole_notes.first() == Some(&true)
+                } else {
+                    signal_indices.iter().enumerate().any(|(index, output)| {
+                        output.is_some() && whole_notes.get(index) == Some(&true)
+                    })
+                };
+                let (compiled, compiled_indices) = compile_generators(
+                    signal,
+                    &signals,
+                    &signal_indices,
+                    values.len(),
+                    if signal_whole_notes {
+                        min * if min >= 0.0 { 400.0 } else { 20.0 } / 240.0
+                    } else {
+                        min
+                    },
+                    if signal_whole_notes {
+                        max * if max >= 0.0 { 20.0 } else { 400.0 } / 240.0
+                    } else {
+                        max
+                    },
+                )?;
                 let mut pattern = ValuePattern {
                     values: [0.0; MAX_PATTERN],
                     value_count: values.len(),
@@ -285,14 +339,59 @@ impl RawControl {
                     duration_count: durations.len(),
                     whole_notes: [false; MAX_PATTERN],
                     schedule,
+                    signal: compiled,
+                    signal_indices: compiled_indices,
+                    note_triggered,
+                    rests: [false; MAX_PATTERN],
                 };
-                pattern.values[..values.len()].copy_from_slice(&values);
+                for (index, value) in values.into_iter().enumerate() {
+                    pattern.values[index] = value.unwrap_or(0.0);
+                    pattern.rests[index] = value.is_none();
+                }
                 pattern.durations[..durations.len()].copy_from_slice(&durations);
                 pattern.whole_notes[..whole_notes.len()].copy_from_slice(&whole_notes);
                 Ok(Control::Pattern(pattern))
             }
         }
     }
+}
+
+fn compile_generators(
+    signal: Option<RawSignal>,
+    signals: &[RawSignal],
+    indices: &[Option<u8>],
+    count: usize,
+    min: f64,
+    max: f64,
+) -> Result<(Option<Signal>, [Option<u8>; MAX_PATTERN]), String> {
+    if signal.is_some() && !signals.is_empty() {
+        return Err("Sequence generators require one signal representation".into());
+    }
+    let outputs = if signal.is_some() { 1 } else { signals.len() };
+    let compiled = if let Some(signal) = signal {
+        Some(signal.compile(min, max)?)
+    } else if !signals.is_empty() {
+        Some(RawSignal::compile_many(signals, min, max)?)
+    } else {
+        None
+    };
+    let mut mapping = [None; MAX_PATTERN];
+    if indices.is_empty() && outputs == 1 {
+        mapping[..count].fill(Some(0));
+    } else if !indices.is_empty() {
+        if indices.len() != count {
+            return Err("Generator entries must match the value pattern".into());
+        }
+        for (index, output) in indices.iter().enumerate() {
+            if output.is_some_and(|output| usize::from(output) >= outputs) {
+                return Err("Generator entry is outside the compiled outputs".into());
+            }
+            mapping[index] = *output;
+        }
+    } else if outputs > 0 {
+        return Err("Generated arrays require output entries".into());
+    }
+    Ok((compiled, mapping))
 }
 
 fn sequence(
@@ -335,6 +434,8 @@ fn sequence(
         gates: [true; MAX_PATTERN],
         modulation,
         velocities: [1.0; MAX_PATTERN],
+        signal: None,
+        signal_indices: [None; MAX_PATTERN],
     };
     pattern.notes[..values.len()].copy_from_slice(&values);
     pattern.durations[..durations.len()].copy_from_slice(&durations);
@@ -487,6 +588,26 @@ impl Program {
                         data: load_sample(&path)?,
                     })
                 }
+                ScriptCommand::SampleSlot {
+                    id: slot,
+                    index,
+                    path,
+                } => {
+                    id(slot, MAX_SYNTHS, "Synth")?;
+                    if index >= 8 || path.as_os_str().is_empty() {
+                        return Err("Sample bank requires slots 0 to 7 and local WAV paths".into());
+                    }
+                    let path = if path.is_absolute() {
+                        path
+                    } else {
+                        base_dir.join(path)
+                    };
+                    Some(AudioCommand::SampleSlot {
+                        id: slot,
+                        index,
+                        data: load_sample(&path)?,
+                    })
+                }
                 ScriptCommand::Note { id: slot, value } => {
                     id(slot, MAX_SYNTHS, "Synth")?;
                     range(f64::from(value), -28.0, 28.0, "Scale degree")?;
@@ -524,15 +645,29 @@ impl Program {
                     values,
                     durations: rhythm,
                     schedule,
+                    signals,
                 } => {
                     schedule.validate()?;
                     id(slot, MAX_SYNTHS, "Synth")?;
                     if values.is_empty() || values.len() > MAX_PATTERN {
                         return Err("Chord patterns must contain 1 to 64 chords".into());
                     }
+                    if signals.len() > MAX_VOICES {
+                        return Err("Generated chords require at most eight voices".into());
+                    }
+                    if !signals.is_empty()
+                        && (values.len() != 1 || values[0].len() != signals.len())
+                    {
+                        return Err("Generated chords require one matching chord template".into());
+                    }
+                    let compiled_signals = if signals.is_empty() {
+                        None
+                    } else {
+                        Some(RawSignal::compile_many(&signals, -28.0, 28.0)?)
+                    };
                     let mut chords = [Chord::default(); MAX_PATTERN];
                     for (index, notes) in values.iter().enumerate() {
-                        if notes.is_empty() || notes.len() > MAX_VOICES {
+                        if notes.len() > MAX_VOICES {
                             return Err("Chords require 1 to 8 notes".into());
                         }
                         for note in notes {
@@ -549,6 +684,7 @@ impl Program {
                             count: values.len(),
                             durations: durations(&rhythm)?,
                             duration_count: rhythm.len(),
+                            signals: compiled_signals,
                         },
                     })
                 }
@@ -588,6 +724,9 @@ impl Program {
                     velocities,
                     schedule,
                     target,
+                    signal,
+                    signals,
+                    signal_indices,
                 } => {
                     schedule.validate()?;
                     id(slot, MAX_SYNTHS, "Synth")?;
@@ -601,7 +740,29 @@ impl Program {
                         id: slot,
                         schedule,
                         target,
-                        pattern: sequence(values, durations, gates, modulation, velocities)?,
+                        pattern: {
+                            let mut pattern =
+                                sequence(values, durations, gates, modulation, velocities)?;
+                            let (signal, indices) = compile_generators(
+                                signal,
+                                &signals,
+                                &signal_indices,
+                                pattern.note_count,
+                                if matches!(target, SequenceTarget::Trigger { .. }) {
+                                    0.0
+                                } else {
+                                    -28.0
+                                },
+                                if matches!(target, SequenceTarget::Trigger { .. }) {
+                                    1.0
+                                } else {
+                                    28.0
+                                },
+                            )?;
+                            pattern.signal = signal;
+                            pattern.signal_indices = indices;
+                            pattern
+                        },
                     })
                 }
                 ScriptCommand::Tidal {
@@ -1035,6 +1196,34 @@ mod tests {
             runtime
                 .evaluate("var d=Drums();d.fx.add(Distortion());d.dispose();")
                 .unwrap();
+        }
+    }
+    #[test]
+    fn generated_sequences_reject_unsafe_callbacks_without_changing_regular_functions() {
+        let mut runtime = Runtime::new().unwrap();
+        let program=runtime.evaluate("var a=()=>3,b=function(){return 4;};function c(){return 5;}console.log([a(),b(),c()]);").unwrap();
+        assert_eq!(program.logs[0].1, "[3,4,5]");
+        runtime
+            .evaluate("var count=0;var stateful=()=>++count;")
+            .unwrap();
+        assert!(runtime.evaluate("Synth().note.seq(stateful,1/4);").is_err());
+        assert_eq!(
+            runtime.evaluate("console.log(count);").unwrap().logs[0].1,
+            "0"
+        );
+        for source in [
+            "Synth().note.seq(gen(100),1/4);",
+            "Synth().gain.seq(gen(2),1/4);",
+            "Hat().trigger.seq(gen(-1),1/4);",
+            "Synth({voices:2}).chord.seq(()=>[40,0],1/4);",
+            "Synth().note.seq(x=>x,1/4);",
+            "Synth({voices:8}).chord.seq(()=>[cycle(1)*2,cycle(2)*2,cycle(3)*2,cycle(4)*2,cycle(5)*2,cycle(6)*2,cycle(7)*2,cycle(8)*2],1/4);",
+            "Sampler([]);",
+        ] {
+            assert!(
+                Runtime::new().unwrap().evaluate(source).is_err(),
+                "{source}"
+            );
         }
     }
     #[test]

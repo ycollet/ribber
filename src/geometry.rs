@@ -432,7 +432,7 @@ impl World {
                     }
                     return Ok(());
                 }
-                let entry = (id, parameter, Automation::new(*control, position));
+                let entry = (id, parameter, Automation::new(*control, position)?);
                 if let Some(existing) = self
                     .controls
                     .iter_mut()
@@ -495,7 +495,7 @@ impl World {
         self.seconds = seconds;
         for (id, parameter, clock, sequence) in &mut self.sequences {
             if let Some(value) = sequence.tick(clock, position, seconds, bpm, self.quantize) {
-                let control = Automation::new(Control::Value(value), position);
+                let control = Automation::constant(value);
                 if let Some(entry) = self
                     .controls
                     .iter_mut()

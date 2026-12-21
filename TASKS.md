@@ -153,16 +153,22 @@ See [sequence identities and lifecycle](DOCUMENTATION.md#sequence-identities-and
 
 ### T04: Sample generated patterns and per-note controls
 
-- [ ] Accept `gen(...)`, `sine(...)`, and callable generators as sequence values where upstream permits them.
-- [ ] Support omitted/null timings as note-triggered sampling where required.
-- [ ] Support generated chord arrays and sample-selection values.
-- [ ] Add the upstream `_` rest marker and define rests separately from zero-valued notes.
-- [ ] Define event ordering when note and control sequences fire together.
+- [x] Accept `gen(...)`, `sine(...)`, and callable generators as sequence values where upstream permits them.
+- [x] Support omitted/null timings as note-triggered sampling where required.
+- [x] Support generated chord arrays and sample-selection values.
+- [x] Add the upstream `_` rest marker and define rests separately from zero-valued notes.
+- [x] Define event ordering when note and control sequences fire together.
 
 **Example:** `perc.cutoffV.seq(gen(.5 + cycle(6) * .45))`.
-Ribber currently rejects general signal-valued note and property patterns.
-Its property sequences default to quarter notes instead of following note events.
-**Acceptance:** each note receives the intended sampled controls without running JavaScript inside the audio callback.
+**Completed:** native graphs generate notes, chord arrays, properties, and sample choices without audio-thread JavaScript.
+Pure zero-argument callable generators compile into the same bounded graphs.
+Omitted/null synth-property timings sample once per played note, without advancing on rests.
+Allocated voices retain their sampled loudness, filter controls, envelopes, and selected sample buffers.
+Timed control events run first; simultaneous notes sample controls in registration order.
+Local sample banks support eight WAV files; named catalogs remain T16 work.
+Native note/chord timing defaults and unsupported generator operations remain explicit.
+Compact scalar controls preserve the existing small-audio-stack limit.
+See [generated patterns and per-note controls](DOCUMENTATION.md#generated-patterns-and-per-note-controls) for examples and limits.
 **Evidence:** [arp.js], [polyphony.js], [newintro.js], [picksomesamples.js].
 **Dependencies:** T02, T03, T11.
 
@@ -309,13 +315,13 @@ They do not provide the live array-linked behavior in these tutorials.
 ### T14: Expose polyphonic voices and per-note controls
 
 - [ ] Add `maxVoices`, `.voices`, `.spread()`, and per-voice pan/control updates.
-- [ ] Add `loudnessV`, `cutoffV`, and `QV` with actual per-note behavior.
+- [x] Add `loudnessV`, `cutoffV`, and `QV` with actual per-note behavior.
 - [ ] Distinguish bus controls from individual voice controls and their time units.
 - [ ] Review capacity limits for examples requesting more than eight voices.
 
 **Example:** `perc.voices.forEach((voice, i) => voice.pan = i * .25)`.
 Basic bounded polyphony and chord sequencing already work.
-`loudnessV` currently aliases the instrument's gain.
+T04 now captures `loudnessV`, `cutoffV`, and `QV` separately for each new voice.
 **Acceptance:** per-note changes affect allocated voices without changing unrelated active notes.
 **Evidence:** [polyphony.js], [intro.js], [temporalrecursion.js].
 **Dependencies:** T02-T06, T08.
