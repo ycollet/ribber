@@ -375,8 +375,8 @@ Object.defineProperty(Theory,"degree",{
 function __ribberConnect(source,effect,destination=Out,gain=1) {
   source.__check();
   if (!destination || (destination!==Out &&
-      (typeof destination.__alive!=="function" || !destination.__alive()))) {
-    throw new TypeError("connect expects a live effect bus or Out");
+      (!Number.isInteger(destination.__effect) || typeof destination.__alive!=="function" || !destination.__alive()))) {
+    throw new TypeError("connect expects a live bus, effect, or Out");
   }
   gain=__ribberNumber(gain,"connection gain",0,1);
   const reaches=(bus,target,seen)=>{
@@ -407,35 +407,110 @@ function __ribberDisconnect(source,effect) {
   __ribberCommands.push({op:"disconnect",id:effect ? source.__effect : source.__id,effect});
   return source;
 }
-function __ribberFx(owners) {
+function __ribberSources() {
+  return [...__ribberSynths,...__ribberEffects].filter(source=>source!==null);
+}
+function __ribberCheckCommands(count) {
+  if(__ribberCommands.length+count>64)throw new RangeError("At most 64 commands per evaluation");
+}
+function __ribberReleaseFxOwners(owners) {
+  for(const effect of __ribberEffects) {
+    if(!effect)continue;
+    effect.__fxOwners=effect.__fxOwners.filter(owner=>!owners.includes(owner));
+    for(let index=effect.__fxCollections.length-1;index>=0;index--) {
+      if(!effect.__fxCollections[index].__alive())effect.__fxCollections.splice(index,1);
+    }
+  }
+  let orphan;
+  while((orphan=__ribberEffects.find(effect=>effect && effect.__attachedFx &&
+      !effect.__fxOwners.length && !__ribberSources().some(source=>
+        source.__routes.some(route=>route.destination===effect)))))orphan.dispose();
+}
+function __ribberFx(owners,owner) {
   const collection=[];
-  collection.add=function(effect) {
-    if (!effect || typeof effect.__alive!=="function" || !effect.__alive()) {
-      throw new TypeError("fx.add expects a live effect");
+  Object.defineProperty(collection,"__alive",{value:()=>owners.some(source=>source.__alive())});
+  collection.add=function(...effects) {
+    owners.forEach(source=>source.__check());
+    if(!effects.length)throw new TypeError("fx.add expects at least one live effect");
+    const seen=new Set(this);
+    for(const effect of effects) {
+      if(!effect || !__ribberEffects.includes(effect) || !effect.__alive() || effect.__kind==="bus")
+        throw new TypeError("fx.add expects live effects, not buses");
+      if(seen.has(effect))throw new RangeError("This effect is already in the chain");
+      seen.add(effect);
     }
-    if (this.includes(effect)) throw new RangeError("This effect is already in the chain");
-    const endpoints=this.length ? [this[this.length-1]] : owners;
-    for (const endpoint of endpoints) endpoint.__check();
-    const routes=endpoints[0].__routes.slice();
-    if (endpoints.some(endpoint=>endpoint.__routes.length!==routes.length ||
-        endpoint.__routes.some((route,index)=>route.destination!==routes[index].destination || route.gain!==routes[index].gain))) {
-      throw new RangeError("Shared effects require matching source routes");
+    const states=new Map(__ribberSources().map(source=>[source,{
+      routes:source.__routes.map(route=>({...route})),connected:source.__connected
+    }]));
+    const plan=[];
+    const sameRoutes=(left,right)=>left.length===right.length &&
+      left.every(route=>right.some(other=>route.destination===other.destination && route.gain===other.gain));
+    const externalInput=(target,allowed)=>[...states].some(([source,state])=>
+      !allowed.includes(source) && state.routes.some(route=>route.destination===target));
+    const reaches=(source,target,visited=new Set())=>{
+      if(source===Out)return false;
+      if(source===target)return true;
+      if(visited.has(source))return false;
+      visited.add(source);
+      return states.get(source).routes.some(route=>reaches(route.destination,target,visited));
+    };
+    const disconnect=source=>{
+      states.set(source,{routes:[],connected:true});plan.push({source,disconnect:true});
+    };
+    const connect=(source,destination,gain)=>{
+      if(source.__effect!==undefined && reaches(destination,source))
+        throw new RangeError("Effect routes must not contain cycles");
+      const state=states.get(source);
+      if(!state.connected){state.routes=[];state.connected=true;}
+      const previous=state.routes.find(route=>route.destination===destination);
+      if(previous)previous.gain=gain;
+      else state.routes.push({destination,gain});
+      plan.push({source,destination,gain});
+    };
+    let endpoints=this.length ? [this[this.length-1]] : owners;
+    for(const effect of effects) {
+      const routes=states.get(endpoints[0]).routes.slice();
+      if(endpoints.some(endpoint=>!sameRoutes(states.get(endpoint).routes,routes)))
+        throw new RangeError("Shared effects require matching source routes");
+      const attached=endpoints.every(endpoint=>states.get(endpoint).routes.some(route=>route.destination===effect));
+      if(!attached) {
+        if(endpoints.some(endpoint=>endpoint.__kind!=="bus" && endpoint.__fxOwners &&
+            (endpoint.__fxOwners.some(other=>!owners.includes(other)) ||
+             externalInput(endpoint,[...owners,...this,...effects]))))
+          throw new RangeError("Cannot reroute a shared effect chain");
+        if(endpoints.some(endpoint=>states.get(endpoint).connected)) {
+          if(!sameRoutes(states.get(effect).routes,routes) &&
+              (effect.__fxOwners.some(other=>!owners.includes(other)) || externalInput(effect,endpoints)))
+            throw new RangeError("Cannot change another owner's effect routes");
+          disconnect(effect);
+          routes.forEach(route=>connect(effect,route.destination,route.gain));
+        }
+        endpoints.forEach(endpoint=>{disconnect(endpoint);connect(endpoint,effect,1);});
+      }
+      endpoints=[effect];
     }
-    if (endpoints.some(endpoint=>endpoint.__connected)) {
-      effect.disconnect();
-      for (const route of routes) effect.connect(route.destination,route.gain);
+    __ribberCheckCommands(plan.length);
+    for(const step of plan) {
+      const effect=step.source.__effect!==undefined;
+      if(step.disconnect)__ribberDisconnect(step.source,effect);
+      else __ribberConnect(step.source,effect,step.destination,step.gain);
     }
-    for (const endpoint of endpoints) {
-      if (endpoint.__effect!==undefined) endpoint.disconnect();
-      else __ribberDisconnect(endpoint,false);
-      endpoint.connect(effect);
+    for(const effect of effects) {
+      this.push(effect);effect.__attachedFx=true;effect.__fxCollections.push(this);
+      owners.forEach(source=>{
+        if(!effect.__fxOwners.includes(source))effect.__fxOwners.push(source);
+      });
     }
-    this.push(effect);
-    for (const owner of owners) {
-      if (!effect.__fxOwners.includes(owner)) effect.__fxOwners.push(owner);
-    }
-    return this;
+    return owner;
   };
+  Object.defineProperty(collection,"__predecessors",{value:effect=>{
+    const index=collection.indexOf(effect);
+    return index<0 ? [] : index ? [collection[index-1]] : owners;
+  }});
+  Object.defineProperty(collection,"__retire",{value:effect=>{
+    const index=collection.indexOf(effect);
+    if(index>=0)collection.splice(index,1);
+  }});
   return collection;
 }
 
@@ -576,7 +651,7 @@ function __ribberSynth(preset={},options,convertTime=true) {
   };
   chord.seq.stop=()=>{check();__ribberStopSequences({kind:"chord",id});return synth;};
   const synth={
-    __id:id,
+    __id:id,__alive:()=>alive,
     note,
     chord,
     __check:check,__routes:[{destination:Out,gain:1}],__connected:false,
@@ -584,6 +659,12 @@ function __ribberSynth(preset={},options,convertTime=true) {
       check();
       if (synth.fx && synth.fx.length) synth.fx[synth.fx.length-1].connect(destination,gain);
       else __ribberConnect(synth,false,destination,gain);
+      return synth;
+    },
+    disconnect(...extra) {
+      check();if(extra.length)throw new TypeError("disconnect expects no arguments");
+      if(synth.fx.length)synth.fx[synth.fx.length-1].disconnect();
+      else __ribberDisconnect(synth,false);
       return synth;
     },
     stop(...extra) {
@@ -595,11 +676,7 @@ function __ribberSynth(preset={},options,convertTime=true) {
       check(); alive=false; __ribberSynths[id]=null;
       __ribberRetireSequences(target=>__ribberMatchesSequence({kind:"synth",id},target));
       __ribberCommands.push({op:"dispose",id});
-      for (const effect of __ribberEffects.slice()) {
-        if (!effect || !effect.__fxOwners.includes(synth)) continue;
-        effect.__fxOwners=effect.__fxOwners.filter(owner=>owner!==synth);
-        if (!effect.__fxOwners.length) effect.dispose();
-      }
+      __ribberReleaseFxOwners([synth]);
       return synth;
     },
     __retire() { alive=false; },
@@ -621,7 +698,7 @@ function __ribberSynth(preset={},options,convertTime=true) {
     check();__ribberCommands.push({op:"param",id,effect:false,parameter,control});
   },false,{kind:"param",id,effect:false,parameter});
   __ribberSynths[id]=synth;
-  synth.fx=__ribberFx([synth]);
+  synth.fx=__ribberFx([synth],synth);
   if (preset==="rhodes") synth.fx.add(Delay({time:ms(120),feedback:0.25,mix:0.18}));
   return synth;
 }
@@ -669,6 +746,8 @@ function Drums(options={}) {
   __ribberObject(options,"Drums");
   const voices=[Kick(options),Snare(options),Hat(options)];
   const drums={
+    __voices:voices,__alive:()=>voices.every(voice=>voice.__alive()),
+    __check:()=>voices.forEach(voice=>voice.__check()),
     kick:voices[0],snare:voices[1],hat:voices[2],
     tidal(pattern,duration=1) {
       if (typeof pattern!=="string") throw new TypeError("Drums.tidal expects a pattern string");
@@ -682,12 +761,19 @@ function Drums(options={}) {
     stop(){voices.forEach(voice=>voice.stop());return drums;},
     dispose(){voices.forEach(voice=>voice.dispose());return drums;},
     connect(destination=Out,gain=1){
+      drums.__check();
       if (drums.fx.length) drums.fx[drums.fx.length-1].connect(destination,gain);
       else voices.forEach(voice=>voice.connect(destination,gain));
       return drums;
+    },
+    disconnect(...extra){
+      drums.__check();if(extra.length)throw new TypeError("disconnect expects no arguments");
+      if(drums.fx.length)drums.fx[drums.fx.length-1].disconnect();
+      else voices.forEach(voice=>voice.disconnect());
+      return drums;
     }
   };
-  drums.fx=__ribberFx(voices);
+  drums.fx=__ribberFx(voices,drums);
   return drums;
 }
 function Sampler(path,options={}) {
@@ -715,29 +801,87 @@ function __ribberEffect(kind,options={}) {
     else throw new RangeError("Unsupported effect preset");
   }
   __ribberObject(options,kind);
+  const {input,inputs,...parameters}=options;
+  if(Object.prototype.hasOwnProperty.call(parameters,"kind"))
+    throw new TypeError("Effect kind comes from its constructor");
+  if(inputs!==undefined && kind!=="bus")throw new TypeError("Use input for a single effect source");
+  if(input!==undefined && inputs!==undefined)throw new TypeError("Use either input or inputs");
+  const sources=inputs===undefined ? input==null ? [] : [input] : inputs;
+  if(!Array.isArray(sources) || sources.length>16)throw new TypeError("Bus inputs require at most 16 sources");
+  for(const source of sources) {
+    const registered=__ribberSources().includes(source) ||
+      source && Array.isArray(source.__voices) && source.__voices.length===3 &&
+      source.__voices.every(voice=>__ribberSynths.includes(voice));
+    if(!registered || typeof source.connect!=="function" || typeof source.__alive!=="function" || !source.__alive())
+      throw new TypeError("input expects a live instrument, kit, bus, or effect");
+  }
   const id=__ribberEffects.findIndex(value=>value===null);
-  if (id<0) throw new RangeError("At most 8 active effect buses");
+  if (id<0) throw new RangeError("At most 8 active buses and effects");
   const driven=kind==="distortion" && Object.prototype.hasOwnProperty.call(options,"pregain");
-  const config=Object.assign({kind,time:0.25,feedback:0.35,mix:driven ? 1 : 0.5,cutoff:1200,drive:driven ? 1 : 2,pregain:1,postgain:1},options);
+  const config=Object.assign({kind,time:0.25,feedback:0.35,mix:driven ? 1 : 0.5,cutoff:1200,drive:driven ? 1 : 2,pregain:1,postgain:1},parameters);
   if(kind==="delay" && Object.prototype.hasOwnProperty.call(options,"time")) {
     config.time=__ribberSeconds(options.time,"delay time",1/384000,2);
   }
   let alive=true;
   const check=()=>{if(!alive)throw new Error("This effect was disposed");};
   const effect={
-    __effect:id,__alive:()=>alive,__retire:()=>{alive=false;},__check:check,
+    __effect:id,__kind:kind,__attachedFx:false,__alive:()=>alive,__retire:()=>{alive=false;},__check:check,
     __routes:[{destination:Out,gain:1}],__connected:false,
     bus(){check();return effect;},
     connect(destination=Out,gain=1){
-      return __ribberConnect(effect,true,destination,gain);
+      check();
+      if(effect.fx && effect.fx.length)effect.fx[effect.fx.length-1].connect(destination,gain);
+      else __ribberConnect(effect,true,destination,gain);
+      return effect;
     },
-    disconnect(){return __ribberDisconnect(effect,true);},
+    disconnect(...extra){
+      check();if(extra.length)throw new TypeError("disconnect expects no arguments");
+      if(effect.fx && effect.fx.length)effect.fx[effect.fx.length-1].disconnect();
+      else __ribberDisconnect(effect,true);
+      return effect;
+    },
     stop(...extra){
       check();if(extra.length)throw new TypeError("Effect stop expects no arguments");
       __ribberStopSequences({kind:"effect",id});return effect;
     },
     dispose(){
-      check();alive=false;__ribberEffects[id]=null;
+      check();
+      const repairs=new Map();
+      for(const collection of effect.__fxCollections) {
+        for(const source of collection.__predecessors(effect)) {
+          if(!source.__alive() || repairs.has(source))continue;
+          const incoming=source.__routes.find(route=>route.destination===effect);
+          if(!incoming)continue;
+          const routes=source.__routes.filter(route=>route.destination!==effect);
+          for(const route of effect.__routes) {
+            if(!routes.some(other=>other.destination===route.destination))
+              routes.push({destination:route.destination,gain:incoming.gain*route.gain});
+          }
+          if(!routes.length)routes.push({destination:Out,gain:1});
+          repairs.set(source,routes);
+        }
+      }
+      const retiring=new Set([effect]),sources=__ribberSources();
+      let changed=true;
+      while(changed) {
+        changed=false;
+        for(const candidate of __ribberEffects) {
+          if(candidate && !retiring.has(candidate) && candidate.__attachedFx &&
+              candidate.__fxOwners.every(owner=>retiring.has(owner)) &&
+              !sources.some(source=>!retiring.has(source) &&
+                (repairs.get(source) || source.__routes).some(route=>route.destination===candidate))) {
+            retiring.add(candidate);changed=true;
+          }
+        }
+      }
+      __ribberCheckCommands(retiring.size+[...repairs.values()].reduce((count,routes)=>count+1+routes.length,0));
+      for(const [source,routes] of repairs) {
+        const isEffect=source.__effect!==undefined;
+        __ribberDisconnect(source,isEffect);
+        routes.forEach(route=>__ribberConnect(source,isEffect,route.destination,route.gain));
+      }
+      for(const collection of effect.__fxCollections)collection.__retire(effect);
+      alive=false;__ribberEffects[id]=null;
       __ribberRetireSequences(target=>__ribberMatchesSequence({kind:"effect",id},target));
       for (const source of [...__ribberSynths,...__ribberEffects]) {
         if (!source) continue;
@@ -747,11 +891,15 @@ function __ribberEffect(kind,options={}) {
           source.__routes=[{destination:Out,gain:1}];source.__connected=false;
         }
       }
-      __ribberCommands.push({op:"effectstop",id});return effect;
+      __ribberCommands.push({op:"effectstop",id});
+      __ribberReleaseFxOwners([effect]);
+      return effect;
     }
   };
   Object.defineProperty(effect,"__fxOwners",{value:[],writable:true});
-  const properties=[["mix",0,1]];
+  Object.defineProperty(effect,"__fxCollections",{value:[]});
+  const properties=kind==="bus" ? [["gain",0,1],["pan",-1,1]] : [["mix",0,1]];
+  if(kind==="bus"){config.gain=parameters.gain===undefined?1:parameters.gain;config.pan=parameters.pan===undefined?0:parameters.pan;}
   if(kind==="delay") properties.push(["time",1/384000,2]);
   if(kind==="filter")properties.push(["cutoff",20,20000]);
   if(kind==="delay"||kind==="reverb")properties.push(["feedback",0,0.95]);
@@ -762,12 +910,57 @@ function __ribberEffect(kind,options={}) {
   }
   __ribberEffects[id]=effect;
   __ribberCommands.push({op:"effect",id,config});
+  if(kind==="bus")effect.fx=__ribberFx([effect],effect);
+  sources.forEach(source=>source.connect(effect));
   return effect;
 }
 function Delay(options={}) {return __ribberEffect("delay",options);}
 function Reverb(options={}) {return __ribberEffect("reverb",options);}
 function Filter(options={}) {return __ribberEffect("filter",options);}
 function Distortion(options={}) {return __ribberEffect("distortion",options);}
+function Bus2(preset={},options,...extra) {
+  if(extra.length)throw new TypeError("Bus2 expects options or a preset and options");
+  let name=null;
+  if(typeof preset==="string"){name=preset;options=options===undefined?{}:options;}
+  else {
+    if(options!==undefined)throw new TypeError("Second options argument requires a bus preset");
+    options=preset;
+  }
+  __ribberObject(options,"Bus2");
+  for(const key of Object.keys(options)) {
+    if(!["gain","pan","input","inputs"].includes(key))throw new RangeError("Unsupported Bus2 option: "+key);
+  }
+  if(options.gain!==undefined)__ribberNumber(options.gain,"bus gain",0,1);
+  if(options.pan!==undefined)__ribberNumber(options.pan,"bus pan",-1,1);
+  const delay=name && /^(delay|echoverb)\.(1\/[35689])(\.fb)?$/.exec(name);
+  if(name!==null && name!=="spaceverb" && (!delay ||
+      delay[1]==="echoverb" && !["1/3","1/6"].includes(delay[2]) ||
+      delay[1]==="echoverb" && delay[3] ||
+      delay[3] && !["1/3","1/6"].includes(delay[2])))
+    throw new RangeError("Unsupported bus preset: "+name);
+  const reverb=name==="spaceverb" || delay && delay[1]==="echoverb";
+  const slots=1+(delay?1:0)+(reverb?1:0);
+  if(__ribberEffects.filter(effect=>effect===null).length<slots)
+    throw new RangeError("At most 8 active buses and effects");
+  if(delay) {
+    const [numerator,denominator]=delay[2].split("/").map(Number);
+    __ribberSeconds(numerator/denominator,"delay time",1/384000,2);
+  }
+  const bus=__ribberEffect("bus",options);
+  if(delay) {
+    const [numerator,denominator]=delay[2].split("/").map(Number);
+    bus.fx.delay=Delay({time:numerator/denominator,feedback:delay[3] ? .825 : .35,
+      mix:delay[1]==="echoverb" || delay[2]==="1/6" && !delay[3] ? .5 : 1});
+    bus.fx.add(bus.fx.delay);
+    if(delay[3])bus.delay=bus.fx.delay;
+    for(const property of ["feedback","time"])
+      Object.defineProperty(bus,property,{get:()=>bus.fx.delay[property],set:value=>{bus.fx.delay[property]=value;}});
+  }
+  if(reverb) {
+    bus.fx.verb=Reverb("space");bus.fx.reverb=bus.fx.verb;bus.fx.add(bus.fx.verb);
+  }
+  return bus;
+}
 
 function Material(name="plastic",color) {
   const colors={red:[1,0.2,0.15],blue:[0.2,0.4,1],green:[0.2,0.8,0.3],white:[0.9,0.9,0.9],gold:[1,0.7,0.2]};

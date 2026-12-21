@@ -856,6 +856,8 @@ impl Program {
                 }
                 ScriptCommand::Effect { id: slot, config } => {
                     id(slot, MAX_EFFECTS, "Effect")?;
+                    range(config.gain, 0.0, 1.0, "Bus gain")?;
+                    range(config.pan, -1.0, 1.0, "Bus pan")?;
                     range(config.time, 1.0 / 384_000.0, 2.0, "Delay seconds")?;
                     range(config.feedback, 0.0, 0.95, "Feedback")?;
                     range(config.mix, 0.0, 1.0, "Effect mix")?;
@@ -1197,6 +1199,183 @@ mod tests {
                 .evaluate("var d=Drums();d.fx.add(Distortion());d.dispose();")
                 .unwrap();
         }
+    }
+    #[test]
+    fn variadic_effect_chains_return_their_owners_and_reject_invalid_plans_atomically() {
+        let mut runtime = Runtime::new().unwrap();
+        let program = runtime
+            .evaluate(
+                "var s=Synth(),d=Drums(),bus=Bus2();console.log([\
+             s.fx.add(Delay(),Reverb())===s,d.fx.add(Filter())===d,\
+             bus.fx.add(Distortion())===bus]);",
+            )
+            .unwrap();
+        assert_eq!(program.logs[0].1, "[true,true,true]");
+        let mut runtime = Runtime::new().unwrap();
+        runtime
+            .evaluate("var s=Synth(),a=Delay(),b=Reverb(),c=Filter();s.fx.add(a);b.connect(a);")
+            .unwrap();
+        for source in [
+            "s.fx.add();",
+            "s.fx.add(c,null);",
+            "s.fx.add(c,c);",
+            "s.fx.add(c,b);",
+            "s.fx.add(Bus2());",
+            "s.connect(Synth());",
+        ] {
+            assert!(runtime.evaluate(source).is_err(), "{source}");
+            assert_eq!(
+                runtime
+                    .evaluate(
+                        "console.log([s.fx.length,s.fx[0]===a,a.__routes[0].destination===Out]);"
+                    )
+                    .unwrap()
+                    .logs[0]
+                    .1,
+                "[1,true,true]"
+            );
+        }
+        runtime
+            .evaluate("a.dispose();s.fx.add(c).note(0);")
+            .unwrap();
+        assert_eq!(
+            runtime.evaluate("console.log(s.fx.length);").unwrap().logs[0].1,
+            "1"
+        );
+        let mut runtime = Runtime::new().unwrap();
+        runtime
+            .evaluate("var s=Synth(),b=Synth(),a=Delay(),c=Filter();s.fx.add(a);b.connect(a);")
+            .unwrap();
+        assert!(runtime.evaluate("s.fx.add(c);").is_err());
+        assert_eq!(
+            runtime
+                .evaluate("console.log(a.__routes[0].destination===Out);")
+                .unwrap()
+                .logs[0]
+                .1,
+            "true"
+        );
+        let mut runtime = Runtime::new().unwrap();
+        runtime.evaluate("var s=Synth(),a=Delay();").unwrap();
+        assert!(
+            runtime
+                .evaluate("for(var i=0;i<63;i++)Clock.bpm=120;s.fx.add(a);")
+                .is_err()
+        );
+        assert_eq!(
+            runtime.evaluate("console.log(s.fx.length);").unwrap().logs[0].1,
+            "0"
+        );
+        let mut runtime = Runtime::new().unwrap();
+        runtime.evaluate("var fx=Delay(),owners=[];for(var i=0;i<16;i++){var s=Synth();owners.push(s);s.fx.add(fx);}").unwrap();
+        assert!(
+            runtime
+                .evaluate("for(var i=0;i<32;i++)Clock.bpm=120;fx.dispose();")
+                .is_err()
+        );
+        assert_eq!(
+            runtime
+                .evaluate("console.log(fx.__alive() && owners.every(s=>s.fx.length===1));")
+                .unwrap()
+                .logs[0]
+                .1,
+            "true"
+        );
+        runtime.evaluate("fx.dispose();").unwrap();
+    }
+    #[test]
+    fn bus_presets_input_routing_and_shared_effect_cleanup_preserve_live_sources() {
+        for preset in [
+            "spaceverb",
+            "echoverb.1/3",
+            "echoverb.1/6",
+            "delay.1/3",
+            "delay.1/6",
+            "delay.1/3.fb",
+            "delay.1/6.fb",
+            "delay.1/5",
+            "delay.1/8",
+            "delay.1/9",
+        ] {
+            let mut runtime = Runtime::new().unwrap();
+            for _ in 0..10 {
+                runtime
+                    .evaluate(&format!("var bus=Bus2('{preset}');bus.dispose();"))
+                    .unwrap();
+            }
+        }
+        let mut runtime = Runtime::new().unwrap();
+        runtime
+            .evaluate(
+                "var a=Synth(),b=Synth(),second=Delay(),first=Filter();\
+             a.fx.add(first,second);b.fx.add(first,second);a.dispose();\
+             first.mix=.5;second.mix=.5;b.note(0);",
+            )
+            .unwrap();
+        runtime.evaluate("b.dispose();").unwrap();
+        assert!(runtime.evaluate("first.mix=.5;").is_err());
+        assert!(runtime.evaluate("second.mix=.5;").is_err());
+        runtime
+            .evaluate(
+                "var a=Synth(),b=Synth(),fx=Distortion();a.fx.add(fx);b.connect(fx);\
+             a.dispose();fx.mix=.5;b.note(0);",
+            )
+            .unwrap();
+        runtime.evaluate("b.dispose();").unwrap();
+        assert!(runtime.evaluate("fx.mix=.5;").is_err());
+        runtime.evaluate("var s=Synth();var effect=Reverb({input:s});var kit=Drums();var bus=Bus2({inputs:[effect,kit]});").unwrap();
+        let program = runtime
+            .evaluate("bus.fx.add(Delay(),Filter());kit.disconnect().connect(bus);bus.dispose();")
+            .unwrap();
+        assert!(
+            program
+                .audio
+                .iter()
+                .filter(|command| matches!(command, AudioCommand::EffectStop { .. }))
+                .count()
+                >= 3
+        );
+    }
+    #[test]
+    fn buses_reject_unknown_presets_invalid_inputs_and_cycles() {
+        for source in [
+            "Bus2('missing');",
+            "Delay({kind:'bus'});",
+            "Bus2('echoverb.1/3.fb');",
+            "Bus2('delay.1/5.fb');",
+            "Bus2({gain:2});",
+            "Bus2({pan:2});",
+            "Bus2({unknown:1});",
+            "Bus2({},{});",
+            "Bus2({inputs:1});",
+            "Reverb({input:{}});",
+            "Reverb({input:Out});",
+            "Reverb({inputs:[Synth()]});",
+            "Bus2({input:Synth(),inputs:[]});",
+            "var s=Synth();s.dispose();Reverb({input:s});",
+            "var a=Bus2(),b=Bus2();a.connect(b);b.connect(a);",
+            "var a=Bus2().fx.add(Delay());a.connect(a);",
+        ] {
+            assert!(
+                Runtime::new().unwrap().evaluate(source).is_err(),
+                "{source}"
+            );
+        }
+        let mut runtime = Runtime::new().unwrap();
+        runtime
+            .evaluate(
+                "var s=Synth();var b=Bus2('delay.1/3');s.connect(b);var seq=b.gain.seq(.5,1/4);",
+            )
+            .unwrap();
+        runtime.evaluate("Gibber.clear();").unwrap();
+        assert!(runtime.evaluate("b.connect();").is_err());
+        assert!(runtime.evaluate("b.gain[0].start();").is_err());
+        let mut runtime = Runtime::new().unwrap();
+        runtime
+            .evaluate("for(var index=0;index<7;index++)Bus2();")
+            .unwrap();
+        assert!(runtime.evaluate("Bus2('spaceverb');").is_err());
+        runtime.evaluate("Bus2();").unwrap();
     }
     #[test]
     fn generated_sequences_reject_unsafe_callbacks_without_changing_regular_functions() {

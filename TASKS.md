@@ -174,14 +174,22 @@ See [generated patterns and per-note controls](DOCUMENTATION.md#generated-patter
 
 ### T05: Finish effect chains and general buses
 
-- [ ] Support variadic `.fx.add(effect1, effect2)` and return the owning instrument for chaining.
-- [ ] Add `Bus2`, bus gain/pan, bus presets, and bus effect collections.
-- [ ] Support effect constructor `input` and instrument/kit `.disconnect()`.
-- [ ] Preserve multiple sends, shared ownership, route validation, and cleanup.
+- [x] Support variadic `.fx.add(effect1, effect2)` and return the owning instrument for chaining.
+- [x] Add `Bus2`, bus gain/pan, bus presets, and bus effect collections.
+- [x] Support effect constructor `input` and instrument/kit `.disconnect()`.
+- [x] Preserve multiple sends, shared ownership, route validation, and cleanup.
 
 **Example:** `Synth().fx.add(Delay(), Reverb()).note(0)`.
-Ribber currently accepts one effect and returns the collection.
-Existing effect buses do not replace general instrument buses.
+**Completed:** variadic insertions validate their entire routing plan before changing the graph.
+Collections return their owning synth, kit, or stereo bus.
+General buses support native gain/pan automation and the pinned delay/reverb preset names.
+Constructor inputs and disconnection work through existing effect chains.
+Shared effects survive other owners and manual input connections.
+Disposal reclaims unshared chains while preserving other sends and surviving effects.
+General buses and effects share eight native slots.
+Bus pan retains Ribber's existing convention; T06 covers upstream pan compatibility.
+Reverb presets use documented native approximations; T10 retains the remaining effect controls.
+See [effect chains and stereo buses](DOCUMENTATION.md#effect-chains-and-stereo-buses) for examples and limits.
 **Acceptance:** chained calls retain their owner and every supplied effect reaches the native graph.
 **Evidence:** [effects.js], lines 25-107; [monosynth.js]; [polyphony.js].
 **Dependencies:** T03, T06.

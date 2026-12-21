@@ -122,7 +122,8 @@ For example, `melody.pan = lfo(0.2, 0.8, 0)` moves the sound between channels.
 | Controls | Mutable/sequenced/modulated `gain`, `pan`, `frequency`, `attack`, `decay`, `release`, `glide`, `cutoff`, `Q`, `saturation`; `loudness` and `loudnessV` alias gain |
 | Drums | `Kick()`, `Snare()`, `Hat()`; `.trigger(value)` and `.trigger.seq(values, durations)`; `Drums().tidal(text)` |
 | Samples | `Sampler("local.wav", options)`, with the same trigger interface |
-| Effects | `Delay`, `Reverb`, `Filter`, `Distortion`; `.bus()`, multiple `.connect(bus, gain)` sends, `.fx.add(effect)` |
+| Effects | `Delay`, `Reverb`, `Filter`, `Distortion`; `.bus()`, multiple sends, variadic `.fx.add(effect1, effect2)` |
+| Stereo buses | `Bus2(options)`, named presets, `gain`, `pan`, and effect collections |
 | Effect controls | `mix`; filter `cutoff`; delay/reverb `feedback`; delay `time`; `.seq`, modulation, and `.fade` |
 | Theory | `Theory.root`: note name or MIDI root; `Theory.mode`: minor, major, dorian, pentatonic, chromatic, aeolian, ionian; `Theory.degree.seq(values, durations)` |
 | Pattern tools | `Pattern(values).reverse().rotate(n).transpose(n).shuffle()`, `Euclid(pulses, steps, rotation)` |
@@ -162,14 +163,76 @@ For example, index `2` selects the first sound in a two-entry bank.
 Each voice retains its selected buffer until the next note replaces it.
 Named upstream sample catalogs remain separate work.
 
+### Effect chains and stereo buses
+
 Effects are simple native implementations, not upstream equivalents.
-Synths and effects can send to multiple destinations.
+Instruments, buses, and effects can send to multiple destinations.
 The first explicit connection replaces the default direct output.
 Connecting the same destination again updates its gain.
-Effect chains can connect to any live effect or `Out`, regardless of creation order.
+Effect chains can connect to any live bus, effect, or `Out`, regardless of creation order.
 Ribber rejects feedback routing cycles.
 For example, `pad.connect(echo, .25).connect(verb, .125)` sends to two buses.
 Use `pad.fx.add(Distortion({pregain: 2, postgain: .5}))` to insert an effect before its output routes.
+
+Variadic `.fx.add` returns the owning instrument, kit, or bus.
+It checks the complete insertion before changing routes.
+For example, `Synth().fx.add(Delay(), Reverb()).note(0)` inserts both effects in order.
+
+`Bus2` mixes stereo inputs and supports sequenced, modulated, and faded gain and pan.
+Bus pan ranges from `-1` (left) to `1` (right), matching Ribber's existing convention.
+Center pan multiplies each channel by `1 / sqrt(2)`.
+Panning attenuates stereo channels instead of moving sound between them.
+For example, `Bus2({gain: .5, pan: -1})` outputs only its left channel at half gain.
+Upstream's `0` to `1` pan convention remains separate compatibility work.
+
+```javascript
+var group = Bus2({gain: .5}).fx.add(Filter({cutoff: 1200}));
+var drums = Drums().disconnect().connect(group);
+var bass = Monosynth().disconnect().connect(group);
+drums.tidal("kd sd");
+bass.note.seq([0, 7], 1/4);
+group.gain.fade(0, .5, 2);
+```
+
+Effect constructor `input` routes a live instrument, kit, bus, or effect into the new effect.
+For example, `var s = Synth(); Reverb({input: s}); s.note(0)` uses manual effect routing.
+`Bus2` also accepts an `inputs` array.
+For example, `Bus2({inputs: [Synth(), Drums()]})` groups two sources.
+Input routing uses the source's final effect when it already has a chain.
+
+Bus presets create native effect chains:
+
+- `spaceverb` adds reverb. For example, `Bus2("spaceverb").fx.verb.feedback = .8`.
+- `echoverb.1/3` and `echoverb.1/6` add delay and reverb. For example, `Bus2("echoverb.1/3")`.
+- Delay presets use `1/3`, `1/5`, `1/6`, `1/8`, or `1/9`. For example, `Bus2("delay.1/8")`.
+- Delay presets `delay.1/3.fb` and `delay.1/6.fb` use stronger feedback. For example, `Bus2("delay.1/3.fb").delay`.
+
+Delay presets expose `time`, `feedback`, and `fx.delay`.
+For example, `Bus2("delay.1/3").feedback.seq([.2, .4], 1/2)` sequences delay feedback.
+Reverb presets expose `fx.verb` and `fx.reverb`.
+Their native reverb approximates upstream presets; it does not implement upstream `roomSize` or `dry` controls.
+The native `echoverb.1/6` preset constructs both intended effects despite the pinned upstream preset's missing alias.
+
+`.disconnect()` removes all output sends, including the final output of an effect chain.
+For example, `bass.disconnect().connect(group)` moves the instrument's output into a group.
+Disposing an inserted effect reconnects its preceding sources to surviving output routes.
+For example, `bass.fx[0].dispose()` removes the first effect without discarding later effects.
+Disposing a bus retires its unshared effects and removes incoming sends.
+Sources without remaining sends fall back to `Out`.
+For example, `group.dispose()` releases the group while preserving independently shared effects.
+
+Shared effects survive while other owners or connected sources still use them.
+Independent collections cannot reroute shared chains.
+Build a chain before sharing it:
+
+```javascript
+var first = Delay(), second = Reverb();
+var a = Synth(), b = Synth();
+a.fx.add(first, second);
+b.fx.add(first, second);
+a.dispose();
+b.note(0);
+```
 
 `synth.stop()` stops its sequences and pending notes, but preserves the instrument, routes, and finishing voices.
 For example, `synth.stop(); synth.note(7)` reuses the same instrument.
@@ -537,7 +600,7 @@ Local WAV reads are intentionally available.
 | --- | --- |
 | Active synths | 16 |
 | Voices per synth | 8 |
-| Effect buses | 8 |
+| Buses and effects, sharing one pool | 8 |
 | Pattern entries | 64 |
 | Emitted commands per evaluation | 64 |
 | Queued audio batches | 4 |

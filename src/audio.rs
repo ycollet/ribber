@@ -455,6 +455,40 @@ mod tests {
             .unwrap();
         assert_eq!(Arc::strong_count(&batch), 1);
     }
+    #[test]
+    fn buses_and_variadic_chains_fit_the_small_audio_stack() {
+        let program = Runtime::new()
+            .unwrap()
+            .evaluate(
+                "var out=Bus2();var bus=Bus2().fx.add(Distortion(),Delay({time:ms(1),mix:.25}));\
+             bus.connect(out);Synth().connect(bus).note(0);",
+            )
+            .unwrap();
+        let batch = Arc::new(CommandBatch::new(&program.audio).unwrap());
+        let (mut producer, mut consumer) = RingBuffer::new(4);
+        producer.push(batch.clone()).unwrap();
+        let mut engine = Box::new(Engine::new(8000).unwrap());
+        std::thread::Builder::new()
+            .name("audio-bus-chains".into())
+            .stack_size(128 * 1024)
+            .spawn(move || {
+                let shared = Shared::default();
+                consume(&mut consumer, &mut engine, &shared, &mut 0);
+                assert!(!shared.command_error.load(Ordering::Acquire));
+                let mut peak = 0.0_f32;
+                for _ in 0..2000 {
+                    for sample in engine.next_frame() {
+                        assert!(sample.is_finite());
+                        peak = peak.max(sample.abs());
+                    }
+                }
+                assert!(peak > 0.001);
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+        assert_eq!(Arc::strong_count(&batch), 1);
+    }
 
     #[test]
     fn urgent_stop_bypasses_full_queue_and_discards_stale_batches() {

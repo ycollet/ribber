@@ -294,7 +294,10 @@ impl Parameter {
     }
     pub fn target_bounds(self, effect: bool) -> Result<(f64, f64), String> {
         let valid = if effect {
-            matches!(self, Self::Cutoff | Self::Feedback | Self::Mix | Self::Time)
+            matches!(
+                self,
+                Self::Cutoff | Self::Feedback | Self::Mix | Self::Time | Self::Gain | Self::Pan
+            )
         } else {
             !matches!(self, Self::Feedback | Self::Mix | Self::Time)
         };
@@ -314,6 +317,8 @@ impl Parameter {
                 Self::Feedback => 1,
                 Self::Mix => 2,
                 Self::Time => 3,
+                Self::Gain => 4,
+                Self::Pan => 5,
                 _ => unreachable!("validated effect parameter"),
             }
         } else {
@@ -341,6 +346,7 @@ impl Parameter {
 #[derive(Clone, Copy, Debug, Deserialize, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum EffectKind {
+    Bus,
     Delay,
     Reverb,
     Filter,
@@ -351,6 +357,8 @@ pub enum EffectKind {
 #[serde(default, deny_unknown_fields)]
 pub struct EffectConfig {
     pub kind: EffectKind,
+    pub gain: f64,
+    pub pan: f64,
     pub time: f64,
     pub feedback: f64,
     pub mix: f64,
@@ -364,6 +372,8 @@ impl Default for EffectConfig {
     fn default() -> Self {
         Self {
             kind: EffectKind::Delay,
+            gain: 1.0,
+            pan: 0.0,
             time: 0.25,
             feedback: 0.35,
             mix: 0.5,
@@ -1002,7 +1012,7 @@ struct Effect {
     cursor: usize,
     filter: [f64; 2],
     routes: Routes,
-    controls: [Option<Automation>; 4],
+    controls: [Option<Automation>; 6],
 }
 
 impl Effect {
@@ -1017,7 +1027,7 @@ impl Effect {
             cursor: 0,
             filter: [0.0; 2],
             routes: Routes::default(),
-            controls: [None; 4],
+            controls: [None; 6],
         }
     }
     fn reset(&mut self) {
@@ -1026,7 +1036,7 @@ impl Effect {
         self.cursor = 0;
         self.filter = [0.0; 2];
         self.routes = Routes::default();
-        self.controls = [None; 4];
+        self.controls = [None; 6];
     }
     fn delayed(&self, offset: usize) -> [f64; 2] {
         let index = (self.cursor + self.buffer.len() - offset.min(self.buffer.len() - 1))
@@ -1065,7 +1075,24 @@ impl Effect {
             .map_or(self.config.time, |control| {
                 control.value_with_tempo(position, seconds, bpm)
             });
+        let gain = self.controls[4]
+            .as_mut()
+            .map_or(self.config.gain, |control| {
+                control.value_with_tempo(position, seconds, bpm)
+            });
+        let pan = self.controls[5]
+            .as_mut()
+            .map_or(self.config.pan, |control| {
+                control.value_with_tempo(position, seconds, bpm)
+            });
+        if matches!(self.config.kind, EffectKind::Bus) {
+            return [
+                input[0] * gain * ((pan + 1.0) * FRAC_PI_4).cos(),
+                input[1] * gain * ((pan + 1.0) * FRAC_PI_4).sin(),
+            ];
+        }
         let wet = match self.config.kind {
+            EffectKind::Bus => unreachable!("buses bypass effect processing"),
             EffectKind::Delay => self.delayed((time * rate).round().max(1.0) as usize),
             EffectKind::Reverb => {
                 let mut wet = [0.0; 2];
@@ -1090,7 +1117,17 @@ impl Effect {
         self.buffer[self.cursor] = [input[0] + wet[0] * feedback, input[1] + wet[1] * feedback];
         self.tags[self.cursor] = self.epoch;
         self.cursor = (self.cursor + 1) % self.buffer.len();
-        [0, 1].map(|channel| input[channel] * (1.0 - mix) + wet[channel] * mix)
+        let balance = if pan == 0.0 {
+            [1.0; 2]
+        } else {
+            [
+                ((pan + 1.0) * FRAC_PI_4).cos(),
+                ((pan + 1.0) * FRAC_PI_4).sin(),
+            ]
+        };
+        [0, 1].map(|channel| {
+            (input[channel] * (1.0 - mix) + wet[channel] * mix) * gain * balance[channel]
+        })
     }
 }
 
@@ -2626,6 +2663,100 @@ mod tests {
             })
             .unwrap_err();
         assert_eq!(engine.effects[0].routes.gains[1], None);
+    }
+    #[test]
+    fn stereo_buses_apply_gain_in_topological_order_and_sequence_pan() {
+        let mut direct = engine_with_script("Synth().note(0);");
+        let mut routed = engine_with_script(
+            "var out=Bus2({gain:.5}),input=Bus2({gain:.25}).connect(out);\
+             Synth().disconnect().connect(input).note(0);",
+        );
+        assert!(
+            routed.effect_order.iter().position(|id| *id == 1).unwrap()
+                < routed.effect_order.iter().position(|id| *id == 0).unwrap()
+        );
+        let mut peak = 0.0_f32;
+        for _ in 0..1000 {
+            let expected = direct.next_frame();
+            let actual = routed.next_frame();
+            for channel in 0..2 {
+                let expected = (f64::from(expected[channel]).atanh() * 0.0625).tanh() as f32;
+                assert!((actual[channel] - expected).abs() < 1e-8);
+                peak = peak.max(actual[channel].abs());
+            }
+        }
+        assert!(peak > 0.001);
+        let mut engine = engine_with_rate(
+            "var bus=Bus2({gain:.5});bus.pan.seq([-1,1],1/8);\
+             bus.gain.seq([.25,.75],1/8);Synth().connect(bus).note.seq(0,1/8);",
+            8000,
+        );
+        for _ in 0..2000 {
+            assert!(engine.next_frame()[1].abs() < 1e-12);
+        }
+        let mut right_peak = 0.0_f32;
+        for _ in 0..100 {
+            let [left, right] = engine.next_frame();
+            assert!(left.abs() < 1e-12);
+            right_peak = right_peak.max(right.abs());
+        }
+        assert!(right_peak > 0.001);
+        let (position, seconds) = (engine.position(), engine.seconds());
+        assert_eq!(
+            engine.effects[0].sample([1.0, 2.0], position, seconds, 8000.0, 120.0)[1],
+            1.5
+        );
+    }
+    #[test]
+    fn variadic_chains_and_constructor_inputs_render_every_effect() {
+        for source in [
+            "var verb=Reverb(),echo=Delay({time:ms(1),mix:1}),drive=Distortion();\
+             Synth().fx.add(drive,echo,verb).note(0);",
+            "var s=Synth();var drive=Distortion({input:s});\
+             var echo=Delay({input:drive,time:ms(1),mix:1});Reverb({input:echo});s.note(0);",
+        ] {
+            let mut engine = engine_with_script(source);
+            let mut peak = 0.0_f32;
+            for _ in 0..1000 {
+                peak = peak.max(engine.next_sample().abs());
+            }
+            assert!(peak > 0.001);
+            assert!(
+                engine.effects[..3]
+                    .iter()
+                    .all(|effect| effect.buffer.iter().any(|frame| frame[0].abs() > 1e-6))
+            );
+        }
+    }
+    #[test]
+    fn disconnecting_and_disposing_bus_chains_preserves_other_sends() {
+        let mut engine = engine_with_script(
+            "var a=Bus2(),b=Bus2(),s=Synth().connect(a,.25).connect(b,.125);\
+             s.fx.add(Distortion(),Filter());s.disconnect();s.note(0);",
+        );
+        for _ in 0..100 {
+            assert_eq!(engine.next_frame(), [0.0; 2]);
+        }
+        let program = crate::scripting::Runtime::new()
+            .unwrap()
+            .evaluate(
+                "var a=Bus2(),b=Bus2(),s=Synth().connect(a,.25).connect(b,.125);\
+             s.fx.add(Distortion(),Filter());a.dispose();s.note(0);",
+            )
+            .unwrap();
+        let mut engine = Engine::new(8000).unwrap();
+        for command in program.audio {
+            engine.apply(command).unwrap();
+        }
+        assert_eq!(engine.effects[3].routes.gains[0], None);
+        assert_eq!(engine.effects[3].routes.gains[1], Some(0.125));
+        assert_eq!(engine.effects[3].routes.gains[MAX_EFFECTS], None);
+        assert!((0..1000).any(|_| engine.next_sample().abs() > 0.001));
+        let mut engine = engine_with_script(
+            "var s=Synth().fx.add(Distortion(),Filter());s.fx[0].dispose();s.note(0);",
+        );
+        assert_eq!(engine.synths[0].routes.gains[1], Some(1.0));
+        assert!((0..1000).any(|_| engine.next_sample().abs() > 0.001));
     }
 
     #[test]

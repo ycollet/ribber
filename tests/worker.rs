@@ -1,5 +1,5 @@
 use ribber::{
-    engine::{AudioCommand, Control},
+    engine::{AudioCommand, Control, Engine},
     sequencing::{SequenceAction, SequenceTarget},
     worker::{ClockSnapshot, Completion, Worker},
 };
@@ -90,6 +90,30 @@ fn isolated_worker_converts_samples_using_the_audio_clock_snapshot() {
     let program = finish(&mut worker).unwrap().program;
     assert_eq!(program.logs[0].1, "[96000,192000]");
     assert!(matches!(program.audio[0],AudioCommand::Create {config,..} if config.decay==0.25));
+}
+#[test]
+fn isolated_worker_returns_renderable_bus_chains_and_bus_controls() {
+    let mut worker = ready();
+    worker
+        .submit(
+            "var bus=Bus2({gain:.5,pan:-1}).fx.add(Distortion(),Delay({time:ms(1),mix:.25}));\
+         bus.gain.seq(.25,1/4);Synth().connect(bus).note(0);"
+                .into(),
+            ".".into(),
+        )
+        .unwrap();
+    let program = finish(&mut worker).unwrap().program;
+    let mut engine = Engine::new(8000).unwrap();
+    for command in program.audio {
+        engine.apply(command).unwrap();
+    }
+    let mut peak = 0.0_f32;
+    for _ in 0..1000 {
+        let [left, right] = engine.next_frame();
+        assert!(right.abs() < 1e-12);
+        peak = peak.max(left.abs());
+    }
+    assert!(peak > 0.001);
 }
 #[test]
 fn cancelling_pending_javascript_is_prompt_and_a_new_session_has_no_stale_objects() {
