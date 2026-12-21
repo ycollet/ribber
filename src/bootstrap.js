@@ -54,22 +54,58 @@ function __ribberControl(value, min, max) {
   }
   return {kind:"value", value:__ribberNumber(Number(value), "property", min, max)};
 }
-function __ribberProperty(object, name, initial, min, max, send) {
+function __ribberTimeControl(value,min,max) {
+  if(value && value.__gen) {
+    const scaled=__ribberSignal("mul",
+      {__signal:true,expression:value.expression},60/Clock.bpm);
+    return __ribberControl(gen(scaled),min,max);
+  }
+  if(value && value.__lfo) {
+    return __ribberControl(Object.assign({},value,{
+      amplitude:value.amplitude*60/Clock.bpm,
+      offset:value.offset*60/Clock.bpm
+    }),min,max);
+  }
+  return {kind:"value",value:__ribberSeconds(value,"time property",min,max)};
+}
+function __ribberProperty(object, name, initial, min, max, send, musicalTime=false) {
   let current = initial;
   const number = new Number(initial);
   number.valueOf = () => current;
   number.toJSON = () => current;
   number.toString = () => String(current);
   number.seq = (values, durations = 1/4) => {
-    values = __ribberArray(values, name).map(value => __ribberNumber(Number(value), name, min, max));
-    send({kind:"pattern", values, durations:__ribberRhythm(durations).durations});
+    const whole_notes=[];
+    values = __ribberArray(values, name).map(value => {
+      const wholeNotes=musicalTime && typeof value==="number";
+      whole_notes.push(wholeNotes);
+      return wholeNotes ? __ribberNumber(value,name,0,10)
+        : musicalTime ? __ribberSeconds(value,name,min,max)
+        : __ribberNumber(Number(value),name,min,max);
+    });
+    send({kind:"pattern", values, durations:__ribberRhythm(durations).durations, whole_notes});
+    return object;
+  };
+  number.fade = (from=null,to=null,duration=1,...extra) => {
+    if(extra.length && !(extra.length===1 && extra[0]===0)) {
+      throw new RangeError("Delayed fades are not supported; use at most three arguments");
+    }
+    from=from===null ? current : musicalTime ? __ribberSeconds(from,name,min,max)
+      : __ribberNumber(Number(from),name,min,max);
+    to=to===null ? current : musicalTime ? __ribberSeconds(to,name,min,max)
+      : __ribberNumber(Number(to),name,min,max);
+    const seconds=__ribberSeconds(duration,"fade duration",1/384000,120);
+    send({kind:"fade",from,to,seconds});
+    current=to;
     return object;
   };
   Object.defineProperty(object, name, {
     enumerable: true,
     get: () => number,
     set: value => {
-      const control = __ribberControl(value, min, max);
+      const control = musicalTime
+        ? __ribberTimeControl(value,min,max)
+        : __ribberControl(value, min, max);
       if (control.kind === "value") current = control.value;
       send(control);
     }
@@ -90,12 +126,20 @@ var console = {
 };
 
 var Clock = {
-  __bpm: 120, __time: 0, __position: 0, __running: true, __quantize: 0,
+  __bpm: 120, __time: 0, __position: 0, __running: true, __quantize: 0, __sampleRate:48000,
   get bpm() { return this.__bpm; },
   set bpm(value) { this.__bpm = __ribberNumber(value,"Clock.bpm",20,400); __ribberCommands.push({op:"tempo",bpm:value}); },
   get time() { return this.__time; },
   get position() { return this.__position; },
   get running() { return this.__running; },
+  get sampleRate() { return this.__sampleRate; },
+  btos(value) { return __ribberNumber(value,"quarter notes",0,1000000)*60/this.bpm*this.sampleRate; },
+  stob(value) { return __ribberNumber(value,"samples",0,1e12)/this.sampleRate*this.bpm/240; },
+  mstos(value) { return __ribberNumber(value,"milliseconds",0,1000000)/1000*this.sampleRate; },
+  btoms(value) { return __ribberNumber(value,"quarter notes",0,1000000)*60000/this.bpm; },
+  toSamples(value=0) { return time(value); },
+  ms(value) { return ms(value); },
+  samples(value) { return samples(value); },
   get quantize() { return this.__quantize; },
   set quantize(value) {
     __ribberNumber(value,"Clock.quantize",0,4);
@@ -106,6 +150,25 @@ var Clock = {
   pause() { this.__running=false; __ribberCommands.push({op:"transport",running:false}); },
   resume() { this.__running=true; __ribberCommands.push({op:"transport",running:true}); }
 };
+function btos(value) { return Clock.btos(value); }
+function stob(value) { return Clock.stob(value); }
+function mstos(value) { return Clock.mstos(value); }
+function btoms(value) { return Clock.btoms(value); }
+function btof(period=1) {
+  if(period instanceof Number) period=Number(period);
+  return Clock.bpm/60/__ribberNumber(period,"beat period",1/64,1024);
+}
+function ms(value) { return {type:"ms",value:__ribberNumber(value,"milliseconds",0,1000000)}; }
+function samples(value) { return {type:"samples",value:__ribberNumber(value,"samples",0,1e12)}; }
+function time(value=0) {
+  if(typeof value==="number") return Clock.btos(__ribberNumber(value,"whole notes",0,1000000)*4);
+  if(value && value.type==="ms") return Clock.mstos(value.value);
+  if(value && value.type==="samples") return __ribberNumber(value.value,"samples",0,1e12);
+  throw new TypeError("Time expects a whole-note fraction, ms(value), or samples(value)");
+}
+function __ribberSeconds(value,name,min,max) {
+  return __ribberNumber(time(value)/Clock.sampleRate,name,min,max);
+}
 var Theory = {
   __root:"C3", __mode:"minor",
   get root() { return this.__root; },
@@ -144,7 +207,11 @@ function gen(value) {
   return {__gen:true,expression};
 }
 function cycle(frequency=1) { return __ribberSignal("cycle",frequency); }
-function beats(period=1) { return __ribberSignal("beats",period); }
+function beats(period=1) { return __ribberSignal("ramp",btof(period)); }
+function phasor(frequency=1,...extra) {
+  if(extra.length) throw new RangeError("phasor supports only one frequency argument");
+  return __ribberSignal("phasor",frequency);
+}
 
 function __ribberHarmony(value) {
   if (typeof value!=="string") throw new TypeError("Theory.degree expects a Roman numeral");
@@ -299,9 +366,14 @@ var __ribberPresets = {
   "rhodes": {instrument:"rhodes",waveform:"sine",attack:0.005,decay:1.5,release:0.4,gain:0.15}
 };
 function Synth(preset = {}, options) {
+  return __ribberSynth(preset,options);
+}
+function __ribberSynth(preset={},options,convertTime=true) {
+  let nativePreset={};
   if (typeof preset === "string") {
     if (!Object.prototype.hasOwnProperty.call(__ribberPresets,preset)) throw new RangeError("Unsupported synth preset: "+preset);
-    options=Object.assign({},__ribberPresets[preset],options || {});
+    nativePreset=__ribberPresets[preset];
+    options=options || {};
   } else {
     if (options !== undefined) throw new TypeError("Second options argument is only supported with a preset name");
     options=preset;
@@ -310,7 +382,13 @@ function Synth(preset = {}, options) {
   const config=Object.assign({
     waveform:"sine",instrument:"synth",gain:0.15,pan:0,attack:0.01,decay:0,sustain:0,release:0.15,hold:0.2,voices:1,
     saturation:0,glide:0,cutoff:1,q:0,filter:false
-  },options);
+  },nativePreset,options);
+  const musicalTime=convertTime && ["synth","rhodes"].includes(config.instrument);
+  for(const property of ["attack","decay","release"]) {
+    if(musicalTime && Object.prototype.hasOwnProperty.call(options,property)) {
+      config[property]=__ribberSeconds(options[property],property,property==="decay" ? 0 : 1/384000,120);
+    }
+  }
   if (Object.prototype.hasOwnProperty.call(config,"Q")) {config.q=config.Q;delete config.Q;}
   if (!["sine","saw","square","triangle"].includes(config.waveform)) throw new RangeError("Unsupported waveform");
   if (!Number.isInteger(config.voices) || config.voices<1 || config.voices>8) throw new RangeError("voices must be from 1 to 8");
@@ -372,18 +450,19 @@ function Synth(preset = {}, options) {
   };
   synth.dispose=synth.stop;
   for (const [property,min,max] of [
-    ["gain",0,1],["pan",-1,1],["frequency",20,10000],["decay",0,10],
+    ["gain",0,1],["pan",-1,1],["frequency",20,10000],["decay",0,120],
+    ["attack",1/384000,120],["release",1/384000,120],
     ["glide",0,1000],["cutoff",0,1],["Q",0,1],["saturation",0,100]
   ]) {
     __ribberProperty(synth,property,property==="frequency" ? 130.8128 : config[property==="Q" ? "q" : property],min,max,control=>{
       check(); __ribberCommands.push({op:"param",id,effect:false,parameter:property==="Q" ? "q" : property,control});
-    });
+    },musicalTime && ["attack","decay","release"].includes(property));
   }
   Object.defineProperty(synth,"loudness",{get:()=>synth.gain,set:value=>{synth.gain=value;}});
   Object.defineProperty(synth,"loudnessV",{get:()=>synth.gain,set:value=>{synth.gain=value;}});
   __ribberSynths[id]=synth;
   synth.fx=__ribberFx([synth]);
-  if (preset==="rhodes") synth.fx.add(Delay({time:0.12,feedback:0.25,mix:0.18}));
+  if (preset==="rhodes") synth.fx.add(Delay({time:ms(120),feedback:0.25,mix:0.18}));
   return synth;
 }
 for (let voices=1;voices<=8;voices++) {
@@ -445,7 +524,7 @@ function Drums(options={}) {
 }
 function Sampler(path,options={}) {
   if (typeof path!=="string" || !path.length || path.length>4096) throw new TypeError("Sampler expects a local WAV path");
-  const synth=Synth(Object.assign({attack:0.001,decay:0,sustain:1,hold:10,release:0.02},options));
+  const synth=__ribberSynth(Object.assign({attack:0.001,decay:0,sustain:1,hold:10,release:0.02},options),undefined,false);
   __ribberCommands.push({op:"sample",id:synth.__id,path});
   return __ribberTrigger(synth);
 }
@@ -453,11 +532,11 @@ function Sampler(path,options={}) {
 function __ribberEffect(kind,options={}) {
   if (typeof options==="string") {
     if (options==="space" && kind==="reverb") options={feedback:0.85,mix:0.75};
-    else if (options==="short" && kind==="delay") options={time:0.125,feedback:0.3,mix:0.35};
+    else if (options==="short" && kind==="delay") options={time:ms(125),feedback:0.3,mix:0.35};
     else if (kind==="delay" && /^\d+\/\d+$/.test(options)) {
       const [numerator,denominator]=options.split("/").map(Number);
       const fraction=__ribberNumber(numerator/denominator,"delay fraction",1/1024,4);
-      options={time:__ribberNumber(fraction*240/Clock.bpm,"delay time",0.001,2)};
+      options={time:fraction};
     }
     else throw new RangeError("Unsupported effect preset");
   }
@@ -466,6 +545,9 @@ function __ribberEffect(kind,options={}) {
   if (id<0) throw new RangeError("At most 8 active effect buses");
   const driven=kind==="distortion" && Object.prototype.hasOwnProperty.call(options,"pregain");
   const config=Object.assign({kind,time:0.25,feedback:0.35,mix:driven ? 1 : 0.5,cutoff:1200,drive:driven ? 1 : 2,pregain:1,postgain:1},options);
+  if(kind==="delay" && Object.prototype.hasOwnProperty.call(options,"time")) {
+    config.time=__ribberSeconds(options.time,"delay time",1/384000,2);
+  }
   let alive=true;
   const check=()=>{if(!alive)throw new Error("This effect was disposed");};
   const effect={
@@ -491,12 +573,13 @@ function __ribberEffect(kind,options={}) {
   };
   Object.defineProperty(effect,"__fxOwners",{value:[],writable:true});
   const properties=[["mix",0,1]];
+  if(kind==="delay") properties.push(["time",1/384000,2]);
   if(kind==="filter")properties.push(["cutoff",20,20000]);
   if(kind==="delay"||kind==="reverb")properties.push(["feedback",0,0.95]);
   for(const [property,min,max] of properties) {
     __ribberProperty(effect,property,config[property],min,max,control=>{
       check();__ribberCommands.push({op:"param",id,effect:true,parameter:property,control});
-    });
+    },kind==="delay" && property==="time");
   }
   __ribberEffects[id]=effect;
   __ribberCommands.push({op:"effect",id,config});

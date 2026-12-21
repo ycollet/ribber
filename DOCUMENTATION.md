@@ -119,15 +119,15 @@ For example, `melody.pan = lfo(0.2, 0.8, 0)` moves the sound between channels.
 | Constructor options | `gain`, `pan`, `attack`, `decay`, `sustain`, `release`, `hold`, `voices`, `waveform`, `saturation`, `glide`, `cutoff`, `Q` |
 | Approximate presets | `sine`, `square.perc`, `bassPad`, `cry`, `short`, `acidBass2`, `rhodes` |
 | Playing | `.note(degree)`, `.chord(degrees)`, `.note.seq(values, durations)`, `.chord.seq(chords, durations)`, `.note.tidal(text, duration)` |
-| Controls | Mutable/sequenced/modulated `gain`, `pan`, `frequency`, `decay`, `glide`, `cutoff`, `Q`, `saturation`; `loudness` and `loudnessV` alias gain |
+| Controls | Mutable/sequenced/modulated `gain`, `pan`, `frequency`, `attack`, `decay`, `release`, `glide`, `cutoff`, `Q`, `saturation`; `loudness` and `loudnessV` alias gain |
 | Drums | `Kick()`, `Snare()`, `Hat()`; `.trigger(value)` and `.trigger.seq(values, durations)`; `Drums().tidal(text)` |
 | Samples | `Sampler("local.wav", options)`, with the same trigger interface |
 | Effects | `Delay`, `Reverb`, `Filter`, `Distortion`; `.bus()`, multiple `.connect(bus, gain)` sends, `.fx.add(effect)` |
-| Effect controls | `mix`; filter `cutoff`; delay/reverb `feedback`, including `.seq` and LFO assignment |
+| Effect controls | `mix`; filter `cutoff`; delay/reverb `feedback`; delay `time`; `.seq`, modulation, and `.fade` |
 | Theory | `Theory.root`: note name or MIDI root; `Theory.mode`: minor, major, dorian, pentatonic, chromatic, aeolian, ionian; `Theory.degree.seq(values, durations)` |
 | Pattern tools | `Pattern(values).reverse().rotate(n).transpose(n).shuffle()`, `Euclid(pulses, steps, rotation)` |
 | Modulation | `lfo(frequencyHz, amplitude, offset, waveform)`; `sine(frequencyHz, amplitude, offset)` for note patterns |
-| Transport | `Clock.bpm`, `.time` in seconds, `.position` in whole notes, `.pause()`, `.resume()`, `.quantize`; `Out.gain` |
+| Transport | `Clock.bpm`, `.time` in seconds, `.position` in whole notes, `.sampleRate`, time conversions, `.pause()`, `.resume()`, `.quantize`; `Out.gain` |
 
 `Clock.quantize = 1/4` aligns new notes and note-sequence starts to a quarter-note boundary.
 `1` aligns them to a whole-note boundary.
@@ -175,6 +175,96 @@ Pattern expansion has fixed limits.
 For example, `melody.note.tidal("0 ~ [2 4]", 1/4)` combines notes, a rest, and a subdivision.
 It is not full TidalCycles or Gibber's complete pattern language.
 
+### Musical time and conversions
+
+Time rules follow the [pinned clock](https://github.com/gibber-cc/gibber/blob/f4ec1cce11134ca793eb82b2d73d600b5834f4b2/playground/bundle.js#L5647-L5707)
+and [signal helpers](https://github.com/gibber-cc/gibber/blob/f4ec1cce11134ca793eb82b2d73d600b5834f4b2/playground/bundle.js#L6989-L7000).
+One beat means one quarter note in conversion helpers.
+Numeric envelope and delay times instead use whole-note fractions.
+For example, `btos(1)` and `time(1/4)` describe the same quarter note.
+Sample counts use the actual audio device rate.
+Offline checks and WAV rendering use 48000 samples per second.
+
+These examples use 120 BPM and a 48000 Hz sample rate.
+
+| Helper | Result | Example |
+| --- | --- | --- |
+| `Clock.btos`, `btos` | Quarter notes to samples | `btos(2)` returns `48000` |
+| `Clock.stob`, `stob` | Samples to whole-note fractions, matching upstream | `stob(48000)` returns `0.5` |
+| `Clock.mstos`, `mstos` | Milliseconds to samples | `mstos(500)` returns `24000` |
+| `Clock.btoms`, `btoms` | Quarter notes to milliseconds | `btoms(2)` returns `1000` |
+| `Clock.toSamples`, `time` | Whole-note fractions or annotated time to samples | `time(1/4)` returns `24000` |
+| `Clock.ms`, `ms` | Explicit milliseconds | `time(ms(500))` returns `24000` |
+| `Clock.samples`, `samples` | Explicit sample counts | `time(samples(24000))` returns `24000` |
+
+`stob` is not the direct inverse of `btos`; its output uses whole notes.
+Ribber corrects upstream's faulty `btoms` formula; milliseconds do not depend on the sample rate.
+`Clock.time` remains transport seconds; use `Clock.toSamples` instead of upstream's callable `Clock.time`.
+
+`gen(...)` supports captured numeric values, properties, and `+`, `-`, `*`, `/` arithmetic.
+It also supports `cycle(frequency)`, `phasor(frequency)`, `beats(period)`, and numeric `btof(period)` calls.
+Signals run in Rust, without JavaScript in the audio callback.
+`cycle` produces a sine wave between `-1` and `1`.
+`phasor` starts at zero and wraps within `[-1, 1)`.
+For example, `gen(phasor(btof(4)))` produces the upstream bipolar ramp over four quarter notes.
+`beats` starts at zero and wraps within `[0, 1)`.
+For example, `gen((1 - beats(4)) * 16)` produces the upstream descending arpeggio ramp.
+General signal-valued note sequences remain a separate compatibility task.
+`btof(4)` returns `0.5` Hz at 120 BPM; it does not produce a ramp.
+
+`beats` and `btof` capture the tempo when created, matching the pinned implementation.
+Existing signals retain their phase and speed when the tempo changes.
+For example, `beats(4)` created at 120 BPM keeps its two-second cycle after switching to 240 BPM.
+A newly created `beats(4)` then uses a one-second cycle.
+Captured variables also retain their assignment-time values.
+Signals allow 32 nodes and 16 nesting levels.
+Unsupported operations, unsafe division, and out-of-range signals produce errors.
+
+| Time setting | Units | Example |
+| --- | --- | --- |
+| Synth/Monosynth `attack`, `decay`, `release` | Whole-note fractions, or explicit `ms`/`samples` | `Synth({decay:1/4})` decays over 0.5 seconds |
+| Synth time-valued `gen`/LFO controls | Quarter-note values at assignment tempo, matching upstream's transform | `s.decay=gen(1)` means 0.5 seconds |
+| Native drum and sampler envelopes | Seconds; approximate upstream sound | `Hat({decay:.125})` uses a 0.125-second native decay |
+| Native `hold` | Seconds | `Synth({sustain:.5,hold:1}).note(0)` holds a note for one second |
+| Native `sustain` | Level, not upstream's sustain duration | `Synth({sustain:.5})` uses a half-strength sustain level |
+| Native `glide` | Milliseconds, unlike upstream's sample-count control | `s.glide=100` selects 100 ms smoothing |
+| Delay `time` | Whole-note fractions, or explicit `ms`/`samples` | `Delay({time:1/8})` delays sound by 0.25 seconds |
+| Property `.fade(from,to,duration)` | Whole-note fractions, or explicit `ms`/`samples` | `s.gain.fade(0,.2,4)` takes eight seconds |
+
+Native preset defaults retain their existing second-based envelope values.
+For example, `Synth('acidBass2')` keeps its native 0.15-second default decay.
+Envelope shapes remain native approximations; upstream ADSR controls remain separate work.
+Time-valued signals use the native sample rate instead of upstream's hard-coded 44100-sample conversion.
+Upstream hats and snares use exponential decays; kicks use a filter control instead of a duration.
+Ribber does not reproduce those drum envelopes exactly.
+For example, `Kick({decay:.125})` uses a native duration, not upstream's filter-decay setting.
+
+Assigned envelope times, delay times, and fade lengths capture the current tempo.
+For example, `s.decay=1/4` keeps its half-second duration after changing from 120 to 240 BPM.
+Numeric time-property sequences convert each value using the tempo at that event.
+For example, `s.decay.seq([1/8],1/4)` changes from 0.25 to 0.125 seconds after doubling the tempo.
+Explicit `ms` and `samples` entries keep their fixed durations.
+Delay buffers allow two seconds; time patterns must fit this limit at every supported tempo.
+Envelope and fade durations allow at most 120 seconds.
+
+`null` fade endpoints use the last JavaScript property value.
+For example, `s.gain.fade(0,null,4)` fades toward the configured gain.
+Getters do not continuously sample native automation.
+Delayed fades remain unsupported and produce an error.
+For example, use `s.gain.fade(0,.2,4)`, not `s.gain.fade(0,.2,4,2)`.
+
+Pause freezes transport seconds, musical position, voices, delay buffers, signal phase, fades, and frame callbacks.
+Resume continues without resetting phase.
+For example, `Clock.pause(); Clock.resume()` preserves an existing ramp.
+Reset clears signals and restores tempo 120 with both clock positions at zero.
+Newly assigned signals start at phase zero.
+Generated `sine` note patterns also use elapsed seconds, not whole-note position.
+For example, `s.note.seq(sine(btof(4),7,0),1/4)` reaches degree seven on its second event.
+For example, click **Reset**, then rerun `s=Synth();s.gain=gen(beats(4))`.
+`Gibber.clear()` clears signals without rewinding transport.
+Frame callbacks use transport seconds, unlike upstream's browser timestamp.
+For example, `onframe=t=>shape.rotate(t*30)` pauses with the transport.
+
 ### Upstream acid bass example
 
 [`examples/acid-dorian.js`](examples/acid-dorian.js) preserves the user-supplied example from [Gibber](https://github.com/gibber-cc/gibber).
@@ -202,21 +292,12 @@ For example, `Distortion({pregain: 100, postgain: .1})` heavily distorts sound w
 Synth `cutoff` and `Q` use normalized values from `0` to `1`.
 Cutoff maps logarithmically from 20 to 20000 Hz.
 `Q` controls resonance.
-Glide uses milliseconds; envelope decay uses seconds.
+Glide uses milliseconds; numeric synth decay uses whole-note fractions.
 For example, `bass.glide.seq([1, 100], 1/4)` alternates short and long pitch slides.
 
-`gen(...)` supports numbers, captured numeric variables/properties, and `+`, `-`, `*`, `/` arithmetic.
-It also supports `cycle(frequency)` and `beats(period)`.
-Ribber parses these expressions into bounded native signals.
-It evaluates them in the audio engine, without running JavaScript in the audio callback.
-Captured variables retain their values from assignment time.
-`cycle` produces a sine wave between `-1` and `1`.
-`beats(16)` gives the frequency of one cycle per sixteen quarter notes.
-Beat-based oscillators follow tempo changes without resetting their phase.
+`beats(16)` produces a ramp over sixteen quarter notes, not a frequency.
 For example, `hat.decay = gen(.02 + cycle(beats(16) * 4) * .0125)` varies the hat's decay.
-Signals allow 32 nodes and 16 nesting levels.
-Ribber rejects unsupported operations, division across zero, and signals exceeding a property's range.
-General genish graphs remain unsupported.
+See [musical time](#musical-time-and-conversions) for phase, units, and tempo-change behavior.
 
 `Drums()` combines kick, snare, and hat instruments.
 Its patterns recognize `kd`, `sd`, and `hh`/`ch`.

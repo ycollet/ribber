@@ -5,7 +5,7 @@
   "license": { "path": "LICENSE", "git_blob": "7f50309b9081ba624268d4306f4800e2bbd06318" },
   "examples": [
     { "path": "playground/examples/acid.js", "git_blob": "4b33995872d7bbdf475679a57a0fb41bfebf998c", "kind": "script", "validation": { "outcome": "pass" } },
-    { "path": "playground/examples/arp.js", "git_blob": "c8bd3d124f0f0891a2ec48b968b40376b7f5e56e", "kind": "tutorial", "validation": { "outcome": "unsupported", "diagnostic": "gen supports cycle(frequency) and beats(period) calls" } },
+    { "path": "playground/examples/arp.js", "git_blob": "c8bd3d124f0f0891a2ec48b968b40376b7f5e56e", "kind": "tutorial", "validation": { "outcome": "unsupported", "diagnostic": "gen supports cycle(frequency), beats(period), phasor(frequency), and btof(period) calls" } },
     { "path": "playground/examples/console.js", "git_blob": "4a50d469bed5ba0e500fa0ad406b965e91cdb1c6", "kind": "tutorial", "validation": { "outcome": "unsupported", "diagnostic": "not a callable function", "source_line": 41 } },
     { "path": "playground/examples/creating.objects.js", "git_blob": "fa064b34a0f45f1f79d02522fa96dafe9fd1ca27", "kind": "tutorial", "validation": { "outcome": "unsupported", "diagnostic": "Unsupported synth preset: bleep" } },
     { "path": "playground/examples/effects.js", "git_blob": "9133853d4b3b2a9e195712f2857d5e07f9ffa021", "kind": "tutorial", "validation": { "outcome": "unsupported", "diagnostic": "Unsupported synth preset: bleep" } },
@@ -21,7 +21,7 @@
     { "path": "playground/examples/mapping.js", "git_blob": "12989bcfb3ec3c5426ecb65bc6dc2e6aa1f864fb", "kind": "tutorial", "validation": { "outcome": "unsupported", "diagnostic": "property must be a finite number in [0.05, 2]" } },
     { "path": "playground/examples/meld.js", "git_blob": "ec14c3dd4f17656179c94de26e5725128a5bb7ef", "kind": "script", "validation": { "outcome": "unsupported", "diagnostic": "Torus82 is not defined" } },
     { "path": "playground/examples/modulation.js", "git_blob": "295882d09309ba02058cb95a892ebae5d61cc365", "kind": "tutorial", "validation": { "outcome": "unsupported", "diagnostic": "LFO frequency must be a finite number in [0, 100]" } },
-    { "path": "playground/examples/monosynth.js", "git_blob": "8040368d609306b1c492d00703ac1e69cdfb4342", "kind": "tutorial", "validation": { "outcome": "unsupported", "diagnostic": "btof is not defined" } },
+    { "path": "playground/examples/monosynth.js", "git_blob": "8040368d609306b1c492d00703ac1e69cdfb4342", "kind": "tutorial", "validation": { "outcome": "unsupported", "diagnostic": "Unsupported synth preset: bass.stab", "source_line": 71 } },
     { "path": "playground/examples/multithreaded.js", "git_blob": "7ee373dc01c9e2443264e34130b785ab4294ef5e", "kind": "tutorial", "validation": { "outcome": "unsupported", "diagnostic": "run is not defined" } },
     { "path": "playground/examples/newintro.js", "git_blob": "f91241efbb435fc1b6e87697cac57fac936c9b0e", "kind": "script", "validation": { "outcome": "unsupported", "diagnostic": "Unsupported Theory.mode" } },
     { "path": "playground/examples/p5.js", "git_blob": "861afd1c9c205c9f377793a647c08d579f717790", "kind": "tutorial", "validation": { "outcome": "unsupported", "diagnostic": "use is not defined" } },
@@ -29,7 +29,7 @@
     { "path": "playground/examples/patternfilters.js", "git_blob": "81b5a98a5ae3c539eb29cb41416cbe5a143c357b", "kind": "tutorial", "validation": { "outcome": "unsupported", "diagnostic": "not a callable function", "source_line": 23 } },
     { "path": "playground/examples/picksomesamples.js", "git_blob": "0cb6a49753ff2871b0a7489224badc57edbe96c1", "kind": "script", "validation": { "outcome": "unsupported", "diagnostic": "Unsupported synth preset: bass.stab" } },
     { "path": "playground/examples/polyphony.js", "git_blob": "1ddb03f7cb9359fbfcdaa7d2d8aa5e3cadb5e228", "kind": "tutorial", "validation": { "outcome": "unsupported", "diagnostic": "cannot convert 'null' or 'undefined' to object", "source_line": 20 } },
-    { "path": "playground/examples/random.js", "git_blob": "14eb8a77458115f4796b34bb729ce596c4e685b5", "kind": "tutorial", "validation": { "outcome": "unsupported", "diagnostic": "gen supports cycle(frequency) and beats(period) calls" } },
+    { "path": "playground/examples/random.js", "git_blob": "14eb8a77458115f4796b34bb729ce596c4e685b5", "kind": "tutorial", "validation": { "outcome": "unsupported", "diagnostic": "gen supports cycle(frequency), beats(period), phasor(frequency), and btof(period) calls" } },
     { "path": "playground/examples/sampler.js", "git_blob": "b139ad6234b189eef12d338a4162e2ea38062b8a", "kind": "tutorial", "validation": { "outcome": "unsupported", "diagnostic": "not a callable function", "source_line": 51 } },
     { "path": "playground/examples/scales.tunings.js", "git_blob": "1922217a65f812f5f7e761745cea791138001935", "kind": "tutorial", "validation": { "outcome": "unsupported", "diagnostic": "Unsupported Theory.mode" } },
     { "path": "playground/examples/sequencing.js", "git_blob": "f54997636096e113a149d32a073f70239f77b181", "kind": "tutorial", "validation": { "outcome": "unsupported", "diagnostic": "Unsupported synth preset: bleep" } },
@@ -43,7 +43,7 @@
     { "path": "playground/examples/tidal.js", "git_blob": "073ec99b170c6750a7bbf47933110b86ee4f9b3e", "kind": "tutorial", "validation": { "outcome": "unsupported", "diagnostic": "cannot convert 'null' or 'undefined' to object", "source_line": 78 } }
   ],
   "annotations": [
-    { "path": "playground/examples/acid.js", "kind": "semantic_gap", "tasks": ["T02"], "detail": "Validation and native audio pass, but beats currently computes a frequency instead of the upstream ramp." },
+    { "path": "playground/examples/acid.js", "kind": "tutorial_state", "tasks": ["T02"], "detail": "T02 corrects beats to a captured-tempo ramp and covers the original nested hat modulation. Sound generators remain native approximations." },
     { "path": "playground/examples/arp.js", "kind": "tutorial_state", "tasks": ["T30"], "detail": "Run the evolving arpeggio definitions separately, not as one accumulated resource allocation." },
     { "path": "playground/examples/creating.objects.js", "kind": "semantic_gap", "tasks": ["T06", "T09"], "detail": "Mutable octave is ignored; constructor octave fails native command validation when isolated." },
     { "path": "playground/examples/console.js", "kind": "semantic_gap", "tasks": ["T03", "T23"], "detail": "Sequence identifiers are ignored; browser console grouping is not implemented." },

@@ -18,6 +18,7 @@ pub struct ClockSnapshot {
     pub bpm: f64,
     pub volume: f64,
     pub running: bool,
+    pub sample_rate: u32,
 }
 
 impl Default for ClockSnapshot {
@@ -28,6 +29,7 @@ impl Default for ClockSnapshot {
             bpm: 120.0,
             volume: 0.8,
             running: true,
+            sample_rate: 48_000,
         }
     }
 }
@@ -362,6 +364,7 @@ fn serve_requests(reader: impl BufRead, writer: &mut impl Write) -> Result<(), S
         let result = match request.action {
             Action::Evaluate { source, clock } => {
                 if let Some(clock) = clock {
+                    runtime.set_sample_rate(clock.sample_rate)?;
                     runtime.sync_clock(
                         clock.seconds,
                         clock.position,
@@ -372,13 +375,16 @@ fn serve_requests(reader: impl BufRead, writer: &mut impl Write) -> Result<(), S
                 }
                 runtime.evaluate_raw(&source)
             }
-            Action::Frame { clock } => runtime.frame(
-                clock.seconds,
-                clock.position,
-                clock.bpm,
-                clock.volume,
-                clock.running,
-            ),
+            Action::Frame { clock } => {
+                runtime.set_sample_rate(clock.sample_rate)?;
+                runtime.frame(
+                    clock.seconds,
+                    clock.position,
+                    clock.bpm,
+                    clock.volume,
+                    clock.running,
+                )
+            }
         };
         let (commands, has_onframe, error) = match result {
             Ok((commands, has_onframe)) => (commands, has_onframe, None),

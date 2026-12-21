@@ -25,6 +25,7 @@ struct Shared {
     volume: AtomicU64,
     running: AtomicBool,
     command_error: AtomicBool,
+    sample_rate: u32,
 }
 
 impl Default for Shared {
@@ -39,6 +40,7 @@ impl Default for Shared {
             volume: AtomicU64::new(0.8_f64.to_bits()),
             running: AtomicBool::new(true),
             command_error: AtomicBool::new(false),
+            sample_rate: 48_000,
         }
     }
 }
@@ -48,6 +50,7 @@ impl Shared {
         let mut clock = ClockSnapshot {
             volume: f64::from_bits(self.volume.load(Ordering::Acquire)),
             running: self.running.load(Ordering::Acquire),
+            sample_rate: self.sample_rate,
             ..Default::default()
         };
         // A callback finishing after Reset may still publish the previous clock.
@@ -92,7 +95,10 @@ impl AudioOutput {
         let config = supported.config();
         let (producer, consumer) = RingBuffer::new(4);
         let (error_sender, errors) = sync_channel(8);
-        let shared = Arc::new(Shared::default());
+        let shared = Arc::new(Shared {
+            sample_rate: config.sample_rate.0,
+            ..Default::default()
+        });
         let on_error = move |error| {
             eprintln!("Audio stream error: {error}");
             if let Err(error) = error_sender.try_send(error) {

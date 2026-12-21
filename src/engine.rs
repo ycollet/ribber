@@ -158,6 +158,7 @@ pub struct ValuePattern {
     pub value_count: usize,
     pub durations: [f64; MAX_PATTERN],
     pub duration_count: usize,
+    pub whole_notes: [bool; MAX_PATTERN],
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -168,6 +169,7 @@ pub enum Control {
     Pattern(ValuePattern),
     Lfo(Modulation),
     Signal(Signal),
+    Fade { from: f64, to: f64, seconds: f64 },
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -178,6 +180,7 @@ pub struct Automation {
     next_at: f64,
     value: f64,
     signal_state: Option<SignalState>,
+    started_seconds: Option<f64>,
 }
 
 impl Automation {
@@ -189,17 +192,33 @@ impl Automation {
             next_at: at,
             value: 0.0,
             signal_state: None,
+            started_seconds: None,
         }
     }
 
     pub fn value(&mut self, whole_notes: f64, seconds: f64) -> f64 {
+        self.value_with_tempo(whole_notes, seconds, 120.0)
+    }
+
+    pub fn value_with_tempo(&mut self, whole_notes: f64, seconds: f64, bpm: f64) -> f64 {
         match self.source {
             Control::Value(value) => value,
-            Control::Lfo(modulation) => modulation.value(seconds),
+            Control::Lfo(modulation) => {
+                let start = *self.started_seconds.get_or_insert(seconds);
+                modulation.value(seconds - start)
+            }
             Control::Signal(signal) => self
                 .signal_state
-                .get_or_insert_with(|| SignalState::new(whole_notes, seconds))
-                .value(signal, whole_notes, seconds),
+                .get_or_insert_with(|| SignalState::new(seconds))
+                .value(signal, seconds),
+            Control::Fade {
+                from,
+                to,
+                seconds: duration,
+            } => {
+                let start = *self.started_seconds.get_or_insert(seconds);
+                from + (to - from) * ((seconds - start) / duration).clamp(0.0, 1.0)
+            }
             Control::Pattern(pattern) => {
                 let cycle: f64 = pattern.durations[..pattern.duration_count].iter().sum();
                 if whole_notes >= self.next_at + cycle {
@@ -208,14 +227,24 @@ impl Automation {
                     self.index = (self.index
                         + (cycles % pattern.value_count as u64) as usize * pattern.duration_count)
                         % pattern.value_count;
-                    self.value = pattern.values
-                        [(self.index + pattern.value_count - 1) % pattern.value_count];
+                    let index = (self.index + pattern.value_count - 1) % pattern.value_count;
+                    self.value = pattern.values[index]
+                        * if pattern.whole_notes[index] {
+                            240.0 / bpm
+                        } else {
+                            1.0
+                        };
                 }
                 for _ in 0..MAX_PATTERN {
                     if whole_notes + 1e-10 < self.next_at {
                         break;
                     }
-                    self.value = pattern.values[self.index];
+                    self.value = pattern.values[self.index]
+                        * if pattern.whole_notes[self.index] {
+                            240.0 / bpm
+                        } else {
+                            1.0
+                        };
                     self.next_at += pattern.durations[self.rhythm];
                     self.index = (self.index + 1) % pattern.value_count;
                     self.rhythm = (self.rhythm + 1) % pattern.duration_count;
@@ -239,6 +268,9 @@ pub enum Parameter {
     Glide,
     Q,
     Saturation,
+    Attack,
+    Release,
+    Time,
 }
 
 impl Parameter {
@@ -249,7 +281,9 @@ impl Parameter {
             Self::Frequency => (20.0, 10_000.0),
             Self::Cutoff => (20.0, 20_000.0),
             Self::Feedback => (0.0, 0.95),
-            Self::Decay => (0.0, 10.0),
+            Self::Decay => (0.0, 120.0),
+            Self::Attack | Self::Release => (1.0 / 384_000.0, 120.0),
+            Self::Time => (1.0 / 384_000.0, 2.0),
             Self::Glide => (0.0, 1000.0),
             Self::Q => (0.0, 1.0),
             Self::Saturation => (0.0, 100.0),
@@ -257,9 +291,9 @@ impl Parameter {
     }
     pub fn target_bounds(self, effect: bool) -> Result<(f64, f64), String> {
         let valid = if effect {
-            matches!(self, Self::Cutoff | Self::Feedback | Self::Mix)
+            matches!(self, Self::Cutoff | Self::Feedback | Self::Mix | Self::Time)
         } else {
-            !matches!(self, Self::Feedback | Self::Mix)
+            !matches!(self, Self::Feedback | Self::Mix | Self::Time)
         };
         if !valid {
             return Err("Parameter does not belong to its target".into());
@@ -276,6 +310,7 @@ impl Parameter {
                 Self::Cutoff => 0,
                 Self::Feedback => 1,
                 Self::Mix => 2,
+                Self::Time => 3,
                 _ => unreachable!("validated effect parameter"),
             }
         } else {
@@ -288,6 +323,8 @@ impl Parameter {
                 Self::Cutoff => 5,
                 Self::Q => 6,
                 Self::Saturation => 7,
+                Self::Attack => 8,
+                Self::Release => 9,
                 _ => unreachable!("validated synth parameter"),
             }
         }
@@ -441,6 +478,7 @@ struct RunningSequence {
     note_index: usize,
     duration_index: usize,
     next_at: f64,
+    started_seconds: f64,
 }
 
 #[derive(Clone, Copy)]
@@ -759,7 +797,7 @@ struct SynthSlot {
     sequence: Option<RunningSequence>,
     pending: Option<PendingChord>,
     chords: Option<RunningChords>,
-    controls: [Option<Automation>; 8],
+    controls: [Option<Automation>; 10],
     sample: Option<Arc<SampleData>>,
     routes: Routes,
     filter: [f64; 2],
@@ -774,7 +812,7 @@ impl Default for SynthSlot {
             sequence: None,
             pending: None,
             chords: None,
-            controls: [None; 8],
+            controls: [None; 10],
             sample: None,
             routes: Routes::default(),
             filter: [0.0; 2],
@@ -809,9 +847,11 @@ impl SynthSlot {
             (5, &mut self.config.cutoff),
             (6, &mut self.config.q),
             (7, &mut self.config.saturation),
+            (8, &mut self.config.attack),
+            (9, &mut self.config.release),
         ] {
             if let Some(control) = &mut self.controls[index] {
-                *value = control.value(position, seconds);
+                *value = control.value_with_tempo(position, seconds, bpm);
             }
         }
         if let Some(chord) = self.pending
@@ -842,7 +882,12 @@ impl SynthSlot {
             let gate = sequence.pattern.gates[sequence.duration_index];
             let note = if gate {
                 let note = if let Some(modulation) = sequence.pattern.modulation {
-                    Some(modulation.value(position).round().clamp(-28.0, 28.0) as i32)
+                    Some(
+                        modulation
+                            .value(seconds - sequence.started_seconds)
+                            .round()
+                            .clamp(-28.0, 28.0) as i32,
+                    )
                 } else {
                     sequence.pattern.notes[sequence.note_index]
                 };
@@ -860,13 +905,17 @@ impl SynthSlot {
         }
         let gain = self.controls[0]
             .as_mut()
-            .map_or(self.config.gain, |control| control.value(position, seconds));
+            .map_or(self.config.gain, |control| {
+                control.value_with_tempo(position, seconds, bpm)
+            });
         let pan = self.controls[1]
             .as_mut()
-            .map_or(self.config.pan, |control| control.value(position, seconds));
+            .map_or(self.config.pan, |control| {
+                control.value_with_tempo(position, seconds, bpm)
+            });
         let frequency = self.controls[2]
             .as_mut()
-            .map(|control| control.value(position, seconds));
+            .map(|control| control.value_with_tempo(position, seconds, bpm));
         let mut signal = 0.0;
         for voice in &mut self.voices[..self.config.voices] {
             signal += voice.sample(self.config, rate, frequency, self.sample.as_deref());
@@ -900,7 +949,7 @@ struct Effect {
     cursor: usize,
     filter: [f64; 2],
     routes: Routes,
-    controls: [Option<Automation>; 3],
+    controls: [Option<Automation>; 4],
 }
 
 impl Effect {
@@ -915,7 +964,7 @@ impl Effect {
             cursor: 0,
             filter: [0.0; 2],
             routes: Routes::default(),
-            controls: [None; 3],
+            controls: [None; 4],
         }
     }
     fn reset(&mut self) {
@@ -924,7 +973,7 @@ impl Effect {
         self.cursor = 0;
         self.filter = [0.0; 2];
         self.routes = Routes::default();
-        self.controls = [None; 3];
+        self.controls = [None; 4];
     }
     fn delayed(&self, offset: usize) -> [f64; 2] {
         let index = (self.cursor + self.buffer.len() - offset.min(self.buffer.len() - 1))
@@ -935,22 +984,36 @@ impl Effect {
             [0.0; 2]
         }
     }
-    fn sample(&mut self, input: [f64; 2], position: f64, seconds: f64, rate: f64) -> [f64; 2] {
+    fn sample(
+        &mut self,
+        input: [f64; 2],
+        position: f64,
+        seconds: f64,
+        rate: f64,
+        bpm: f64,
+    ) -> [f64; 2] {
         let cutoff = self.controls[0]
             .as_mut()
             .map_or(self.config.cutoff, |control| {
-                control.value(position, seconds)
+                control.value_with_tempo(position, seconds, bpm)
             });
         let feedback = self.controls[1]
             .as_mut()
             .map_or(self.config.feedback, |control| {
-                control.value(position, seconds)
+                control.value_with_tempo(position, seconds, bpm)
             });
         let mix = self.controls[2]
             .as_mut()
-            .map_or(self.config.mix, |control| control.value(position, seconds));
+            .map_or(self.config.mix, |control| {
+                control.value_with_tempo(position, seconds, bpm)
+            });
+        let time = self.controls[3]
+            .as_mut()
+            .map_or(self.config.time, |control| {
+                control.value_with_tempo(position, seconds, bpm)
+            });
         let wet = match self.config.kind {
-            EffectKind::Delay => self.delayed((self.config.time * rate).round().max(1.0) as usize),
+            EffectKind::Delay => self.delayed((time * rate).round().max(1.0) as usize),
             EffectKind::Reverb => {
                 let mut wet = [0.0; 2];
                 for (index, time) in [0.0297, 0.0371, 0.0411, 0.0437].iter().enumerate() {
@@ -1000,6 +1063,12 @@ impl Engine {
         if !(8_000..=384_000).contains(&sample_rate) {
             return Err("Sample rate must be from 8000 to 384000 Hz".into());
         }
+        let synths = (0..MAX_SYNTHS)
+            .map(|_| SynthSlot::default())
+            .collect::<Vec<_>>()
+            .into_boxed_slice()
+            .try_into()
+            .map_err(|_| "Cannot initialize the fixed synth slots")?;
         Ok(Self {
             sample_rate: f64::from(sample_rate),
             bpm: 120.0,
@@ -1010,7 +1079,7 @@ impl Engine {
             quantize: 0.0,
             running: true,
             volume: 0.8,
-            synths: Box::new(std::array::from_fn(|_| SynthSlot::default())),
+            synths,
             effects: std::array::from_fn(|_| Effect::new(sample_rate)),
             effect_order: std::array::from_fn(|index| index),
             harmony: None,
@@ -1129,6 +1198,7 @@ impl Engine {
                     note_index: 0,
                     duration_index: 0,
                     next_at: self.start_at(),
+                    started_seconds: self.seconds,
                 });
             }
             AudioCommand::Stop { id } => {
@@ -1247,6 +1317,7 @@ impl Engine {
                 self.whole_notes,
                 self.seconds,
                 self.sample_rate,
+                self.bpm,
             );
             self.effects[id].routes.send(signal, &mut sends, &mut mix);
         }
@@ -1266,12 +1337,220 @@ mod tests {
     use crate::scripting::Runtime;
 
     fn engine_with_script(script: &str) -> Engine {
-        let program = Runtime::new().unwrap().evaluate(script).unwrap();
-        let mut engine = Engine::new(48_000).unwrap();
+        engine_with_rate(script, 48_000)
+    }
+    fn engine_with_rate(script: &str, rate: u32) -> Engine {
+        let mut runtime = Runtime::new().unwrap();
+        runtime.set_sample_rate(rate).unwrap();
+        let program = runtime.evaluate(script).unwrap();
+        let mut engine = Engine::new(rate).unwrap();
         for command in program.audio {
             engine.apply(command).unwrap();
         }
         engine
+    }
+    #[test]
+    fn envelope_stages_and_delay_taps_use_their_documented_time_units() {
+        for bpm in [60, 120] {
+            let mut engine = engine_with_rate(
+                &format!(
+                    "Clock.bpm={bpm};var s=Synth({{attack:1/32,decay:1/4,release:ms(125),sustain:.5,hold:2}});\
+                 s.note(0);Hat({{decay:.125}});Delay({{time:1/8,feedback:0,mix:1}});"
+                ),
+                8000,
+            );
+            let config = engine.synths[0].config;
+            let whole_note = 240.0 / f64::from(bpm);
+            assert_eq!(config.attack, whole_note / 32.0);
+            assert_eq!(config.decay, whole_note / 4.0);
+            assert_eq!(config.release, 0.125);
+            assert_eq!(engine.synths[1].config.decay, 0.125);
+            for _ in 0..(config.attack * 8000.0).round() as usize {
+                engine.next_frame();
+            }
+            assert!((engine.synths[0].voices[0].level - 1.0).abs() < 1e-9);
+            for _ in 0..(config.decay * 4000.0).round() as usize {
+                engine.next_frame();
+            }
+            assert!((engine.synths[0].voices[0].level - 0.75).abs() < 1e-9);
+            let delay_frames = (whole_note / 8.0 * 8000.0).round() as usize;
+            let effect = &mut engine.effects[0];
+            for frame in 0..=delay_frames {
+                let input = if frame == 0 { [1.0; 2] } else { [0.0; 2] };
+                let output =
+                    effect.sample(input, 0.0, frame as f64 / 8000.0, 8000.0, f64::from(bpm));
+                assert_eq!(
+                    output,
+                    if frame == delay_frames {
+                        [1.0; 2]
+                    } else {
+                        [0.0; 2]
+                    }
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn time_property_sequences_convert_at_events_and_keep_explicit_sample_times() {
+        let mut engine = engine_with_rate(
+            "var s=Synth();s.decay.seq([1/8,1/8,ms(125),samples(1000)],1/4);",
+            8000,
+        );
+        for _ in 0..4000 {
+            engine.next_frame();
+        }
+        assert_eq!(engine.synths[0].config.decay, 0.25);
+        engine.apply(AudioCommand::Tempo(240.0)).unwrap();
+        assert_eq!(engine.synths[0].config.decay, 0.25);
+        engine.next_frame();
+        assert_eq!(engine.synths[0].config.decay, 0.125);
+        for _ in 0..4000 {
+            engine.next_frame();
+        }
+        assert_eq!(engine.synths[0].config.decay, 0.125);
+        assert_eq!(engine.synths[0].controls[3].unwrap().index, 0);
+    }
+
+    #[test]
+    fn generated_note_patterns_use_hertz_and_continue_at_their_captured_frequency() {
+        for bpm in [60, 120] {
+            let mut engine = engine_with_rate(
+                &format!("Clock.bpm={bpm};Synth().note.seq(sine(btof(4),7,0),1/4);"),
+                8000,
+            );
+            for _ in 0..(8000 * 60 / bpm) {
+                engine.next_frame();
+            }
+            engine.apply(AudioCommand::Tempo(240.0)).unwrap();
+            engine.next_frame();
+            assert_eq!(
+                engine.synths[0].voices[0].frequency,
+                Scale::Minor.frequency(48, 7)
+            );
+            for _ in 0..2000 {
+                engine.next_frame();
+            }
+            let degree = if bpm == 60 { 6 } else { 5 };
+            assert_eq!(
+                engine.synths[0].voices[0].frequency,
+                Scale::Minor.frequency(48, degree)
+            );
+        }
+        let mut engine = Engine::new(8000).unwrap();
+        for _ in 0..2000 {
+            engine.next_frame();
+        }
+        let program = Runtime::new()
+            .unwrap()
+            .evaluate("var s=Synth();s.gain=lfo(1,.1,.5);s.note.seq(sine(1,7,0),1/4);")
+            .unwrap();
+        for command in program.audio {
+            engine.apply(command).unwrap();
+        }
+        let time = engine.seconds();
+        let position = engine.position();
+        engine.next_frame();
+        assert_eq!(
+            engine.synths[0].voices[0].frequency,
+            Scale::Minor.frequency(48, 0)
+        );
+        assert_eq!(
+            engine.synths[0].controls[0].unwrap().value(position, time),
+            0.5
+        );
+    }
+
+    #[test]
+    fn native_signals_preserve_phase_through_tempo_changes_and_pause_but_reset_cleanly() {
+        let source = "var s=Synth();s.gain=gen(beats(4));s.pan=gen(cycle(btof(4)));";
+        let mut engine = engine_with_rate(source, 8000);
+        for _ in 0..4001 {
+            engine.next_frame();
+        }
+        let mut control = engine.synths[0].controls[0].unwrap();
+        assert!((control.value(engine.position(), engine.seconds()) - 0.2500625).abs() < 1e-9);
+        engine.apply(AudioCommand::Tempo(240.0)).unwrap();
+        for _ in 0..2000 {
+            engine.next_frame();
+        }
+        let clock = (engine.position(), engine.seconds());
+        let before = engine.synths[0].controls[0].unwrap();
+        let phase = before.signal_state.unwrap().value(
+            match before.source {
+                Control::Signal(signal) => signal,
+                _ => unreachable!(),
+            },
+            clock.1,
+        );
+        assert!((phase - 0.3750625).abs() < 1e-9);
+        engine.apply(AudioCommand::Transport(false)).unwrap();
+        for _ in 0..1000 {
+            assert_eq!(engine.next_frame(), [0.0; 2]);
+        }
+        assert_eq!((engine.position(), engine.seconds()), clock);
+        engine.apply(AudioCommand::Transport(true)).unwrap();
+        engine.next_frame();
+        assert!(
+            (engine.synths[0].controls[0]
+                .unwrap()
+                .value(engine.position(), engine.seconds())
+                - phase
+                - 0.0000625)
+                .abs()
+                < 1e-9
+        );
+        engine.reset();
+        let program = Runtime::new().unwrap().evaluate(source).unwrap();
+        for command in program.audio {
+            engine.apply(command).unwrap();
+        }
+        engine.next_frame();
+        let control = engine.synths[0].controls[0].as_mut().unwrap();
+        assert_eq!(control.value(0.0, 0.0), 0.0);
+    }
+
+    #[test]
+    fn acid_modulation_uses_a_ramp_and_fades_keep_their_captured_duration() {
+        let mut engine = engine_with_rate(
+            "var h=Hat();h.decay=gen(.02+cycle(beats(16)*4)*.0125);\
+             var s=Synth({gain:.4});s.gain.fade(0,null,1/4);",
+            8000,
+        );
+        for _ in 0..2001 {
+            engine.next_frame();
+        }
+        let position = engine.position();
+        let seconds = engine.seconds();
+        let gain = engine.synths[1].controls[0]
+            .as_mut()
+            .unwrap()
+            .value(position, seconds);
+        assert!((gain - 0.2001).abs() < 1e-9);
+        engine.apply(AudioCommand::Transport(false)).unwrap();
+        for _ in 0..1000 {
+            assert_eq!(engine.next_frame(), [0.0; 2]);
+        }
+        engine.apply(AudioCommand::Transport(true)).unwrap();
+        engine.apply(AudioCommand::Tempo(240.0)).unwrap();
+        for _ in 0..2000 {
+            engine.next_frame();
+        }
+        assert!(
+            (engine.synths[0].config.decay
+                - (0.02 + 0.0125 * (std::f64::consts::TAU / 16.0).sin()))
+            .abs()
+                < 1e-5
+        );
+        let position = engine.position();
+        let seconds = engine.seconds();
+        assert_eq!(
+            engine.synths[1].controls[0]
+                .as_mut()
+                .unwrap()
+                .value(position, seconds),
+            0.4
+        );
     }
     #[test]
     fn sequence_is_sample_accurate_and_tempo_changes_preserve_musical_position() {
@@ -1500,7 +1779,7 @@ mod tests {
         for _ in 0..6001 {
             assert!(engine.next_frame().iter().all(|sample| sample.is_finite()));
         }
-        assert_eq!(engine.synths[0].config.decay, 1.0 / 16.0);
+        assert_eq!(engine.synths[0].config.decay, 1.0 / 8.0);
         let voice = engine.synths[0].voices[0];
         assert!(voice.glide_frequency < voice.frequency);
         assert!(engine.synths[0].config.cutoff > 0.5);

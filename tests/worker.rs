@@ -1,6 +1,6 @@
 use ribber::{
     engine::AudioCommand,
-    worker::{Completion, Worker},
+    worker::{ClockSnapshot, Completion, Worker},
 };
 use std::{
     path::Path,
@@ -44,6 +44,26 @@ fn isolated_worker_preserves_globals_and_returns_validated_commands() {
         .submit("s.note(0);throw new Error('abort');".into(), ".".into())
         .unwrap();
     assert!(finish(&mut worker).is_err());
+}
+
+#[test]
+fn isolated_worker_converts_samples_using_the_audio_clock_snapshot() {
+    let mut worker = ready();
+    let clock = ClockSnapshot {
+        sample_rate: 96_000,
+        bpm: 60.0,
+        ..Default::default()
+    };
+    worker
+        .submit_with_clock(
+            "console.log([Clock.sampleRate,btos(2)]);Synth({decay:samples(24000)});".into(),
+            ".".into(),
+            clock,
+        )
+        .unwrap();
+    let program = finish(&mut worker).unwrap().program;
+    assert_eq!(program.logs[0].1, "[96000,192000]");
+    assert!(matches!(program.audio[0],AudioCommand::Create {config,..} if config.decay==0.25));
 }
 #[test]
 fn cancelling_pending_javascript_is_prompt_and_a_new_session_has_no_stale_objects() {

@@ -25,6 +25,7 @@ Tutorials often require separate selections, clearing between sections, or runni
 For example, `patternfilters.js` deliberately demonstrates a failing callback.
 The inventory records the first failure, not every missing feature.
 The task groups also cover later failures and silent differences.
+The inventory preserves the original audit; the manifest tracks current validation.
 
 Ribber must remain standalone and Rust-backed.
 Native sound and graphics approximations are acceptable.
@@ -105,22 +106,31 @@ The existing [acid regression](tests/features.rs) now uses the original fixture.
 The [rendered tutorial test](src/graphics.rs) checks carved geometry and frame movement.
 See [coverage commands](DOCUMENTATION.md#upstream-example-coverage) for offline and hardware-dependent checks.
 T30's source defects and prerequisites are recorded, but its tutorial rewrites remain pending.
-T02's signal-timing correction also remains pending.
+T02's signal-timing correction is now implemented below.
 
 ### T02: Correct musical time and signal timing
 
-- [ ] Resolve the `beats(period)` mismatch against the committed upstream implementation.
-- [ ] Separate a beat-driven ramp from beat-to-frequency conversion through `btof`.
-- [ ] Add `Clock.btos`, global `btos`, and the required sample-time conversions.
-- [ ] Verify envelope, delay, fade, and callback units individually.
-- [ ] Preserve phase across tempo changes and define pause/reset behavior.
+- [x] Resolve the `beats(period)` mismatch against the committed upstream implementation.
+- [x] Separate a beat-driven ramp from beat-to-frequency conversion through `btof`.
+- [x] Add `Clock.btos`, global `btos`, and the required sample-time conversions.
+- [x] Verify envelope, delay, fade, and callback units individually.
+- [x] Preserve phase across tempo changes and define pause/reset behavior.
 
 **Example:** upstream uses `gen((1 - beats(4)) * 16)` as an arpeggio ramp.
-Ribber currently computes `beats` as a frequency, not a ramp.
-This also affects the already-valid acid example's modulation.
+Ribber now implements this ramp and corrects the already-valid acid example's modulation.
 **Acceptance:** time traces match upstream semantics at two tempos and across a tempo change.
 Document any intentional native approximation separately.
 **Evidence:** [arp.js], lines 69-100; [polyphony.js], voice decay; [sounddesign_envelopes.js].
+
+**Implemented:** [native signals](src/signals.rs), [timing helpers](src/bootstrap.js), and [native timing tests](src/engine.rs).
+The pinned bundle defines `beats` through a unipolar `phasor(btof(period))`.
+Both helpers capture tempo when created; existing signals retain their phase and speed after tempo changes.
+Time-property sequences instead convert numeric values at each musical event.
+Clock conversions use the actual device sample rate through the [isolated worker](tests/worker.rs).
+Tests cover two tempos, tempo changes, envelope stages, delay taps, fades, callbacks, pause, and reset.
+The [manifest](compatibility/gibber/manifest.json) now records `monosynth.js` reaching its next unsupported preset.
+See [musical time and conversions](DOCUMENTATION.md#musical-time-and-conversions) for native differences and migration examples.
+Full generated note patterns, drum envelope equivalence, and upstream ADSR controls remain separate tasks.
 
 ### T03: Complete sequence identity, delays, and lifecycle
 
@@ -584,7 +594,7 @@ Native local-file examples do not need those browser-server instructions.
 - [x] Editable code overlay, offline Markdown help, and native packaging.
 
 These foundations do not imply full upstream compatibility.
-For example, acid validation must remain separate from T02's signal-timing correction.
+For example, acid validation must remain separate from its native signal-timing assertions.
 
 [acid.js]: https://github.com/gibber-cc/gibber/blob/f4ec1cce11134ca793eb82b2d73d600b5834f4b2/playground/examples/acid.js
 [arp.js]: https://github.com/gibber-cc/gibber/blob/f4ec1cce11134ca793eb82b2d73d600b5834f4b2/playground/examples/arp.js#L24

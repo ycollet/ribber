@@ -36,12 +36,19 @@ pub enum RawControl {
     Pattern {
         values: Vec<f64>,
         durations: Vec<f64>,
+        #[serde(default)]
+        whole_notes: Vec<bool>,
     },
     Lfo {
         modulation: Modulation,
     },
     Signal {
         expression: RawSignal,
+    },
+    Fade {
+        from: f64,
+        to: f64,
+        seconds: f64,
     },
 }
 
@@ -195,6 +202,12 @@ impl RawControl {
                 Ok(Control::Value(value))
             }
             Self::Signal { expression } => Ok(Control::Signal(expression.compile(min, max)?)),
+            Self::Fade { from, to, seconds } => {
+                range(from, min, max, "Fade start")?;
+                range(to, min, max, "Fade end")?;
+                range(seconds, 1.0 / 384_000.0, 120.0, "Fade seconds")?;
+                Ok(Control::Fade { from, to, seconds })
+            }
             Self::Lfo { modulation } => {
                 range(modulation.frequency, 0.0, 100.0, "LFO frequency")?;
                 range(
@@ -211,16 +224,36 @@ impl RawControl {
                 )?;
                 Ok(Control::Lfo(modulation))
             }
-            Self::Pattern { values, durations } => {
+            Self::Pattern {
+                values,
+                durations,
+                whole_notes,
+            } => {
                 if values.is_empty()
                     || values.len() > MAX_PATTERN
                     || durations.is_empty()
                     || durations.len() > MAX_PATTERN
+                    || (!whole_notes.is_empty() && whole_notes.len() != values.len())
                 {
                     return Err("Property patterns must contain 1 to 64 entries".into());
                 }
-                for value in &values {
-                    range(*value, min, max, "Property pattern")?;
+                for (index, value) in values.iter().enumerate() {
+                    if whole_notes.get(index).copied().unwrap_or(false) {
+                        range(
+                            *value * 240.0 / 20.0,
+                            min,
+                            max,
+                            "Slow-tempo property duration",
+                        )?;
+                        range(
+                            *value * 240.0 / 400.0,
+                            min,
+                            max,
+                            "Fast-tempo property duration",
+                        )?;
+                    } else {
+                        range(*value, min, max, "Property pattern")?;
+                    }
                 }
                 for value in &durations {
                     range(*value, 1.0 / 1024.0, 16.0, "Property duration")?;
@@ -230,9 +263,11 @@ impl RawControl {
                     value_count: values.len(),
                     durations: [0.0; MAX_PATTERN],
                     duration_count: durations.len(),
+                    whole_notes: [false; MAX_PATTERN],
                 };
                 pattern.values[..values.len()].copy_from_slice(&values);
                 pattern.durations[..durations.len()].copy_from_slice(&durations);
+                pattern.whole_notes[..whole_notes.len()].copy_from_slice(&whole_notes);
                 Ok(Control::Pattern(pattern))
             }
         }
@@ -401,10 +436,10 @@ impl Program {
                     id(slot, MAX_SYNTHS, "Synth")?;
                     range(config.gain, 0.0, 1.0, "Gain")?;
                     range(config.pan, -1.0, 1.0, "Pan")?;
-                    range(config.attack, 0.001, 10.0, "Attack")?;
-                    range(config.decay, 0.0, 10.0, "Decay")?;
+                    range(config.attack, 1.0 / 384_000.0, 120.0, "Attack seconds")?;
+                    range(config.decay, 0.0, 120.0, "Decay seconds")?;
                     range(config.sustain, 0.0, 1.0, "Sustain")?;
-                    range(config.release, 0.001, 10.0, "Release")?;
+                    range(config.release, 1.0 / 384_000.0, 120.0, "Release seconds")?;
                     range(config.hold, 0.0, 10.0, "Hold")?;
                     range(config.saturation, 0.0, 100.0, "Saturation")?;
                     range(config.glide, 0.0, 1000.0, "Glide milliseconds")?;
@@ -585,7 +620,7 @@ impl Program {
                 }
                 ScriptCommand::Effect { id: slot, config } => {
                     id(slot, MAX_EFFECTS, "Effect")?;
-                    range(config.time, 0.001, 2.0, "Delay time")?;
+                    range(config.time, 1.0 / 384_000.0, 2.0, "Delay seconds")?;
                     range(config.feedback, 0.0, 0.95, "Feedback")?;
                     range(config.mix, 0.0, 1.0, "Effect mix")?;
                     range(config.cutoff, 20.0, 20000.0, "Filter cutoff")?;
@@ -702,6 +737,17 @@ impl Runtime {
     pub fn set_base_dir(&mut self, path: PathBuf) {
         self.base_dir = path;
     }
+    pub fn set_sample_rate(&mut self, sample_rate: u32) -> Result<(), String> {
+        if !(8_000..=384_000).contains(&sample_rate) {
+            return Err("Sample rate must be from 8000 to 384000 Hz".into());
+        }
+        self.context
+            .eval(Source::from_bytes(&format!(
+                "Clock.__sampleRate={sample_rate};"
+            )))
+            .map_err(|error| format!("Cannot synchronize JavaScript sample rate: {error}"))?;
+        Ok(())
+    }
     pub fn evaluate_raw(&mut self, source: &str) -> Result<(Vec<ScriptCommand>, bool), String> {
         if source.len() > 64 * 1024 {
             return Err("Scripts must be at most 64 KiB".into());
@@ -751,7 +797,7 @@ impl Runtime {
         running: bool,
     ) -> Result<(Vec<ScriptCommand>, bool), String> {
         let source = format!(
-            "__ribberBegin();Clock.__time={time};Clock.__position={position};Clock.__bpm={bpm};Clock.__running={running};Out.__gain={volume};if(typeof onframe==='function')onframe(Clock.__time);"
+            "__ribberBegin();Clock.__time={time};Clock.__position={position};Clock.__bpm={bpm};Clock.__running={running};Out.__gain={volume};if(Clock.__running && typeof onframe==='function')onframe(Clock.__time);"
         );
         self.context
             .eval(Source::from_bytes(&source))
@@ -783,6 +829,81 @@ impl Runtime {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn time_conversions_use_quarter_notes_whole_notes_and_the_native_sample_rate() {
+        for rate in [8_000, 48_000, 96_000] {
+            let mut runtime = Runtime::new().unwrap();
+            runtime.set_sample_rate(rate).unwrap();
+            let program = runtime
+                .evaluate(
+                    "Clock.bpm=120;console.log([btos(2),Clock.btos(2),btof(4),stob(btos(2)),\
+                 time(1/4),time(ms(500)),time(samples(Clock.sampleRate)),mstos(500),\
+                 btoms(2),Clock.toSamples(1/4),Clock.sampleRate]);",
+                )
+                .unwrap();
+            let values: Vec<f64> = serde_json::from_str(&program.logs[0].1).unwrap();
+            let rate = f64::from(rate);
+            assert_eq!(
+                values,
+                [
+                    rate,
+                    rate,
+                    0.5,
+                    0.5,
+                    rate / 2.0,
+                    rate / 2.0,
+                    rate,
+                    rate / 2.0,
+                    1000.0,
+                    rate / 2.0,
+                    rate
+                ]
+            );
+            let program = runtime
+                .evaluate("Clock.bpm=60;console.log([btos(1),btof(4),time(1/4),btoms(1)]);")
+                .unwrap();
+            let values: Vec<f64> = serde_json::from_str(&program.logs[0].1).unwrap();
+            assert_eq!(values, [rate, 0.25, rate, 1000.0]);
+        }
+        for source in [
+            "btos(-1);",
+            "btof(0);",
+            "beats(null);",
+            "Clock.mstos(Infinity);",
+            "samples(NaN);",
+            "time({type:'seconds',value:1});",
+            "Delay({time:3});",
+            "Synth({decay:ms(121000)});",
+            "Synth().gain.fade(0,1,0);",
+            "Synth().gain.fade(0,1,1,2);",
+            "Synth().gain=gen(cycle(btof(Math.random())));",
+            "var ramp=phasor(1,0,{min:0});Synth().pan=gen(ramp);",
+        ] {
+            assert!(
+                Runtime::new().unwrap().evaluate(source).is_err(),
+                "{source}"
+            );
+        }
+    }
+
+    #[test]
+    fn frame_callbacks_use_transport_seconds_and_do_not_run_while_paused() {
+        let mut runtime = Runtime::new().unwrap();
+        runtime.set_sample_rate(96_000).unwrap();
+        runtime
+            .evaluate("onframe=t=>console.log([t,Clock.time,Clock.position,Clock.bpm,btos(1)]);")
+            .unwrap();
+        for (time, position, bpm) in [(0.5, 0.25, 120.0), (0.75, 0.5, 240.0)] {
+            let (commands, has_onframe) = runtime.frame(time, position, bpm, 0.8, true).unwrap();
+            let program = Program::from_commands(commands, Path::new("."), has_onframe).unwrap();
+            let values: Vec<f64> = serde_json::from_str(&program.logs[0].1).unwrap();
+            assert_eq!(values, [time, time, position, bpm, 96_000.0 * 60.0 / bpm]);
+            let (commands, has_onframe) = runtime.frame(time, position, bpm, 0.8, false).unwrap();
+            assert!(commands.is_empty());
+            assert!(has_onframe);
+        }
+    }
 
     #[test]
     fn demo_produces_native_audio_and_graphics_commands() {

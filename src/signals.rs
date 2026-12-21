@@ -21,7 +21,8 @@ pub enum RawSignal {
     Mul { left: Box<Self>, right: Box<Self> },
     Div { left: Box<Self>, right: Box<Self> },
     Cycle { value: Box<Self> },
-    Beats { value: Box<Self> },
+    Ramp { value: Box<Self> },
+    Phasor { value: Box<Self> },
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -33,7 +34,8 @@ enum Operation {
     Div,
     Constant(f64),
     Cycle,
-    Beats,
+    Ramp,
+    Phasor,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -75,17 +77,16 @@ impl RawSignal {
                 }
                 (Operation::Cycle, (-1.0, 1.0))
             }
-            Self::Beats { value } => {
+            Self::Ramp { value } | Self::Phasor { value } => {
                 let bounds = value.append(signal, depth + 1)?;
-                if bounds.0 < 1.0 / 64.0 || bounds.1 > 1024.0 {
-                    return Err(
-                        "beats periods must remain between 1/64 and 1024 quarter notes".into(),
-                    );
+                if bounds.0 < 0.0 || bounds.1 > 500.0 {
+                    return Err("Ramp frequency must remain between 0 and 500 Hz".into());
                 }
-                (
-                    Operation::Beats,
-                    (20.0 / 60.0 / bounds.1, 400.0 / 60.0 / bounds.0),
-                )
+                if matches!(self, Self::Ramp { .. }) {
+                    (Operation::Ramp, (0.0, 1.0))
+                } else {
+                    (Operation::Phasor, (-1.0, 1.0))
+                }
             }
             Self::Add { left, right }
             | Self::Sub { left, right }
@@ -131,27 +132,19 @@ impl RawSignal {
 pub struct SignalState {
     phases: [f64; MAX_NODES],
     seconds: f64,
-    position: f64,
 }
 
 impl SignalState {
-    pub fn new(position: f64, seconds: f64) -> Self {
+    pub fn new(seconds: f64) -> Self {
         Self {
             phases: [0.0; MAX_NODES],
-            position,
             seconds,
         }
     }
 
-    pub fn value(&mut self, signal: Signal, position: f64, seconds: f64) -> f64 {
+    pub fn value(&mut self, signal: Signal, seconds: f64) -> f64 {
         let dt = (seconds - self.seconds).max(0.0);
-        let beat_rate = if dt > 0.0 {
-            (position - self.position).max(0.0) * 4.0 / dt
-        } else {
-            2.0
-        };
         self.seconds = seconds;
-        self.position = position;
         let mut stack = [0.0; MAX_NODES];
         let mut count = 0;
         for (index, operation) in signal.operations[..signal.len].iter().enumerate() {
@@ -164,7 +157,16 @@ impl SignalState {
                     self.phases[index] = (self.phases[index] + stack[count - 1] * dt).fract();
                     stack[count - 1] = (self.phases[index] * std::f64::consts::TAU).sin();
                 }
-                Operation::Beats => stack[count - 1] = beat_rate / stack[count - 1],
+                Operation::Ramp => {
+                    self.phases[index] = (self.phases[index] + stack[count - 1] * dt).fract();
+                    stack[count - 1] = self.phases[index];
+                }
+                Operation::Phasor => {
+                    self.phases[index] = (self.phases[index] + 2.0 * stack[count - 1] * dt + 1.0)
+                        .rem_euclid(2.0)
+                        - 1.0;
+                    stack[count - 1] = self.phases[index];
+                }
                 operation => {
                     let right = stack[count - 1];
                     count -= 1;
@@ -180,6 +182,37 @@ impl SignalState {
             }
         }
         stack[0]
+    }
+}
+
+fn numeric_expression(
+    source: &Expression,
+    interner: &Interner,
+    depth: usize,
+) -> Result<String, String> {
+    if depth > 16 {
+        return Err("gen expressions may nest at most 16 levels".into());
+    }
+    let child = |node: &Expression| numeric_expression(node, interner, depth + 1);
+    match source {
+        Expression::Binary(binary)
+            if matches!(binary.op().to_string().as_str(), "+" | "-" | "*" | "/") =>
+        {
+            Ok(format!(
+                "({} {} {})",
+                child(binary.lhs())?,
+                binary.op(),
+                child(binary.rhs())?
+            ))
+        }
+        Expression::Parenthesized(value) => child(value.expression()),
+        Expression::Unary(value) if matches!(value.op().to_string().as_str(), "+" | "-") => {
+            Ok(format!("({}{})", value.op(), child(value.target())?))
+        }
+        Expression::Literal(_) | Expression::Identifier(_) | Expression::PropertyAccess(_) => {
+            Ok(source.to_interned_string(interner))
+        }
+        _ => Err("Time conversions inside gen require numeric expressions".into()),
     }
 }
 
@@ -214,8 +247,11 @@ fn expression(source: &Expression, interner: &Interner, depth: usize) -> Result<
         },
         Expression::Call(call) => {
             let name = call.function().to_interned_string(interner);
-            if !matches!(name.as_str(), "cycle" | "beats") || call.args().len() != 1 {
-                return Err("gen supports cycle(frequency) and beats(period) calls".into());
+            if !matches!(name.as_str(), "cycle" | "beats" | "phasor" | "btof") || call.args().len() != 1 {
+                return Err("gen supports cycle(frequency), beats(period), phasor(frequency), and btof(period) calls".into());
+            }
+            if matches!(name.as_str(), "beats" | "btof") {
+                return Ok(format!("{name}({})", numeric_expression(&call.args()[0], interner, depth + 1)?));
             }
             Ok(format!(
                 "__ribberSignal('{name}',{})",
@@ -226,7 +262,7 @@ fn expression(source: &Expression, interner: &Interner, depth: usize) -> Result<
             Ok(source.to_interned_string(interner))
         }
         _ => Err(
-            "Unsupported gen expression; use numbers, properties, arithmetic, cycle, and beats"
+            "Unsupported gen expression; use numbers, properties, arithmetic, cycle, beats, phasor, and btof"
                 .into(),
         ),
     }
@@ -326,23 +362,65 @@ mod tests {
     use crate::scripting::Runtime;
 
     #[test]
-    fn signal_arithmetic_tracks_time_and_tempo_without_phase_jumps() {
-        let raw = RawSignal::Add {
-            left: Box::new(RawSignal::Constant { value: 0.5 }),
-            right: Box::new(RawSignal::Mul {
-                left: Box::new(RawSignal::Cycle {
-                    value: Box::new(RawSignal::Beats {
-                        value: Box::new(RawSignal::Constant { value: 4.0 }),
-                    }),
-                }),
-                right: Box::new(RawSignal::Constant { value: 0.49 }),
-            }),
-        };
-        let signal = raw.compile(0.0, 1.0).unwrap();
-        let mut state = SignalState::new(0.0, 0.0);
-        assert!((state.value(signal, 0.25, 0.5) - 0.99).abs() < 1e-10);
-        assert!((state.value(signal, 0.75, 1.0) - 0.01).abs() < 1e-10);
-        assert!((state.value(signal, 0.75, 1.0) - 0.01).abs() < 1e-10);
+    fn ramps_and_frequency_conversion_match_pinned_upstream_time_traces() {
+        use crate::scripting::{RawControl, ScriptCommand};
+        for bpm in [60.0, 120.0] {
+            let mut runtime = Runtime::new().unwrap();
+            let (commands, _) = runtime
+                .evaluate_raw(&format!(
+                    "Clock.bpm={bpm};var s=Synth();s.pan=gen((1-beats(2*2))*16);\
+                 s.pan=gen(phasor(btof(4)));s.pan=gen(cycle(btof(4)));"
+                ))
+                .unwrap();
+            let signals: Vec<_> = commands
+                .into_iter()
+                .filter_map(|command| {
+                    if let ScriptCommand::Param {
+                        control: RawControl::Signal { expression },
+                        ..
+                    } = command
+                    {
+                        Some(expression.compile(-32.0, 32.0).unwrap())
+                    } else {
+                        None
+                    }
+                })
+                .collect();
+            let mut states = [SignalState::new(0.0); 3];
+            let period = 4.0 * 60.0 / bpm;
+            for (time, expected) in [
+                (0.0, [16.0, 0.0, 0.0]),
+                (period / 8.0, [14.0, 0.25, std::f64::consts::FRAC_1_SQRT_2]),
+                (period / 4.0, [12.0, 0.5, 1.0]),
+                (period / 2.0, [8.0, -1.0, 0.0]),
+                (period * 0.75, [4.0, -0.5, -1.0]),
+                (period, [16.0, 0.0, 0.0]),
+            ] {
+                if time == period / 2.0 {
+                    runtime.evaluate("Clock.bpm=240;").unwrap();
+                }
+                for (index, expected) in expected.into_iter().enumerate() {
+                    assert!(
+                        (states[index].value(signals[index], time) - expected).abs() < 1e-10,
+                        "tempo {bpm}, signal {index}, time {time}"
+                    );
+                    assert!((states[index].value(signals[index], time) - expected).abs() < 1e-10);
+                }
+            }
+            let (commands, _) = runtime.evaluate_raw("s.pan=gen(beats(4));").unwrap();
+            let ScriptCommand::Param {
+                control: RawControl::Signal { expression },
+                ..
+            } = commands.into_iter().next().unwrap()
+            else {
+                panic!("Expected a native signal");
+            };
+            let mut state = SignalState::new(period);
+            assert!(
+                (state.value(expression.compile(0.0, 1.0).unwrap(), period + 0.25) - 0.25).abs()
+                    < 1e-10
+            );
+        }
     }
 
     #[test]
@@ -357,7 +435,7 @@ mod tests {
         assert_eq!(program.logs[0].1, "after");
         Runtime::new()
             .unwrap()
-            .evaluate("var s=Synth();s.gain=gen(.1+cycle(.1)*.05);s.pan=gen(-cycle(.2)/2);")
+            .evaluate("var s=Synth();s.gain=gen(.1+cycle(.1)*.05);s.pan=gen(-cycle(.2)/2);s.pan=gen(cycle(btof(s.gain)));")
             .unwrap();
         let source = "// header\r\ngen(.5 + cycle(.1)*.2);\r\nconsole.log('after');";
         let rewritten = transform(source).unwrap();
