@@ -567,6 +567,19 @@ cargo test --all-targets --locked --quiet
 cargo clippy --all-targets --all-features --locked --quiet -- -D warnings
 ```
 
+The build workflow enables full Rust panic backtraces and runs tests serially with visible names.
+Small-stack audio threads also have names, which identify failures inside those threads.
+For example, reproduce these diagnostics in Windows PowerShell:
+
+```powershell
+$env:RUST_BACKTRACE = "full"
+cargo test --all-targets --locked -- --test-threads=1
+```
+
+Stack overflows and native memory faults can abort without a Rust backtrace.
+No Rust environment variable guarantees traces for these crashes.
+Use a native debugger, such as Windows Debugger (WinDbg), when a backtrace is unavailable.
+
 On a machine with a native GPU and audio device:
 
 ```sh

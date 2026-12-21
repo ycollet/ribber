@@ -411,6 +411,7 @@ mod tests {
         producer.push(batch.clone()).unwrap();
         let mut engine = Box::new(Engine::new(48_000).unwrap());
         std::thread::Builder::new()
+            .name("audio-maximum-batch".into())
             .stack_size(128 * 1024)
             .spawn(move || {
                 consume(&mut consumer, &mut engine, &Shared::default(), &mut 0);
@@ -434,6 +435,7 @@ mod tests {
         producer.push(batch.clone()).unwrap();
         let mut engine = Box::new(Engine::new(8000).unwrap());
         std::thread::Builder::new()
+            .name("audio-upstream-example".into())
             .stack_size(128 * 1024)
             .spawn(move || {
                 let shared = Shared::default();
