@@ -73,6 +73,29 @@ fn isolated_worker_preserves_globals_and_returns_validated_commands() {
 }
 
 #[test]
+fn isolated_worker_preserves_seed_progression_and_returns_native_random_patterns() {
+    let mut worker = ready();
+    let source = "Gibber.seed=42;console.log(rndf());var s=Synth[4]();s.chord.seq(Rndi(0,10,4),2);";
+    worker.submit(source.into(), ".".into()).unwrap();
+    let first = finish(&mut worker).unwrap().program;
+    assert!(first.audio.iter().any(|command| matches!(command,
+        AudioCommand::ChordSequence{pattern,..} if pattern.random.active())));
+    worker
+        .submit("console.log(rndf());".into(), ".".into())
+        .unwrap();
+    let next = finish(&mut worker).unwrap().program;
+    assert_ne!(first.logs, next.logs);
+    worker
+        .submit(
+            "Gibber.clear();Gibber.seed=42;console.log(rndf());".into(),
+            ".".into(),
+        )
+        .unwrap();
+    let replay = finish(&mut worker).unwrap().program;
+    assert_eq!(first.logs, replay.logs);
+}
+
+#[test]
 fn isolated_worker_converts_samples_using_the_audio_clock_snapshot() {
     let mut worker = ready();
     let clock = ClockSnapshot {

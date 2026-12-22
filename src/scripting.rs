@@ -49,6 +49,8 @@ pub enum RawControl {
         signal_indices: Vec<Option<u8>>,
         #[serde(default)]
         note_triggered: bool,
+        #[serde(default)]
+        random: Box<crate::random::RawPattern>,
     },
     Lfo {
         modulation: Modulation,
@@ -165,6 +167,8 @@ pub enum ScriptCommand {
         signals: Vec<RawSignal>,
         #[serde(default)]
         compatibility: Compatibility,
+        #[serde(default)]
+        random: crate::random::RawPattern,
     },
     Harmony {
         values: Vec<Harmony>,
@@ -194,6 +198,8 @@ pub enum ScriptCommand {
         signal_indices: Vec<Option<u8>>,
         #[serde(default)]
         compatibility: Compatibility,
+        #[serde(default)]
+        random: crate::random::RawPattern,
     },
     SequenceControl {
         target: SequenceTarget,
@@ -319,6 +325,7 @@ impl RawControl {
                 signals,
                 signal_indices,
                 note_triggered,
+                random,
             } => {
                 schedule.validate()?;
                 if values.is_empty()
@@ -331,7 +338,8 @@ impl RawControl {
                 }
                 for (index, value) in values.iter().enumerate() {
                     let Some(value) = value else { continue };
-                    if signal_indices.get(index).is_some_and(Option::is_some)
+                    if random.indices.get(index).is_some_and(Option::is_some)
+                        || signal_indices.get(index).is_some_and(Option::is_some)
                         || (signal.is_some() && signal_indices.is_empty())
                     {
                         continue;
@@ -390,6 +398,20 @@ impl RawControl {
                     signal_indices: compiled_indices,
                     note_triggered,
                     rests: [false; MAX_PATTERN],
+                    random: random.compile(
+                        values.len(),
+                        if whole_notes.iter().any(|value| *value) {
+                            min * if min >= 0.0 { 400.0 } else { 20.0 } / 240.0
+                        } else {
+                            min
+                        },
+                        if whole_notes.iter().any(|value| *value) {
+                            max * if max >= 0.0 { 20.0 } else { 400.0 } / 240.0
+                        } else {
+                            max
+                        },
+                        1,
+                    )?,
                 };
                 for (index, value) in values.into_iter().enumerate() {
                     pattern.values[index] = value.unwrap_or(0.0);
@@ -494,6 +516,7 @@ fn sequence(
         velocities: [1.0; MAX_PATTERN],
         signal: None,
         signal_indices: [None; MAX_PATTERN],
+        random: crate::random::Pattern::default(),
     };
     pattern.notes[..values.len()].copy_from_slice(&values);
     pattern.durations[..durations.len()].copy_from_slice(&durations);
@@ -882,6 +905,7 @@ impl Program {
                     schedule,
                     signals,
                     compatibility,
+                    random,
                 } => {
                     schedule.validate()?;
                     id(slot, MAX_SYNTHS, "Synth")?;
@@ -930,6 +954,12 @@ impl Program {
                             durations: durations(&rhythm)?,
                             duration_count: rhythm.len(),
                             signals: compiled_signals,
+                            random: random.compile(
+                                values.len(),
+                                -compatibility.degree_limit(),
+                                compatibility.degree_limit(),
+                                MAX_VOICES,
+                            )?,
                         },
                     })
                 }
@@ -974,6 +1004,7 @@ impl Program {
                     signals,
                     signal_indices,
                     compatibility,
+                    random,
                 } => {
                     schedule.validate()?;
                     id(slot, MAX_SYNTHS, "Synth")?;
@@ -1021,6 +1052,20 @@ impl Program {
                             )?;
                             pattern.signal = signal;
                             pattern.signal_indices = indices;
+                            pattern.random = random.compile(
+                                pattern.note_count,
+                                if matches!(target, SequenceTarget::Trigger { .. }) {
+                                    0.0
+                                } else {
+                                    minimum
+                                },
+                                if matches!(target, SequenceTarget::Trigger { .. }) {
+                                    compatibility.trigger_limit()
+                                } else {
+                                    maximum
+                                },
+                                1,
+                            )?;
                             pattern
                         },
                     })
@@ -1312,6 +1357,41 @@ impl Runtime {
             )
             .map_err(|error| format!("Cannot initialize signal validation: {error}"))?;
         context
+            .register_global_builtin_callable(
+                js_string!("__ribberRandom"),
+                4,
+                NativeFunction::from_fn_ptr(|_, args, context| {
+                    let source = args
+                        .first()
+                        .ok_or_else(|| {
+                            JsNativeError::typ().with_message("Random descriptor is required")
+                        })?
+                        .to_string(context)?
+                        .to_std_string_escaped();
+                    let generator: crate::random::Generator = serde_json::from_str(&source)
+                        .map_err(|error| JsNativeError::typ().with_message(error.to_string()))?;
+                    let min = args
+                        .get(2)
+                        .map_or(Ok(-1_000_000.0), |value| value.to_number(context))?;
+                    let max = args
+                        .get(3)
+                        .map_or(Ok(1_000_000.0), |value| value.to_number(context))?;
+                    generator
+                        .validate(min, max, MAX_PATTERN)
+                        .map_err(|error| JsNativeError::range().with_message(error))?;
+                    if !args.get(1).is_some_and(JsValue::to_boolean) {
+                        return Ok(JsValue::undefined());
+                    }
+                    let mut state = generator.seed;
+                    let mut values = [0.0; MAX_PATTERN];
+                    generator.sample(&mut state, &mut values);
+                    let result = serde_json::to_string(&(&values[..generator.count], state))
+                        .map_err(|error| JsNativeError::typ().with_message(error.to_string()))?;
+                    Ok(JsValue::from(JsString::from(result)))
+                }),
+            )
+            .map_err(|error| format!("Cannot initialize random generators: {error}"))?;
+        context
             .eval(Source::from_bytes(include_str!("bootstrap.js")))
             .map_err(|error| format!("Cannot initialize JavaScript: {error}"))?;
         Ok(Self {
@@ -1413,6 +1493,110 @@ impl Runtime {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn random_helpers_preserve_shapes_defaults_and_seeded_worker_state() {
+        let mut runtime = Runtime::new().unwrap();
+        let source = "Gibber.seed=42;console.log([rndf(),rndi(0,7,4),rndf(0,1,1),rndi(0,1,1),Rndi(0,7,4)(),Rndf()()]);";
+        let first = runtime.evaluate(source).unwrap();
+        let second = runtime.evaluate(source).unwrap();
+        assert_eq!(first.logs, second.logs);
+        let values: serde_json::Value = serde_json::from_str(&first.logs[0].1).unwrap();
+        assert!(values[0].is_number() && values[5].is_number());
+        assert_eq!(values[2].as_array().unwrap().len(), 1);
+        assert_eq!(values[3].as_array().unwrap().len(), 1);
+        let chord = values[4].as_array().unwrap();
+        for (index, value) in chord.iter().enumerate() {
+            assert!(!chord[..index].contains(value));
+        }
+        let first = runtime.evaluate("console.log(rndf());").unwrap();
+        let second = runtime.evaluate("console.log(rndf());").unwrap();
+        assert_ne!(first.logs, second.logs);
+        let program = runtime
+            .evaluate("console.log(rndi(0,0,4));console.log(Rndi(0,0,4,true)());")
+            .unwrap();
+        assert_eq!(program.logs[0].1, "[0,0,0,0]");
+        assert_eq!(program.logs[1].1, "[0,0,0,0]");
+    }
+
+    #[test]
+    fn random_sequences_distinguish_shuffle_immediate_values_and_native_generators() {
+        let mut runtime = Runtime::new().unwrap();
+        let program = runtime
+            .evaluate(
+                "Gibber.seed=4;var s=Synth[4]();var a=[0,0,7];a.rnd();console.log(a);\
+             s.note.seq(Pattern([0,2,4]).shuffle(),1/4);\
+             s.note.seq(rndi(0,7,4),1/4,1);\
+             s.notef.seq([Rndf(220,880),330].rnd(),[1/8,1/16].rnd());\
+             s.chord.seq(Rndi(0,10,4),Rndf(1/8,1/4));\
+             var g=Rndf(0,1);s.note.seq(g,1/4,2);s.note.seq([g,g],1/4,3);",
+            )
+            .unwrap();
+        assert_eq!(program.logs[0].1, "[0,0,7]");
+        let patterns: Vec<_> = program
+            .audio
+            .iter()
+            .filter_map(|command| match command {
+                AudioCommand::Sequence { pattern, .. } => Some(pattern),
+                _ => None,
+            })
+            .collect();
+        assert!(!patterns[0].random.active());
+        assert!(!patterns[1].random.active());
+        assert!(patterns[2].random.active());
+        let mut first = crate::random::State::new(&patterns[3].random);
+        let mut repeated = crate::random::State::new(&patterns[4].random);
+        for index in 0..8 {
+            let (mut a, mut b) = ([0.0; 8], [0.0; 8]);
+            first.sample(&patterns[3].random, 0, &mut a);
+            repeated.sample(&patterns[4].random, index % 2, &mut b);
+            assert_eq!(a, b);
+        }
+        assert!(program.audio.iter().any(|command| matches!(command,
+            AudioCommand::ChordSequence{pattern,..} if pattern.random.active())));
+    }
+
+    #[test]
+    fn random_requests_validate_uniqueness_target_bounds_counts_and_arguments() {
+        let mut runtime = Runtime::new().unwrap();
+        for source in ["rndi(0,1,3,false);", "Rndf(1,1,2,false);", "Rndi(0,1,3);"] {
+            assert!(
+                runtime
+                    .evaluate(source)
+                    .err()
+                    .expect("Invalid uniqueness accepted")
+                    .contains("unique"),
+                "{source}"
+            );
+        }
+        for source in [
+            "rndf(2,1);",
+            "rndf(NaN);",
+            "rndi(.5,2);",
+            "rndf(0,1,0);",
+            "Rndi(0,7,65,true);",
+            "rndf(0,1,2,'yes');",
+            "[0,1].rnd(1);",
+            "[].rnd();",
+            "Gibber.seed=-1;",
+            "Synth().note.seq(Rndi(0,7,2));",
+            "Synth().gain.seq(Rndf(0,2));",
+            "Synth().decay.seq(Rndf(1,11));",
+            "Synth[2]().chord.seq(Rndi(0,7,3));",
+            "Synth().note.seq(0,Rndf(0,1));",
+            "var a=gen(cycle(2));a.p0.seq(Rndf(0,1000000));",
+            "var b=Box().render();var a=gen(.5);b.size=a;a.p0.seq(Rndf(0,1));",
+        ] {
+            assert!(runtime.evaluate(source).is_err(), "{source}");
+        }
+        let program = runtime
+            .evaluate(
+                "var s=Synth();try{s.gain.seq(Rndf(0,2));}catch(error){console.log(error.message);}\
+             console.log(s.gain[0]===undefined);",
+            )
+            .unwrap();
+        assert!(program.logs[0].1.contains("exceeds"));
+        assert_eq!(program.logs[1].1, "true");
+    }
     use super::*;
 
     #[test]

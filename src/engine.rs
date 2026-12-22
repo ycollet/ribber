@@ -224,6 +224,7 @@ pub struct Sequence {
     pub velocities: [f64; MAX_PATTERN],
     pub signal: Option<Signal>,
     pub signal_indices: [Option<u8>; MAX_PATTERN],
+    pub random: crate::random::Pattern,
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -239,6 +240,7 @@ pub struct ChordPattern {
     pub durations: [f64; MAX_PATTERN],
     pub duration_count: usize,
     pub signals: Option<Signal>,
+    pub random: crate::random::Pattern,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize)]
@@ -285,6 +287,7 @@ pub struct ValuePattern {
     pub signal_indices: [Option<u8>; MAX_PATTERN],
     pub note_triggered: bool,
     pub rests: [bool; MAX_PATTERN],
+    pub random: crate::random::Pattern,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -775,6 +778,7 @@ struct RunningSequence {
     started_seconds: f64,
     signal_state: SignalState,
     current: [f64; MAX_VOICES],
+    random: crate::random::State,
 }
 
 #[derive(Clone, Copy)]
@@ -793,6 +797,7 @@ struct RunningChords {
     rhythm: usize,
     signal_state: SignalState,
     current: [f64; MAX_VOICES],
+    random: crate::random::State,
 }
 
 #[derive(Clone, Copy)]
@@ -1994,6 +1999,7 @@ impl Engine {
                 started_seconds: self.seconds,
                 signal_state: SignalState::new(self.seconds),
                 current: [0.0; MAX_VOICES],
+                random: crate::random::State::new(&pattern.random),
             }),
         )
     }
@@ -2018,6 +2024,7 @@ impl Engine {
                 rhythm: 0,
                 signal_state: SignalState::new(self.seconds),
                 current: [0.0; MAX_VOICES],
+                random: crate::random::State::new(&pattern.random),
             }),
         )
     }
@@ -2623,14 +2630,23 @@ impl Engine {
                         else {
                             unreachable!("validated note target")
                         };
-                        let duration = notes.pattern.durations[notes.duration_index];
+                        let (duration, rhythm) = notes.random.duration(
+                            &notes.pattern.random,
+                            &notes.pattern.durations[..notes.pattern.duration_count],
+                            notes.duration_index,
+                        );
                         let kind = match sequence.target {
                             SequenceTarget::Notef { .. } => PitchKind::Frequency,
                             SequenceTarget::Notec { .. } => PitchKind::Continuous,
                             _ => PitchKind::Degree,
                         };
-                        let velocity = notes.pattern.velocities[notes.note_index];
-                        if notes.pattern.gates[notes.duration_index] {
+                        if notes.pattern.gates[rhythm] {
+                            let index = notes.random.index(
+                                &notes.pattern.random,
+                                notes.note_index,
+                                notes.pattern.note_count,
+                            );
+                            let velocity = notes.pattern.velocities[index];
                             let degree = notes
                                 .pattern
                                 .modulation
@@ -2643,19 +2659,40 @@ impl Engine {
                                         value
                                     }
                                 })
-                                .or(notes.pattern.notes[notes.note_index]);
-                            let (degree, velocity) = if let Some(index) =
-                                notes.pattern.signal_indices[notes.note_index]
+                                .or(notes.pattern.notes[index]);
+                            let (degree, velocity) =
+                                if let Some(index) = notes.pattern.signal_indices[index] {
+                                    let current = notes.current[usize::from(index)];
+                                    if matches!(sequence.target, SequenceTarget::Trigger { .. }) {
+                                        (if current > 0.0 { Some(0.0) } else { None }, current)
+                                    } else {
+                                        (
+                                            Some(if matches!(kind, PitchKind::Degree) {
+                                                (current + 0.5).floor()
+                                            } else {
+                                                current
+                                            }),
+                                            velocity,
+                                        )
+                                    }
+                                } else {
+                                    (degree, velocity)
+                                };
+                            let mut generated = [0.0; MAX_VOICES];
+                            let (degree, velocity) = if notes
+                                .random
+                                .sample(&notes.pattern.random, index, &mut generated)
+                                .is_some()
                             {
-                                let current = notes.current[usize::from(index)];
+                                let value = generated[0];
                                 if matches!(sequence.target, SequenceTarget::Trigger { .. }) {
-                                    (if current > 0.0 { Some(0.0) } else { None }, current)
+                                    (if value > 0.0 { Some(0.0) } else { None }, value)
                                 } else {
                                     (
                                         Some(if matches!(kind, PitchKind::Degree) {
-                                            (current + 0.5).floor()
+                                            (value + 0.5).floor()
                                         } else {
-                                            current
+                                            value
                                         }),
                                         velocity,
                                     )
@@ -2686,7 +2723,12 @@ impl Engine {
                         let SequenceTarget::Chord { id } = sequence.target else {
                             unreachable!("validated chord target")
                         };
-                        let mut chord = chords.pattern.chords[chords.index];
+                        let index = chords.random.index(
+                            &chords.pattern.random,
+                            chords.index,
+                            chords.pattern.count,
+                        );
+                        let mut chord = chords.pattern.chords[index];
                         if chords.pattern.signals.is_some() {
                             for (index, degree) in
                                 chord.degrees[..chord.count].iter_mut().enumerate()
@@ -2694,10 +2736,25 @@ impl Engine {
                                 *degree = (chords.current[index] + 0.5).floor() as i32;
                             }
                         }
-                        let duration = chords.pattern.durations[chords.rhythm];
+                        let mut degrees = chord.degrees.map(f64::from);
+                        if let Some(count) =
+                            chords
+                                .random
+                                .sample(&chords.pattern.random, index, &mut degrees)
+                        {
+                            chord.count = count;
+                            for degree in &mut degrees[..count] {
+                                *degree = (*degree + 0.5).floor();
+                            }
+                        }
+                        let (duration, _) = chords.random.duration(
+                            &chords.pattern.random,
+                            &chords.pattern.durations[..chords.pattern.duration_count],
+                            chords.rhythm,
+                        );
                         self.events[event_count] = Some(NoteEvent {
                             id,
-                            degrees: chord.degrees.map(f64::from),
+                            degrees,
                             kind: PitchKind::Degree,
                             count: chord.count,
                             gate: Some(duration * 240.0 / self.bpm * 0.8),
@@ -3396,6 +3453,105 @@ mod tests {
             engine.apply(command).unwrap();
         }
         engine
+    }
+    #[test]
+    fn seeded_random_notes_timings_and_properties_reproduce_native_audio() {
+        let source = |seed| {
+            format!(
+                "Gibber.seed={seed};var s=Synth({{decay:.1,gain:.2}});\
+            s.notef.seq([Rndf(220,880),330,440].rnd(),[1/64,1/128].rnd());\
+            s.gain.seq(Rndf(.1,.3),1/128);"
+            )
+        };
+        let mut first = engine_with_rate(&source(42), 8000);
+        let mut second = engine_with_rate(&source(42), 8000);
+        let mut different = engine_with_rate(&source(43), 8000);
+        let mut changed = false;
+        for _ in 0..8000 {
+            let a = first.next_frame();
+            assert_eq!(a, second.next_frame());
+            changed |= a != different.next_frame();
+            assert!(a.iter().all(|value| value.is_finite()));
+        }
+        assert!(changed);
+    }
+
+    #[test]
+    fn random_chords_pan_time_properties_and_signal_parameters_sample_fresh_values() {
+        let mut engine = engine_with_rate(
+            "Gibber.seed=42;Gibber.compatibility='upstream';var s=Synth[4]({decay:.1});\
+             s.chord.seq(Rndi(0,3,4),1/64);s.pan.seq(Rndi(0,1),1/64);\
+             s.decay.seq(Rndf(.01,.02),1/64);var a=gen(cycle(2));a.p0.seq(Rndf(1,4),1/64);",
+            8000,
+        );
+        let mut negative = false;
+        let mut positive = false;
+        let mut previous = None;
+        let mut changed = false;
+        for frame in 0..4001 {
+            assert!(engine.next_frame().iter().all(|value| value.is_finite()));
+            let pan = engine.synths[0].controls[1]
+                .unwrap()
+                .value(engine.position(), engine.seconds());
+            assert!(pan == -1.0 || pan == 1.0, "{pan}");
+            negative |= pan == -1.0;
+            positive |= pan == 1.0;
+            let decay = engine.synths[0].controls[3]
+                .unwrap()
+                .value(engine.position(), engine.seconds());
+            assert!((0.02..=0.04).contains(&decay), "{decay}");
+            if frame % 250 == 0 {
+                let frequencies = engine.synths[0].voices.map(|voice| voice.frequency);
+                let chord = &frequencies[..4];
+                for (index, value) in chord.iter().enumerate() {
+                    assert!(!chord[..index].contains(value));
+                }
+                changed |= previous.is_some_and(|last| last != frequencies);
+                previous = Some(frequencies);
+            }
+        }
+        assert!(negative && positive && changed);
+        assert!(!engine.take_signal_error());
+    }
+
+    #[test]
+    fn stopping_random_sequences_preserves_their_stream_until_restart_and_clear() {
+        let mut engine = engine_with_rate("Gibber.seed=42;Synth().note.seq(Rndi(0,7),1/64);", 8000);
+        engine.next_frame();
+        let state = match engine.sequences[0].unwrap().body {
+            SequenceBody::Notes(notes) => notes.random,
+            _ => panic!("Expected a note sequence"),
+        };
+        engine
+            .apply(AudioCommand::SequenceControl {
+                target: SequenceTarget::Note { id: 0 },
+                number: Some(0),
+                action: SequenceAction::Stop,
+                delay: 0.0,
+            })
+            .unwrap();
+        for _ in 0..1000 {
+            engine.next_frame();
+        }
+        let SequenceBody::Notes(notes) = engine.sequences[0].unwrap().body else {
+            panic!("Expected notes");
+        };
+        assert_eq!(notes.random, state);
+        engine
+            .apply(AudioCommand::SequenceControl {
+                target: SequenceTarget::Note { id: 0 },
+                number: Some(0),
+                action: SequenceAction::Start,
+                delay: 0.0,
+            })
+            .unwrap();
+        engine.next_frame();
+        let SequenceBody::Notes(notes) = engine.sequences[0].unwrap().body else {
+            panic!("Expected notes");
+        };
+        assert_ne!(notes.random, state);
+        engine.reset();
+        assert_eq!(engine.sequence_count, 0);
     }
     #[test]
     fn generated_notes_and_callable_chords_sample_native_graphs() {

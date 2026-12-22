@@ -309,7 +309,8 @@ Define callable generators before assigning them to sequences.
 Ordinary calls retain their original JavaScript behavior.
 For example, `f=()=>3; f()` still returns `3`.
 Ribber builds the signal when registering the sequence; it never invokes the function from audio rendering.
-State changes, loops, arbitrary function calls, and generated timings remain unsupported.
+State changes, loops, and arbitrary function calls remain unsupported.
+Only the random helpers below support generated timings.
 For example, `synth.note.seq(()=>++counter, 1/4)` fails explicitly.
 
 Generated chord arrays share one bounded signal graph.
@@ -354,6 +355,73 @@ The Tidal-style parser supports integer notes, `~` rests, `[]` subdivisions, `<>
 Pattern expansion has fixed limits.
 For example, `melody.note.tidal("0 ~ [2 4]", 1/4)` combines notes, a rest, and a subdivision.
 It is not full TidalCycles or Gibber's complete pattern language.
+
+### Random values and patterns
+
+Lowercase helpers sample once in the JavaScript worker.
+For example, `synth.note.seq(rndi(0,7,4),1/8)` repeats the same four sampled notes.
+`rndf()` returns a float; `rndi()` returns an integer.
+Both default to bounds `0` and `1`, with repeats allowed.
+For example, `rndi(0,0,4)` returns `[0,0,0,0]`.
+An explicit count always returns an array, including count one.
+For example, `rndf(0,1,1)` returns a one-element array.
+Counts must be integers from `1` to `64`.
+Bounds must remain within `-1000000` and `1000000`; integer helpers require integer endpoints.
+For example, `rndi(-7,7,4,false)` produces four distinct integers.
+Integer sampling rounds an interpolated value, matching the pinned implementation.
+For example, `rndi(0,2)` selects the middle integer twice as often as either endpoint.
+
+Uppercase helpers return callable generators and sample fresh values at native sequence events.
+For example, `synth.note.seq(Rndi(0,7),1/8)` chooses a new degree for each note.
+`Rndf` allows repeats by default; `Rndi` forbids repeats within each generated array.
+Both return scalars when count is omitted or equals one.
+For example, `Rndf(.1,.5)()` samples one float immediately.
+Larger counts produce chord arrays, limited by the instrument's configured voices.
+For example, `Synth[4]('cry').chord.seq(Rndi(0,10,4),2)` produces fresh four-note chords.
+Uniqueness applies within each array, not between successive events.
+For example, successive calls to `Rndi(0,1)` can return the same integer.
+Impossible uniqueness requests fail instead of silently enabling repeats.
+For example, `Rndi(0,1,3)` fails because the range contains only two integers.
+Very narrow float ranges resolve collisions using unused representable values, avoiding unbounded retries.
+For example, `Rndf(1,1,2,false)` fails because only one distinct value exists.
+
+Array `.rnd()` selects an entry afresh without changing the array's order.
+Duplicate entries provide weights.
+For example, `synth.note.seq([0,0,0,7].rnd(),1/8)` selects zero about three-quarters of the time.
+Values and timings use separate random streams.
+For example, `synth.note.seq([0,2].rnd(),[1/8,1/16].rnd())` randomizes both independently.
+Scalar timing generators must stay within `1/1024` and `16` whole notes.
+For example, `synth.note.seq(0,Rndf(1/16,1/8))` generates fresh timing values.
+The `.rnd()` method accepts no arguments; live array edits remain separate work.
+For example, `[0,1].rnd(2)` fails explicitly.
+`Pattern.shuffle()` instead prepares one permutation before sequencing.
+For example, `synth.note.seq(Pattern([0,2,4]).shuffle(),1/8)` repeats that fixed order.
+
+Set `Gibber.seed` to an unsigned 32-bit integer to reproduce worker sampling and newly registered sequences.
+For example, `Gibber.seed=42; synth.note.seq(Rndi(0,7),1/8)` captures a reproducible stream.
+The seed getter returns the last configured seed, not the advancing random state.
+For example, `Gibber.seed=42; rndf(); console.log(Gibber.seed)` prints `42`.
+Worker state persists across evaluations; existing sequences retain their captured streams after seed changes.
+For example, changing `Gibber.seed` does not replace an already-running melody.
+Stopping preserves sequence random state; restarting continues it.
+For example, `synth.note[0].stop().start()` does not restart the random stream.
+Clearing removes sequences without resetting the worker seed.
+For example, call `Gibber.clear(); Gibber.seed=42` before reproducing a complete setup.
+Signal noise uses its existing independent state.
+For example, `Gibber.seed=42` does not reseed `gen(noise())`.
+
+Random generators also support properties, graphics, and shared signal parameters.
+For example, `Box().render().size.seq(Rndf(.5,1),1/8)` changes size at each event.
+Generated ranges must satisfy each target's native bounds.
+For example, `synth.gain.seq(Rndf(0,2))` fails because gain cannot exceed one.
+Musical duration properties validate ranges across every supported tempo.
+For example, `synth.decay.seq(Rndf(.01,.02),1/8)` follows whole-note duration rules.
+Upstream pan conversion preserves integer choices.
+For example, upstream `synth.pan.seq(Rndi(0,1))` selects only the two stereo endpoints.
+Each pattern supports eight random generators; scalar sequences reject multi-value outputs.
+For example, `synth.note.seq(Rndi(0,7,4),1/8)` fails; use `chord.seq` instead.
+Native events use fixed storage and never invoke JavaScript during rendering.
+For example, a four-note generator consumes its captured native stream when its chord triggers.
 
 ### Musical time and conversions
 
@@ -1103,13 +1171,17 @@ cargo test --test upstream --test features --locked -- --nocapture
 ```
 
 Whole-file checks use a fresh process for each file.
-The manifest also defines 55 isolated tutorial cases through inclusive, one-based line ranges.
+The manifest also defines 66 isolated tutorial cases through inclusive, one-based line ranges.
 For example, `graphics-sphere` selects line 26 from `graphics.intro.js`.
 Native checks cover audio, musical onsets, geometry sequences, frame callbacks, and the full acid harmony cycle.
 T07 adds unchanged FM, Conga, Pluck, Bleep, and Earshred tutorial selections with native audio checks.
 T08 adds unchanged PWM, ADSR, exponential envelope, filter multiplier, biquad, and three-oscillator Monosynth selections.
 T09 adds nine unchanged scale, tuning, Roman-suffix, and pitch-entry selections.
 T11 adds nine selections for mutable arpeggios, waveform-first LFOs, additive modulation, noise, and sample-and-hold.
+T12 adds eleven selections for weighted patterns, immediate sampling, random generators, chords, and envelope controls.
+Random checks use seed `42` without changing the pinned source.
+For example, the seeded whole `random.js` check reaches its unsupported Freesound call at line `76`.
+The whole Monosynth and envelope tutorials now validate.
 For example, `arpeggio-native-degree-limit` records the preserved 28-degree bound.
 The cases distinguish supported behavior, known gaps, and blocked sections.
 For example, `mutable-octave` confirms that assigning `-2` lowers the native pitch by two octaves.

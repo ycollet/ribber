@@ -708,6 +708,41 @@ mod tests {
     use crate::scripting::Runtime;
 
     #[test]
+    fn random_graphics_properties_reproduce_each_event_without_static_cycle_skipping() {
+        let program=Runtime::new().unwrap().evaluate(
+            "Gibber.seed=42;var b=Box().render();b.size.seq([Rndf(.5,1),1.5,1.5].rnd(),[1/64,1/128].rnd());").unwrap();
+        let (mut first, mut second) = (World::default(), World::default());
+        for command in program.graphics {
+            first.apply(command.clone(), 0.0).unwrap();
+            second.apply(command, 0.0).unwrap();
+        }
+        let mut generated = false;
+        let mut weighted = false;
+        for index in 0..1000 {
+            let seconds = f64::from(index) * 0.01;
+            first.tick(seconds / 2.0, seconds).unwrap();
+            second.tick(seconds / 2.0, seconds).unwrap();
+            let a = first.scene.nodes[0].parameters[0];
+            assert_eq!(a, second.scene.nodes[0].parameters[0]);
+            assert!((0.5..=1.5).contains(&a));
+            generated |= a < 1.0;
+            weighted |= a == 1.5;
+        }
+        assert!(generated && weighted);
+        let program=Runtime::new().unwrap().evaluate(
+            "Gibber.seed=42;var b=Box().render();var a=gen(1);b.size=a;a.p0.seq(Rndf(.5,1),1/8);").unwrap();
+        let mut world = World::default();
+        for command in program.graphics {
+            world.apply(command, 0.0).unwrap();
+        }
+        for index in 0..100 {
+            let seconds = f64::from(index) * 0.1;
+            world.tick(seconds / 2.0, seconds).unwrap();
+            assert!((0.5..=1.0).contains(&world.scene.nodes[0].parameters[0]));
+        }
+    }
+
+    #[test]
     fn t11_audio_snapshots_share_phase_without_overriding_new_graph_versions() {
         let mut runtime = Runtime::new().unwrap();
         let program = runtime

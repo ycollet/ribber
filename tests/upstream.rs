@@ -271,6 +271,13 @@ fn corpus_preserves_all_pinned_sources_and_records_every_disposition() {
 #[test]
 fn whole_files_match_recorded_validation_not_a_compatibility_percentage() {
     for example in manifest().examples {
+        if example.path == "playground/examples/random.js" {
+            let error = seeded_whole_file(&example.path).err();
+            example
+                .validation
+                .assert_result(&example.path, error.as_deref());
+            continue;
+        }
         let output = Command::new(env!("CARGO_BIN_EXE_ribber"))
             .arg("check")
             .arg(fixture(&example.path))
@@ -302,6 +309,41 @@ fn whole_files_match_recorded_validation_not_a_compatibility_percentage() {
             }
         );
     }
+}
+
+fn seeded_whole_file(path: &str) -> Result<Program, String> {
+    use std::{
+        thread,
+        time::{Duration, Instant},
+    };
+    let mut worker =
+        ribber::worker::Worker::spawn(std::path::Path::new(env!("CARGO_BIN_EXE_ribber")))?;
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while !worker.ready() {
+        worker.poll()?;
+        if Instant::now() > deadline {
+            return Err("Seeded validation worker timed out".into());
+        }
+        thread::sleep(Duration::from_millis(2));
+    }
+    let mut result = None;
+    for source in [
+        "Gibber.seed=42;".to_owned(),
+        fs::read_to_string(fixture(path)).unwrap(),
+    ] {
+        worker.submit(source, root().join("examples"))?;
+        loop {
+            if let Some(completion) = worker.poll()? {
+                result = Some(completion.program);
+                break;
+            }
+            if Instant::now() > deadline {
+                return Err("Seeded validation worker timed out".into());
+            }
+            thread::sleep(Duration::from_millis(2));
+        }
+    }
+    result.ok_or_else(|| "Seeded validation returned no program".into())
 }
 
 fn render(program: Program, frames: usize) -> Vec<[f32; 2]> {
@@ -446,6 +488,7 @@ fn isolated_tutorial_cases_check_native_behavior_and_expose_known_gaps() {
     for case in manifest().cases {
         let mut runtime = Runtime::new().unwrap();
         runtime.set_base_dir(root().join("examples"));
+        runtime.evaluate("Gibber.seed=42;").unwrap();
         let result = runtime.evaluate(&selection(&case.path, &case.ranges));
         case.validation
             .assert_result(&case.id, result.as_ref().err().map(String::as_str));

@@ -370,15 +370,26 @@ See [shared signals and additive modulation](DOCUMENTATION.md#shared-signals-and
 
 ### T12: Add random value and pattern generators
 
-- [ ] Add `rndf`, `rndi`, `Rndf`, and `Rndi`.
-- [ ] Support count, uniqueness, repeat allowance, and generated chord arrays.
-- [ ] Add array `.rnd()` for weighted random values and timings.
-- [ ] Keep one-time shuffling distinct from choosing a fresh value for each event.
+- [x] Add `rndf`, `rndi`, `Rndf`, and `Rndi`.
+- [x] Support count, uniqueness, repeat allowance, and generated chord arrays.
+- [x] Add array `.rnd()` for weighted random values and timings.
+- [x] Keep one-time shuffling distinct from choosing a fresh value for each event.
 
 **Example:** `Synth[4]('cry').chord.seq(Rndi(0, 10, 4), 2)`.
 **Acceptance:** seeded cases reproduce sequences and impossible uniqueness requests report errors.
 **Evidence:** [random.js], [sounddesign_envelopes.js], [freesound.js], [soundfont.js].
 **Dependencies:** T04, T11.
+
+Native events sample captured random streams without JavaScript calls or callback allocations.
+Seeded checks cover notes, weighted timings, chords, properties, graphics, and shared signal parameters.
+Stopping preserves random state; clearing reclaims sequence slots.
+Fixed storage preserves the 128 KiB callback stack at 64-sequence capacity.
+Lowercase helpers preserve pinned repeat defaults; impossible uniqueness requests fail explicitly.
+Eleven unchanged selections extend the native compatibility corpus.
+The whole Monosynth and envelope tutorials now validate.
+The seeded random tutorial reaches its external Freesound dependency.
+Sound bank assets and the unchanged Soundfont source defect remain separate blockers.
+See [random values and patterns](DOCUMENTATION.md#random-values-and-patterns).
 
 ### T13: Make patterns live and sequence their transformations
 

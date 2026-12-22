@@ -869,4 +869,46 @@ mod tests {
             .unwrap();
         assert!(batches.iter().all(|batch| Arc::strong_count(batch) == 1));
     }
+
+    #[test]
+    fn t12_random_patterns_fit_the_small_audio_stack_at_sequence_capacity() {
+        let mut runtime = Runtime::new().unwrap();
+        let mut engine = Box::new(Engine::new(8000).unwrap());
+        for command in runtime
+            .evaluate("Gibber.seed=42;var s=Synth[8]();")
+            .unwrap()
+            .audio
+        {
+            engine.apply(command).unwrap();
+        }
+        let mut batches = Vec::new();
+        for start in [0, 4] {
+            let program=runtime.evaluate(&format!("for(var i={start};i<{};i++){{\
+                s.note.seq([Rndi(0,7),Rndi(0,7),Rndi(0,7),Rndi(0,7),Rndi(0,7),Rndi(0,7),Rndi(0,7),Rndi(0,7)].rnd(),[1/64,1/128].rnd(),i);\
+                s.chord.seq(Rndi(0,7,8),Rndf(1/128,1/64),i);\
+                for(var property of ['gain','pan','pulsewidth','loudness','filterMult','glide'])s[property].seq(Rndf(.1,.5),1/64,i);\
+            }}",start+4)).unwrap();
+            batches.push(Arc::new(CommandBatch::new(&program.audio).unwrap()));
+        }
+        let (mut producer, mut consumer) = RingBuffer::new(4);
+        for batch in &batches {
+            producer.push(batch.clone()).unwrap();
+        }
+        std::thread::Builder::new()
+            .name("t12-random-capacity".into())
+            .stack_size(128 * 1024)
+            .spawn(move || {
+                let shared = Shared::default();
+                consume(&mut consumer, &mut engine, &shared, &mut 0);
+                assert!(!shared.command_error.load(Ordering::Acquire));
+                for _ in 0..1000 {
+                    assert!(engine.next_frame().iter().all(|value| value.is_finite()));
+                }
+                engine.reset();
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+        assert!(batches.iter().all(|batch| Arc::strong_count(batch) == 1));
+    }
 }

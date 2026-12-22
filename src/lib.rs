@@ -8,6 +8,7 @@ pub mod help;
 pub mod highlighting;
 pub mod music;
 pub mod patterns;
+pub mod random;
 pub mod scripting;
 pub mod sequencing;
 pub mod signals;

@@ -198,6 +198,7 @@ pub struct ValueSequence {
     rhythm: usize,
     signal_state: Option<SignalState>,
     current: [f64; 8],
+    random: crate::random::State,
 }
 
 impl ValueSequence {
@@ -215,6 +216,7 @@ impl ValueSequence {
             rhythm: 0,
             signal_state: None,
             current: [0.0; 8],
+            random: crate::random::State::new(&pattern.random),
         }
     }
     fn advance(&mut self, seconds: f64) {
@@ -226,19 +228,32 @@ impl ValueSequence {
         }
     }
     fn sample(&mut self, bpm: f64) -> Option<f64> {
-        let index = self.index;
+        let index = self
+            .random
+            .index(&self.pattern.random, self.index, self.pattern.value_count);
         self.index = (self.index + 1) % self.pattern.value_count;
         if self.pattern.rests[index] {
             return None;
         }
-        Some(
+        let mut generated = [0.0; 8];
+        let value = if self
+            .random
+            .sample(&self.pattern.random, index, &mut generated)
+            .is_some()
+        {
+            generated[0]
+        } else {
             self.pattern.signal_indices[index].map_or(self.pattern.values[index], |output| {
                 self.current[usize::from(output)]
-            }) * if self.pattern.whole_notes[index] {
-                240.0 / bpm
-            } else {
-                1.0
-            },
+            })
+        };
+        Some(
+            value
+                * if self.pattern.whole_notes[index] {
+                    240.0 / bpm
+                } else {
+                    1.0
+                },
         )
     }
     pub fn fire(
@@ -272,7 +287,7 @@ impl ValueSequence {
         let cycle: f64 = self.pattern.durations[..self.pattern.duration_count]
             .iter()
             .sum();
-        if position >= clock.next_at + cycle {
+        if !self.pattern.random.active() && position >= clock.next_at + cycle {
             let cycles = ((position - clock.next_at) / cycle).floor() as u64;
             clock.next_at += cycles as f64 * cycle;
             self.index = (self.index
@@ -288,9 +303,49 @@ impl ValueSequence {
             if let Some(sample) = self.sample(bpm) {
                 value = Some(sample);
             }
-            clock.next_at += self.pattern.durations[self.rhythm];
+            let (duration, _) = self.random.duration(
+                &self.pattern.random,
+                &self.pattern.durations[..self.pattern.duration_count],
+                self.rhythm,
+            );
+            clock.next_at += duration;
             self.rhythm = (self.rhythm + 1) % self.pattern.duration_count;
         }
         value
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn random_catch_up_replays_a_bounded_number_of_events_instead_of_skipping_cycles() {
+        let program = crate::scripting::Runtime::new()
+            .unwrap()
+            .evaluate("Gibber.seed=42;Synth().gain.seq(Rndf(0,1),1/64);")
+            .unwrap();
+        let pattern = program
+            .audio
+            .iter()
+            .find_map(|command| match command {
+                crate::engine::AudioCommand::Param {
+                    control: crate::engine::Control::Pattern(pattern),
+                    ..
+                } => Some(*pattern),
+                _ => None,
+            })
+            .unwrap();
+        let mut sequence = ValueSequence::new(pattern);
+        let mut clock = SequenceClock::new(pattern.schedule, 0.0, 0.0, 0.0);
+        let actual = sequence.tick(&mut clock, 1.0, 2.0, 120.0, 0.0).unwrap();
+        let mut expected = crate::random::State::new(&pattern.random);
+        let mut output = [0.0; 8];
+        for _ in 0..MAX_PATTERN {
+            expected.sample(&pattern.random, 0, &mut output);
+        }
+        assert_eq!(actual, output[0]);
+        assert_eq!(sequence.random, expected);
+        assert_eq!(clock.next_at, 1.0);
     }
 }

@@ -829,10 +829,9 @@ impl SignalBank {
                     .iter()
                     .enumerate()
                     .filter(|(index, _)| !pattern.rests[*index])
-                    .fold(None, |bounds: Option<(f64, f64)>, (_, value)| {
-                        Some(bounds.map_or((*value, *value), |(min, max)| {
-                            (min.min(*value), max.max(*value))
-                        }))
+                    .fold(None, |bounds: Option<(f64, f64)>, (index, value)| {
+                        let (low, high) = pattern.random.bounds(index).unwrap_or((*value, *value));
+                        Some(bounds.map_or((low, high), |(min, max)| (min.min(low), max.max(high))))
                     })
                     .unwrap_or(parameter_bounds)
             }
