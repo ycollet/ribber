@@ -366,6 +366,23 @@ impl GraphicParameter {
 
 #[derive(Clone, Debug)]
 pub enum GraphicsCommand {
+    PatternCreate {
+        id: u16,
+        initial: std::sync::Arc<crate::live_patterns::Initial>,
+    },
+    PatternOperation {
+        id: u16,
+        operation: crate::live_patterns::Operation,
+        data: Option<std::sync::Arc<crate::live_patterns::Data>>,
+    },
+    PatternSequence {
+        id: u16,
+        kind: crate::live_patterns::Kind,
+        sequence: std::sync::Arc<crate::live_patterns::CompiledSequence>,
+    },
+    PatternRelease {
+        ids: std::sync::Arc<[u16]>,
+    },
     ResetSignals,
     Modulate {
         id: usize,
@@ -408,6 +425,7 @@ pub struct World {
     seconds: f64,
     quantize: f64,
     signals: crate::signals::SignalBank,
+    patterns: crate::live_patterns::Bank,
     signal_snapshot: Option<crate::signals::SignalSnapshot>,
     signal_routes: Vec<(usize, u32, GraphicParameter, f64)>,
 }
@@ -424,7 +442,37 @@ impl World {
     ) -> Result<(), String> {
         self.seconds = seconds;
         match command {
+            GraphicsCommand::PatternCreate { id, initial } => {
+                self.patterns.create(id, &initial).map_err(str::to_owned)?
+            }
+            GraphicsCommand::PatternOperation {
+                id,
+                operation,
+                data,
+            } => self
+                .patterns
+                .apply(id, operation, data.as_deref())
+                .map_err(str::to_owned)?,
+            GraphicsCommand::PatternSequence { id, kind, sequence } => self
+                .patterns
+                .sequence(
+                    id,
+                    kind,
+                    &sequence,
+                    crate::signals::SignalTime {
+                        position,
+                        seconds,
+                        quantize: self.quantize,
+                    },
+                )
+                .map_err(str::to_owned)?,
+            GraphicsCommand::PatternRelease { ids } => {
+                for id in ids.iter() {
+                    self.patterns.release(*id).map_err(str::to_owned)?;
+                }
+            }
             GraphicsCommand::ResetSignals => {
+                self.patterns.reset();
                 self.signals.reset();
                 self.signal_snapshot = None;
             }
@@ -493,20 +541,42 @@ impl World {
                 signal,
                 parameter,
                 control,
-            } => self
-                .signals
-                .update(
-                    id,
-                    signal,
-                    parameter,
-                    &control,
-                    crate::signals::SignalTime {
-                        position,
-                        seconds,
-                        quantize: self.quantize,
-                    },
-                )
-                .map_err(str::to_owned)?,
+            } => {
+                let bounds = signal
+                    .parameter_bounds(parameter)
+                    .ok_or("Signal parameter does not exist")?;
+                let target = SequenceTarget::Signal { id, parameter };
+                self.patterns
+                    .set_limits(target, bounds)
+                    .map_err(str::to_owned)?;
+                if let Control::Pattern(pattern) = &*control {
+                    let binding = crate::live_patterns::Binding {
+                        limits: bounds,
+                        ..pattern.binding
+                    };
+                    self.patterns
+                        .bind(
+                            target,
+                            pattern.schedule.number,
+                            binding,
+                            (1, pattern.value_count),
+                        )
+                        .map_err(str::to_owned)?;
+                }
+                self.signals
+                    .update(
+                        id,
+                        signal,
+                        parameter,
+                        &control,
+                        crate::signals::SignalTime {
+                            position,
+                            seconds,
+                            quantize: self.quantize,
+                        },
+                    )
+                    .map_err(str::to_owned)?;
+            }
             GraphicsCommand::Quantize(grid) => self.quantize = grid,
             GraphicsCommand::Scene(mut scene) => {
                 scene.camera = self.scene.camera;
@@ -536,6 +606,17 @@ impl World {
                         .bind_source(*signal, min, max)
                         .map_err(str::to_owned)?,
                     Control::Pattern(pattern) => {
+                        self.patterns
+                            .bind(
+                                SequenceTarget::Graphic {
+                                    id,
+                                    property: parameter,
+                                },
+                                pattern.schedule.number,
+                                pattern.binding,
+                                (1, pattern.value_count),
+                            )
+                            .map_err(str::to_owned)?;
                         if let Some(signal) = pattern.signal {
                             self.signals
                                 .bind_source(signal, min, max)
@@ -582,6 +663,23 @@ impl World {
                 action,
                 delay,
             } => {
+                if let SequenceTarget::Pattern { id, operation, .. } = target {
+                    self.patterns
+                        .control(
+                            id,
+                            operation,
+                            number,
+                            action,
+                            delay,
+                            crate::signals::SignalTime {
+                                position,
+                                seconds,
+                                quantize: self.quantize,
+                            },
+                        )
+                        .map_err(str::to_owned)?;
+                    return Ok(());
+                }
                 if matches!(target, SequenceTarget::Signal { .. }) {
                     self.signals
                         .control(
@@ -596,6 +694,11 @@ impl World {
                             },
                         )
                         .map_err(str::to_owned)?;
+                    if matches!(action, SequenceAction::Clear) {
+                        self.patterns
+                            .detach(target, number)
+                            .map_err(str::to_owned)?;
+                    }
                     return Ok(());
                 }
                 let mut found = false;
@@ -624,6 +727,9 @@ impl World {
                     return Err("Graphics sequence does not exist".into());
                 }
                 if matches!(action, SequenceAction::Clear) {
+                    self.patterns
+                        .detach(target, number)
+                        .map_err(str::to_owned)?;
                     self.sequences.retain(|(id, parameter, clock, _)| {
                         !(target.matches(SequenceTarget::Graphic {
                             id: *id,
@@ -640,8 +746,11 @@ impl World {
     }
     pub fn tick_with_tempo(&mut self, position: f64, seconds: f64, bpm: f64) -> Result<(), String> {
         self.seconds = seconds;
-        self.signals
+        self.patterns
             .tick(position, seconds, bpm, self.quantize)
+            .map_err(str::to_owned)?;
+        self.signals
+            .tick_with_patterns(position, seconds, bpm, self.quantize, Some(&self.patterns))
             .map_err(str::to_owned)?;
         if let Some(snapshot) = self.signal_snapshot {
             self.signals.use_snapshot(snapshot);
@@ -651,7 +760,16 @@ impl World {
             sequence.resolve_shared(snapshot, seconds);
         }
         for (id, parameter, clock, sequence) in &mut self.sequences {
-            if let Some(value) = sequence.tick(clock, position, seconds, bpm, self.quantize) {
+            if let Some(value) = sequence.tick_with_patterns(
+                clock,
+                crate::signals::SignalTime {
+                    position,
+                    seconds,
+                    quantize: self.quantize,
+                },
+                bpm,
+                Some(&self.patterns),
+            ) {
                 let control = Automation::constant(value);
                 if let Some(entry) = self
                     .controls
@@ -888,6 +1006,48 @@ mod tests {
         assert_eq!(world.scene.radius, 1.0);
         world.tick_with_tempo(0.25, 0.375, 240.0).unwrap();
         assert_eq!(world.scene.radius, 0.5);
+    }
+    #[test]
+    fn t13_live_patterns_update_graphics_and_shared_signal_parameter_sequences() {
+        let mut runtime = Runtime::new().unwrap();
+        let mut world = World::default();
+        for command in runtime
+            .evaluate(
+                "var b=Box().render(),sizes=[.5,1];b.size.seq(sizes,1/4);\
+            sizes.rotate.seq(1,1/4);",
+            )
+            .unwrap()
+            .graphics
+        {
+            world.apply_at(command, 0.0, 0.0).unwrap();
+        }
+        world.tick_with_tempo(0.0, 0.0, 120.0).unwrap();
+        assert_eq!(world.scene.radius, 1.0);
+        world.tick_with_tempo(0.25, 0.5, 120.0).unwrap();
+        assert_eq!(world.scene.radius, 1.0);
+        for command in runtime
+            .evaluate("sizes.rotate[0].clear();sizes.set([.75,.25,.5]);")
+            .unwrap()
+            .graphics
+        {
+            world.apply_at(command, 0.25, 0.5).unwrap();
+        }
+        world.tick_with_tempo(0.5, 1.0, 120.0).unwrap();
+        assert_eq!(world.scene.radius, 0.5);
+        for command in runtime
+            .evaluate(
+                "b.size[0].clear();var g=gen(.5),values=[.25,.5];g.p0=1;g.p0=.5;\
+            b.size=g;g.p0.seq(values,1/4);values.transpose.seq(.1,1/4);",
+            )
+            .unwrap()
+            .graphics
+        {
+            world.apply_at(command, 0.5, 1.0).unwrap();
+        }
+        world.tick_with_tempo(0.5, 1.0, 120.0).unwrap();
+        assert!((world.scene.radius - 0.35).abs() < 1e-6);
+        world.tick_with_tempo(0.75, 1.5, 120.0).unwrap();
+        assert!((world.scene.radius - 0.7).abs() < 1e-6);
     }
     #[test]
     fn malformed_graphs_and_invalid_cameras_are_rejected() {

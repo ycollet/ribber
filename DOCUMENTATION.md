@@ -133,7 +133,7 @@ For example, `melody.pan = lfo(0.2, 0.8, 0)` moves the sound between channels.
 | Stereo buses | `Bus2(options)`, named presets, `gain`, `pan`, and effect collections |
 | Effect controls | `gain`, `pan`, `mix`; filter `cutoff`; delay `time`, `feedback`, `wetdry`; additional controls below |
 | Theory | Note-name or MIDI roots, modes, offline tunings, and Roman degrees; see [scales, tuning, and pitch entry](#scales-tuning-and-pitch-entry) |
-| Pattern tools | `Pattern(values).reverse().rotate(n).transpose(n).shuffle()`, `Euclid(pulses, steps, rotation)` |
+| Pattern tools | Live arrays, `Pattern(values)`, `Euclid(pulses, steps, rotation)`, transformations, snapshots, and `.seq(...)` |
 | Modulation | `lfo(frequencyHz, amplitude, offset, waveform)`; `sine(frequencyHz, amplitude, offset)` for note patterns |
 | Transport | `Clock.bpm`, `.time` in seconds, `.position` in whole notes, `.sampleRate`, time conversions, `.pause()`, `.resume()`, `.quantize`; `Out.gain` |
 
@@ -392,9 +392,9 @@ Values and timings use separate random streams.
 For example, `synth.note.seq([0,2].rnd(),[1/8,1/16].rnd())` randomizes both independently.
 Scalar timing generators must stay within `1/1024` and `16` whole notes.
 For example, `synth.note.seq(0,Rndf(1/16,1/8))` generates fresh timing values.
-The `.rnd()` method accepts no arguments; live array edits remain separate work.
+The `.rnd()` method accepts no arguments; live transformations retain its captured random stream.
 For example, `[0,1].rnd(2)` fails explicitly.
-`Pattern.shuffle()` instead prepares one permutation before sequencing.
+`Pattern.shuffle()` changes the order once; `.shuffle.seq(1,1)` schedules fresh permutations.
 For example, `synth.note.seq(Pattern([0,2,4]).shuffle(),1/8)` repeats that fixed order.
 
 Set `Gibber.seed` to an unsigned 32-bit integer to reproduce worker sampling and newly registered sequences.
@@ -422,6 +422,88 @@ Each pattern supports eight random generators; scalar sequences reject multi-val
 For example, `synth.note.seq(Rndi(0,7,4),1/8)` fails; use `chord.seq` instead.
 Native events use fixed storage and never invoke JavaScript during rendering.
 For example, a four-note generator consumes its captured native stream when its chord triggers.
+
+### Live patterns
+
+Sequences augment their original arrays and Euclidean rhythms without replacing them.
+Their `.values` and `.timings` handles expose those same objects.
+
+```javascript
+var synth = Synth();
+var notes = [0, 1, 4, 5];
+var rhythm = Euclid(3, 8);
+synth.note.seq(notes, rhythm);
+console.log(notes === synth.note[0].values);
+console.log(rhythm === synth.note[0].timings);
+notes.transpose.seq(1, 1);
+notes.reset.seq(1, 8);
+```
+
+Both identity checks print `true`.
+Methods return the original pattern, so calls can chain.
+For example, `notes.reverse().rotate(1)` reverses the order, then moves the last entry to the front.
+
+| Method | Behavior | Example |
+| --- | --- | --- |
+| `range(start,end)` | Inclusive indices; reversed endpoints also work | `notes.range(0,2)` |
+| `rotate(amount)` | Positive values move right; negative values move left | `rhythm.rotate(-1)` |
+| `transpose(amount)` | Adds to numeric values and numeric chord components | `notes.transpose(7)` |
+| `scale(amount)` | Multiplies numeric values and numeric chord components | `notes.scale(2)` |
+| `invert()` | Reflects scalar numbers around the first scalar number | `notes.invert()` |
+| `reverse()` | Reverses entries and their Euclidean gates | `rhythm.reverse()` |
+| `set(values)` | Replaces entries and restores the full range | `notes.set([0,7])` |
+| `store(slot)` | Stores a snapshot; omitted slots use the next free slot | `notes.store(1)` |
+| `switch(slot)` | Restores a snapshot and clamps the retained range | `notes.switch(1)` |
+| `reset()` | Restores the original snapshot and clamps the retained range | `notes.reset()` |
+| `shuffle()` | Changes the order once using a captured seed | `notes.shuffle()` |
+
+Slot zero holds the original; slots one through seven hold other snapshots.
+For example, `notes.store(); notes.reverse(); notes.switch(1)` restores the stored order.
+Missing storage slots produce errors.
+For example, `notes.switch(7)` fails unless slot seven exists.
+Arithmetic skips generators and explicit time objects; inversion also skips chord arrays.
+For example, `Pattern([1,ms(50)]).scale(2)` changes only the numeric entry.
+
+Every transformation supports `.seq(arguments,timings,sequenceId,startDelay)`.
+For example, `notes.rotate.seq([1,-1],1,0,ms(125))` alternates rotations after a captured delay.
+Replacement sequences accept at most eight replacement arrays.
+For example, `notes.set.seq([[0,7],[0,5]],1)` alternates two bass lines.
+Transformation handles support independent stop, start, and clear operations.
+For example, `notes.rotate[0].stop().start().clear()` affects only that transformation.
+Stopping retains phase and random state; clearing reclaims its slot.
+For example, `synth.note[0].stop().start()` resumes the same melody.
+
+Native transformations run before consumer events and preserve absolute event phase.
+For example, changing four entries to three selects the next entry using the existing event count modulo three.
+Timing edits do not reschedule an already-pending event.
+For example, `synth.note[0].timings.set([1/8])` changes the duration selected at the next event.
+Shared sources update all bound consumers without changing unrelated sources.
+For example, two synths sequencing `notes` both receive `notes.reverse()`.
+Clear every consumer to release the pattern identifier and its native transformations.
+For example, clearing the last sequence allows the same array to bind again with a fresh identifier.
+
+Manual methods also update worker snapshots; native schedules do not send progress back to JavaScript.
+For example, `notes.transpose.seq(1,1); console.log(notes)` prints the worker snapshot, not accumulated native transpositions.
+Native storage can therefore differ from worker snapshots after scheduled edits.
+For example, `.store.seq(1,1)` captures current native data; `.switch.seq(1,1)` restores that native snapshot.
+Manual edits must satisfy worker and native bounds.
+For example, repeated transposition fails when a note leaves the supported degree range.
+Signal parameter patterns retain registered parameter bounds.
+For example, re-register `signal.p0.seq([.25,1],1/4)` before using values beyond its previous range.
+Native limit errors stop audio and report a diagnostic.
+For example, use `Gibber.clear()` before rebuilding after a failed native transformation.
+
+Each pattern supports 64 entries; chords support the consumer's configured voice count, up to eight.
+For example, `Synth[4]().chord.seq([[0,2,4,7]],1/4)` supports four-note replacements.
+The worker reserves 256 shared pattern identifiers.
+Each output supports 64 transformation schedules, separate from its existing consumer sequence limits.
+For example, clear an unused `notes.rotate[0]` handle before adding another schedule at capacity.
+Native storage and scratch buffers initialize outside audio callbacks.
+For example, maximum-capacity transformations retain the 128 KiB callback stack limit.
+Existing generators can move, but new generator identities require a fresh pattern and sequence.
+For example, use a new array when replacing `Rndi(0,7)` with `Rndi(8,14)`.
+Direct index assignments do not update native data.
+For example, use `notes.set([2,4,7])` instead of assigning `notes[0]=2`.
 
 ### Musical time and conversions
 

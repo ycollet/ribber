@@ -25,7 +25,7 @@
     { "path": "playground/examples/multithreaded.js", "git_blob": "7ee373dc01c9e2443264e34130b785ab4294ef5e", "kind": "tutorial", "validation": { "outcome": "unsupported", "diagnostic": "run is not defined" } },
     { "path": "playground/examples/newintro.js", "git_blob": "f91241efbb435fc1b6e87697cac57fac936c9b0e", "kind": "script", "validation": { "outcome": "unsupported", "diagnostic": "cannot convert 'null' or 'undefined' to object", "source_line": 25 } },
     { "path": "playground/examples/p5.js", "git_blob": "861afd1c9c205c9f377793a647c08d579f717790", "kind": "tutorial", "validation": { "outcome": "unsupported", "diagnostic": "use is not defined" } },
-    { "path": "playground/examples/pattern.js", "git_blob": "255a5c27e63d5beb7b54a56c21c8028d373bbd18", "kind": "tutorial", "validation": { "outcome": "unsupported", "diagnostic": "not a callable function", "source_line": 30 } },
+    { "path": "playground/examples/pattern.js", "git_blob": "255a5c27e63d5beb7b54a56c21c8028d373bbd18", "kind": "tutorial", "validation": { "outcome": "pass" } },
     { "path": "playground/examples/patternfilters.js", "git_blob": "81b5a98a5ae3c539eb29cb41416cbe5a143c357b", "kind": "tutorial", "validation": { "outcome": "unsupported", "diagnostic": "not a callable function", "source_line": 23 } },
     { "path": "playground/examples/picksomesamples.js", "git_blob": "0cb6a49753ff2871b0a7489224badc57edbe96c1", "kind": "script", "validation": { "outcome": "unsupported", "diagnostic": "Clave is not defined", "source_line": 23 } },
     { "path": "playground/examples/polyphony.js", "git_blob": "1ddb03f7cb9359fbfcdaa7d2d8aa5e3cadb5e228", "kind": "tutorial", "validation": { "outcome": "unsupported", "diagnostic": "Hex is not defined", "source_line": 24 } },
@@ -43,6 +43,7 @@
     { "path": "playground/examples/tidal.js", "git_blob": "073ec99b170c6750a7bbf47933110b86ee4f9b3e", "kind": "tutorial", "validation": { "outcome": "unsupported", "diagnostic": "not a callable function", "source_line": 82 } }
   ],
   "annotations": [
+    { "path": "playground/examples/pattern.js", "kind": "semantic_gap", "tasks": ["T13"], "detail": "Native transformations preserve array identity and event phase. Worker arrays show manual edits, not scheduled native progress. Slots one to seven hold snapshots." },
     { "path": "playground/examples/random.js", "kind": "semantic_gap", "tasks": ["T12"], "detail": "Seeded native random patterns work. Impossible uniqueness requests fail instead of silently allowing repeats. Native pulsewidth bounds remain unchanged." },
     { "path": "playground/examples/arp.js", "kind": "semantic_gap", "tasks": ["T11"], "detail": "Mutable graphs work. Native note degrees remain bounded to 28. The final amplitude sequence reaches 32." },
     { "path": "playground/examples/modulation.js", "kind": "semantic_gap", "tasks": ["T11"], "detail": "Shared native graphs and additive connections work. Native noise LFOs hold deterministic values at their frequency." },
@@ -69,6 +70,11 @@
     { "path": "playground/examples/multithreaded.js", "kind": "unsupported_integration", "tasks": ["T26"], "detail": "AudioWorkletProcessor, window, alert, and arbitrary audio-thread callbacks need native alternatives." }
   ],
   "cases": [
+    { "id": "live-euclid-transformations", "path": "playground/examples/pattern.js", "ranges": [[24,37]], "coverage": "supported", "validation": { "outcome": "pass" }, "oracle": { "kind": "audio" } },
+    { "id": "live-transpose-and-reset", "path": "playground/examples/pattern.js", "ranges": [[44,51]], "coverage": "supported", "validation": { "outcome": "pass" }, "oracle": { "kind": "audio" } },
+    { "id": "live-transformation-catalog", "path": "playground/examples/pattern.js", "ranges": [[57,102]], "coverage": "supported", "validation": { "outcome": "pass" }, "oracle": { "kind": "audio" } },
+    { "id": "live-sequenced-replacements", "path": "playground/examples/pattern.js", "ranges": [[111,114]], "coverage": "supported", "validation": { "outcome": "pass" }, "oracle": { "kind": "audio" } },
+    { "id": "live-sequencer-pattern-access", "path": "playground/examples/pattern.js", "ranges": [[121,132]], "coverage": "supported", "validation": { "outcome": "pass" }, "oracle": { "kind": "audio" } },
     { "id": "random-weighted-notes", "path": "playground/examples/random.js", "ranges": [[16,16]], "coverage": "supported", "validation": { "outcome": "pass" }, "oracle": { "kind": "audio" } },
     { "id": "random-weighted-timings", "path": "playground/examples/random.js", "ranges": [[20,20]], "coverage": "supported", "validation": { "outcome": "pass" }, "oracle": { "kind": "audio" } },
     { "id": "random-duplicate-weights", "path": "playground/examples/random.js", "ranges": [[26,26]], "coverage": "supported", "validation": { "outcome": "pass" }, "oracle": { "kind": "audio" } },

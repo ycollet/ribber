@@ -270,19 +270,25 @@ impl State {
         values: &[f64],
         sequential: usize,
     ) -> (f64, usize) {
-        let index = if pattern.durations_seed.is_some() {
-            (next(&mut self.durations) * values.len() as f64) as usize
+        let index = self.duration_index(pattern, sequential, values.len());
+        let value = self.generated_duration(pattern).unwrap_or(values[index]);
+        (value, index)
+    }
+    pub fn duration_index(&mut self, pattern: &Pattern, sequential: usize, count: usize) -> usize {
+        if pattern.durations_seed.is_some() {
+            (next(&mut self.durations) * count as f64) as usize
         } else {
             sequential
-        };
-        let value = if let Some(generator) = pattern.duration_generator {
+        }
+    }
+    pub fn generated_duration(&mut self, pattern: &Pattern) -> Option<f64> {
+        if let Some(generator) = pattern.duration_generator {
             let mut output = [0.0; 1];
             generator.sample(&mut self.duration_generator, &mut output);
-            output[0]
+            Some(output[0])
         } else {
-            values[index]
-        };
-        (value, index)
+            None
+        }
     }
 }
 

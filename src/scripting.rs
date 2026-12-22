@@ -51,6 +51,10 @@ pub enum RawControl {
         note_triggered: bool,
         #[serde(default)]
         random: Box<crate::random::RawPattern>,
+        #[serde(default)]
+        binding: Box<crate::live_patterns::Binding>,
+        #[serde(default)]
+        gates: Vec<bool>,
     },
     Lfo {
         modulation: Modulation,
@@ -75,6 +79,30 @@ pub enum Root {
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(tag = "op", rename_all = "lowercase", deny_unknown_fields)]
 pub enum ScriptCommand {
+    PatternCreate {
+        id: u16,
+        initial: crate::live_patterns::RawInitial,
+        audio: bool,
+        graphics: bool,
+    },
+    PatternOperation {
+        id: u16,
+        operation: crate::live_patterns::RawOperation,
+        audio: bool,
+        graphics: bool,
+    },
+    PatternSequence {
+        id: u16,
+        kind: crate::live_patterns::Kind,
+        sequence: crate::live_patterns::RawSequence,
+        audio: bool,
+        graphics: bool,
+    },
+    PatternRelease {
+        ids: Vec<u16>,
+        audio: bool,
+        graphics: bool,
+    },
     Modulate {
         id: usize,
         target: SequenceTarget,
@@ -169,6 +197,10 @@ pub enum ScriptCommand {
         compatibility: Compatibility,
         #[serde(default)]
         random: crate::random::RawPattern,
+        #[serde(default)]
+        binding: crate::live_patterns::Binding,
+        #[serde(default)]
+        gates: Vec<bool>,
     },
     Harmony {
         values: Vec<Harmony>,
@@ -200,6 +232,8 @@ pub enum ScriptCommand {
         compatibility: Compatibility,
         #[serde(default)]
         random: crate::random::RawPattern,
+        #[serde(default)]
+        binding: crate::live_patterns::Binding,
     },
     SequenceControl {
         target: SequenceTarget,
@@ -278,6 +312,14 @@ pub fn range(value: f64, min: f64, max: f64, name: &str) -> Result<(), String> {
         Err(format!("{name} must be a finite number in [{min}, {max}]"))
     }
 }
+fn compile_gates(values: &[bool], count: usize) -> Result<[bool; MAX_PATTERN], String> {
+    if !values.is_empty() && values.len() != count {
+        return Err("Rhythm gates must match their timing entries".into());
+    }
+    let mut gates = [true; MAX_PATTERN];
+    gates[..values.len()].copy_from_slice(values);
+    Ok(gates)
+}
 fn id(value: usize, max: usize, name: &str) -> Result<(), String> {
     if value < max {
         Ok(())
@@ -326,7 +368,10 @@ impl RawControl {
                 signal_indices,
                 note_triggered,
                 random,
+                binding,
+                gates,
             } => {
+                let mut binding = *binding;
                 schedule.validate()?;
                 if values.is_empty()
                     || values.len() > MAX_PATTERN
@@ -398,6 +443,21 @@ impl RawControl {
                     signal_indices: compiled_indices,
                     note_triggered,
                     rests: [false; MAX_PATTERN],
+                    binding: {
+                        binding = binding.validate()?;
+                        binding.seconds_limits = binding.musical_time.then_some((min, max));
+                        binding.limits =
+                            if whole_notes.iter().any(|value| *value) || binding.musical_time {
+                                (
+                                    min * if min >= 0.0 { 400.0 } else { 20.0 } / 240.0,
+                                    max * if max >= 0.0 { 20.0 } else { 400.0 } / 240.0,
+                                )
+                            } else {
+                                (min, max)
+                            };
+                        binding
+                    },
+                    gates: compile_gates(&gates, durations.len())?,
                     random: random.compile(
                         values.len(),
                         if whole_notes.iter().any(|value| *value) {
@@ -517,6 +577,7 @@ fn sequence(
         signal: None,
         signal_indices: [None; MAX_PATTERN],
         random: crate::random::Pattern::default(),
+        binding: crate::live_patterns::Binding::default(),
     };
     pattern.notes[..values.len()].copy_from_slice(&values);
     pattern.durations[..durations.len()].copy_from_slice(&durations);
@@ -624,6 +685,110 @@ impl Program {
         let mut last_camera = None;
         for command in commands {
             let audio = match command {
+                ScriptCommand::PatternCreate {
+                    id: slot,
+                    initial,
+                    audio,
+                    graphics,
+                } => {
+                    id(
+                        usize::from(slot),
+                        crate::live_patterns::MAX_PATTERNS,
+                        "Pattern",
+                    )?;
+                    if !audio && !graphics {
+                        return Err("Pattern commands require an output".into());
+                    }
+                    let initial = initial.compile()?;
+                    if graphics {
+                        program.graphics.push(GraphicsCommand::PatternCreate {
+                            id: slot,
+                            initial: initial.clone(),
+                        });
+                    }
+                    audio.then_some(AudioCommand::PatternCreate { id: slot, initial })
+                }
+                ScriptCommand::PatternOperation {
+                    id: slot,
+                    operation,
+                    audio,
+                    graphics,
+                } => {
+                    id(
+                        usize::from(slot),
+                        crate::live_patterns::MAX_PATTERNS,
+                        "Pattern",
+                    )?;
+                    if !audio && !graphics {
+                        return Err("Pattern commands require an output".into());
+                    }
+                    let (operation, data) = operation.compile()?;
+                    let data = data.map(Arc::new);
+                    if graphics {
+                        program.graphics.push(GraphicsCommand::PatternOperation {
+                            id: slot,
+                            operation,
+                            data: data.clone(),
+                        });
+                    }
+                    audio.then_some(AudioCommand::PatternOperation {
+                        id: slot,
+                        operation,
+                        data,
+                    })
+                }
+                ScriptCommand::PatternSequence {
+                    id: slot,
+                    kind,
+                    sequence,
+                    audio,
+                    graphics,
+                } => {
+                    id(
+                        usize::from(slot),
+                        crate::live_patterns::MAX_PATTERNS,
+                        "Pattern",
+                    )?;
+                    if !audio && !graphics {
+                        return Err("Pattern commands require an output".into());
+                    }
+                    let sequence = sequence.compile(kind)?;
+                    if graphics {
+                        program.graphics.push(GraphicsCommand::PatternSequence {
+                            id: slot,
+                            kind,
+                            sequence: sequence.clone(),
+                        });
+                    }
+                    audio.then_some(AudioCommand::PatternSequence {
+                        id: slot,
+                        kind,
+                        sequence,
+                    })
+                }
+                ScriptCommand::PatternRelease {
+                    ids,
+                    audio,
+                    graphics,
+                } => {
+                    if ids.is_empty() || ids.len() > crate::live_patterns::MAX_PATTERNS {
+                        return Err("Pattern release requires one to 256 identifiers".into());
+                    }
+                    for slot in &ids {
+                        id(
+                            usize::from(*slot),
+                            crate::live_patterns::MAX_PATTERNS,
+                            "Pattern",
+                        )?;
+                    }
+                    let ids: Arc<[u16]> = ids.into();
+                    if graphics {
+                        program
+                            .graphics
+                            .push(GraphicsCommand::PatternRelease { ids: ids.clone() });
+                    }
+                    audio.then_some(AudioCommand::PatternRelease { ids })
+                }
                 ScriptCommand::Modulate {
                     id: slot,
                     target,
@@ -906,6 +1071,8 @@ impl Program {
                     signals,
                     compatibility,
                     random,
+                    mut binding,
+                    gates,
                 } => {
                     schedule.validate()?;
                     id(slot, MAX_SYNTHS, "Synth")?;
@@ -960,6 +1127,13 @@ impl Program {
                                 compatibility.degree_limit(),
                                 MAX_VOICES,
                             )?,
+                            binding: {
+                                binding = binding.validate()?;
+                                binding.limits =
+                                    (-compatibility.degree_limit(), compatibility.degree_limit());
+                                binding
+                            },
+                            gates: compile_gates(&gates, rhythm.len())?,
                         },
                     })
                 }
@@ -1005,6 +1179,7 @@ impl Program {
                     signal_indices,
                     compatibility,
                     random,
+                    mut binding,
                 } => {
                     schedule.validate()?;
                     id(slot, MAX_SYNTHS, "Synth")?;
@@ -1066,6 +1241,13 @@ impl Program {
                                 },
                                 1,
                             )?;
+                            binding = binding.validate()?;
+                            binding.limits = if matches!(target, SequenceTarget::Trigger { .. }) {
+                                (0.0, compatibility.trigger_limit())
+                            } else {
+                                (minimum, maximum)
+                            };
+                            pattern.binding = binding;
                             pattern
                         },
                     })
@@ -1143,6 +1325,28 @@ impl Program {
                         delay,
                     }
                     .validate()?;
+                    if let SequenceTarget::Pattern {
+                        audio, graphics, ..
+                    } = target
+                    {
+                        if graphics {
+                            program.graphics.push(GraphicsCommand::SequenceControl {
+                                target,
+                                number,
+                                action,
+                                delay,
+                            });
+                        }
+                        if audio {
+                            program.audio.push(AudioCommand::SequenceControl {
+                                target,
+                                number,
+                                action,
+                                delay,
+                            });
+                        }
+                        continue;
+                    }
                     if matches!(target, SequenceTarget::Signal { .. }) {
                         program.graphics.push(GraphicsCommand::SequenceControl {
                             target,
@@ -2375,8 +2579,60 @@ mod tests {
         let AudioCommand::Sequence { pattern, .. } = &program.audio[3] else {
             panic!("missing sequence");
         };
-        assert_eq!(&pattern.notes[..3], &[Some(2.0), Some(0.0), Some(4.0)]);
+        assert_eq!(&pattern.notes[..3], &[Some(0.0), Some(4.0), Some(2.0)]);
         assert_eq!(pattern.gates[..8].iter().filter(|gate| **gate).count(), 3);
+    }
+    #[test]
+    fn t13_arrays_euclid_and_sequence_handles_preserve_identity_and_storage() {
+        let mut runtime = Runtime::new().unwrap();
+        let program=runtime.evaluate("var s=Synth(),notes=[0,1,4,5],timings=Euclid(3,8);\
+            s.note.seq(notes,timings);\
+            console.log(JSON.stringify([notes===s.note[0].values,timings===s.note[0].timings,notes.values===notes]));\
+            notes.range(3,1).rotate(1).transpose(1).scale(2).reverse().store();\
+            notes.set([8,9]).switch(1);console.log(JSON.stringify(notes));\
+            notes.reset();console.log(JSON.stringify(notes));\
+            notes.rotate.seq(1,1,1);notes.rotate[1].stop().start().clear();").unwrap();
+        assert_eq!(
+            program
+                .logs
+                .iter()
+                .map(|log| log.1.as_str())
+                .collect::<Vec<_>>(),
+            ["[true,true,true]", "[10,4,2,12]", "[0,1,4,5]"]
+        );
+        let program = runtime
+            .evaluate(
+                "var old=s.note[0];old.clear();s.note.seq(notes,timings);\
+            console.log(JSON.stringify([old.isRunning,notes===s.note[0].values]));\
+            notes.store.seq(1,1);notes.switch.seq(1,1);",
+            )
+            .unwrap();
+        assert_eq!(program.logs[0].1, "[false,true]");
+    }
+    #[test]
+    fn t13_live_edits_reject_invalid_ranges_values_storage_and_new_generators() {
+        for edit in [
+            "notes.range(-1,1)",
+            "notes.scale(100)",
+            "notes.switch(7)",
+            "notes.set([])",
+            "s.note[0].timings.set([null])",
+            "notes.set([Rndi(0,7)])",
+        ] {
+            let mut runtime = Runtime::new().unwrap();
+            runtime
+                .evaluate("var s=Synth(),notes=[0,1];s.note.seq(notes,1/8);")
+                .unwrap();
+            assert!(runtime.evaluate(edit).is_err(), "{edit}");
+            assert_eq!(
+                runtime
+                    .evaluate("console.log(JSON.stringify(notes));")
+                    .unwrap()
+                    .logs[0]
+                    .1,
+                "[0,1]"
+            );
+        }
     }
     #[test]
     fn frame_callbacks_are_evaluated_with_native_clock_time() {

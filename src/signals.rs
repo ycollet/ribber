@@ -645,6 +645,10 @@ pub struct SignalBank {
 }
 
 impl Signal {
+    pub(crate) fn parameter_bounds(&self, parameter: u8) -> Option<(f64, f64)> {
+        (usize::from(parameter) < self.parameter_count)
+            .then(|| self.parameters[usize::from(parameter)])
+    }
     fn set_parameter(&mut self, parameter: usize, value: f64) -> Result<(), &'static str> {
         if parameter >= self.parameter_count {
             return Err("Signal parameter does not exist");
@@ -952,12 +956,27 @@ impl SignalBank {
         bpm: f64,
         quantize: f64,
     ) -> Result<(), &'static str> {
+        self.tick_with_patterns(position, seconds, bpm, quantize, None)
+    }
+    pub(crate) fn tick_with_patterns(
+        &mut self,
+        position: f64,
+        seconds: f64,
+        bpm: f64,
+        quantize: f64,
+        patterns: Option<&crate::live_patterns::Bank>,
+    ) -> Result<(), &'static str> {
         for sequence in self.sequences.iter_mut().flatten() {
-            if let Some(value) =
-                sequence
-                    .values
-                    .tick(&mut sequence.clock, position, seconds, bpm, quantize)
-            {
+            if let Some(value) = sequence.values.tick_with_patterns(
+                &mut sequence.clock,
+                SignalTime {
+                    position,
+                    seconds,
+                    quantize,
+                },
+                bpm,
+                patterns,
+            ) {
                 self.slots[sequence.id].controls[usize::from(sequence.parameter)] =
                     Some(crate::engine::Automation::constant(value));
             }

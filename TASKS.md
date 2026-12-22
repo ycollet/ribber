@@ -65,7 +65,7 @@ WAV means Waveform Audio File Format.
 | [multithreaded.js] | Fail | Missing `run` | T07, T13, T26 |
 | [newintro.js] | Fail | `Theory.mode = null` rejected | T02-T04, T07, T13-T15 |
 | [p5.js] | Fail | Missing `use` | T07, T22, T27 |
-| [pattern.js] | Fail | Missing callable pattern transformation | T03, T07, T13, T14 |
+| [pattern.js] | Pass | Native live patterns; worker snapshots exclude scheduled progress | T03, T07, T13, T14 |
 | [patternfilters.js] | Fail | Missing `addFilter` | T13, T26, T30 |
 | [picksomesamples.js] | Fail | Missing `bass.stab` preset | T02-T04, T07, T10, T13-T16 |
 | [polyphony.js] | Fail | Undefined constructor/property | T02-T07, T14 |
@@ -393,18 +393,28 @@ See [random values and patterns](DOCUMENTATION.md#random-values-and-patterns).
 
 ### T13: Make patterns live and sequence their transformations
 
-- [ ] Preserve pattern identity when arrays or Euclidean rhythms enter sequences.
-- [ ] Add range, invert, reverse, rotate, transpose, scale, set, store, switch, and reset.
-- [ ] Sequence transformations through `.rotate.seq(...)` and similar methods.
-- [ ] Expose sequence `.values` and `.timings` patterns.
-- [ ] Define how edits update already-running native sequences.
+- [x] Preserve pattern identity when arrays or Euclidean rhythms enter sequences.
+- [x] Add range, invert, reverse, rotate, transpose, scale, set, store, switch, and reset.
+- [x] Sequence transformations through `.rotate.seq(...)` and similar methods.
+- [x] Expose sequence `.values` and `.timings` patterns.
+- [x] Define how edits update already-running native sequences.
 
 **Example:** `notes.transpose.seq(1, 1)` after `syn.note.seq(notes = [0, 1, 4, 5], 1/4)`.
-Current `Pattern` transformations prepare copies before sequencing.
-They do not provide the live array-linked behavior in these tutorials.
 **Acceptance:** transformations preserve phase, restore stored data, and affect only their intended sequences.
 **Evidence:** [pattern.js], [newintro.js], [steps.js], [multithreaded.js].
 **Dependencies:** T03, T04.
+
+**Implemented:** [live pattern bank](src/live_patterns.rs), [array helpers](src/bootstrap.js), and native audio and graphics scheduling.
+Transforms preserve absolute event phase and update every bound consumer without changing unrelated sequences.
+Native schedules process due transformations in chronological order before consumer events.
+Storage restores native data without resetting phase; numeric replacements reset the active range.
+The unchanged pattern tutorial now validates, with five independent native audio cases.
+The [manifest](compatibility/gibber/manifest.json) records 71 cases.
+Tests cover identity, snapshots, ranges, Euclidean gates, generated sources, time units, and graphics.
+A 128 KiB callback test exercises 64 consumers, 64 transformations, and maximum replacement storage.
+Shared signal parameters retain their registered bounds until parameter updates or sequence registration expand them.
+Steps, arbitrary callbacks, and missing constructors remain separate tasks.
+See [live patterns](DOCUMENTATION.md#live-patterns) for worker snapshots, lifecycle rules, and limits.
 
 ### T14: Expose polyphonic voices and per-note controls
 

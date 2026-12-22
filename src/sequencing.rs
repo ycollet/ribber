@@ -31,6 +31,12 @@ impl Schedule {
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(tag = "kind", rename_all = "lowercase", deny_unknown_fields)]
 pub enum SequenceTarget {
+    Pattern {
+        id: u16,
+        operation: crate::live_patterns::Kind,
+        audio: bool,
+        graphics: bool,
+    },
     Note {
         id: usize,
     },
@@ -90,6 +96,9 @@ impl SequenceTarget {
 
     pub fn validate(self) -> Result<(), &'static str> {
         match self {
+            Self::Pattern { id, .. } if usize::from(id) >= crate::live_patterns::MAX_PATTERNS => {
+                Err("Pattern target is outside the native slots")
+            }
             Self::Signal { id, parameter }
                 if id >= crate::signals::MAX_SIGNALS
                     || usize::from(parameter) >= crate::signals::MAX_NODES =>
@@ -227,16 +236,27 @@ impl ValueSequence {
                 .values(signal, seconds);
         }
     }
-    fn sample(&mut self, bpm: f64) -> Option<f64> {
-        let index = self
+    fn sample(&mut self, bpm: f64, patterns: Option<&crate::live_patterns::Bank>) -> Option<f64> {
+        let count = patterns.map_or(self.pattern.value_count, |bank| {
+            bank.length(self.pattern.binding.values, self.pattern.value_count)
+        });
+        let selected = self
             .random
-            .index(&self.pattern.random, self.index, self.pattern.value_count);
-        self.index = (self.index + 1) % self.pattern.value_count;
-        if self.pattern.rests[index] {
+            .index(&self.pattern.random, self.index % count, count);
+        self.index = self.index.wrapping_add(1);
+        let entry = patterns.and_then(|bank| bank.entry(self.pattern.binding.values, selected));
+        let index = entry
+            .and_then(|entry| entry.source)
+            .map_or(selected, usize::from);
+        if entry.map_or(self.pattern.rests[index], |entry| {
+            entry.count == 0 || entry.source.is_some() && self.pattern.rests[index]
+        }) {
             return None;
         }
         let mut generated = [0.0; 8];
-        let value = if self
+        let value = if let Some(entry) = entry.filter(|entry| entry.source.is_none()) {
+            self.pattern.binding.output(entry.values[0])
+        } else if self
             .random
             .sample(&self.pattern.random, index, &mut generated)
             .is_some()
@@ -249,7 +269,11 @@ impl ValueSequence {
         };
         Some(
             value
-                * if self.pattern.whole_notes[index] {
+                * if if let Some(entry) = entry.filter(|entry| entry.source.is_none()) {
+                    self.pattern.binding.musical_time && !entry.seconds
+                } else {
+                    self.pattern.whole_notes[index]
+                } {
                     240.0 / bpm
                 } else {
                     1.0
@@ -264,9 +288,28 @@ impl ValueSequence {
         bpm: f64,
         grid: f64,
     ) -> Option<f64> {
-        self.advance(seconds);
-        if self.pattern.note_triggered && clock.due(position, seconds, bpm, grid) {
-            self.sample(bpm)
+        self.fire_with_patterns(
+            clock,
+            crate::signals::SignalTime {
+                position,
+                seconds,
+                quantize: grid,
+            },
+            bpm,
+            None,
+        )
+    }
+    pub(crate) fn fire_with_patterns(
+        &mut self,
+        clock: &mut SequenceClock,
+        time: crate::signals::SignalTime,
+        bpm: f64,
+        patterns: Option<&crate::live_patterns::Bank>,
+    ) -> Option<f64> {
+        self.advance(time.seconds);
+        if self.pattern.note_triggered && clock.due(time.position, time.seconds, bpm, time.quantize)
+        {
+            self.sample(bpm, patterns)
         } else {
             None
         }
@@ -280,6 +323,29 @@ impl ValueSequence {
         bpm: f64,
         grid: f64,
     ) -> Option<f64> {
+        self.tick_with_patterns(
+            clock,
+            crate::signals::SignalTime {
+                position,
+                seconds,
+                quantize: grid,
+            },
+            bpm,
+            None,
+        )
+    }
+    pub(crate) fn tick_with_patterns(
+        &mut self,
+        clock: &mut SequenceClock,
+        time: crate::signals::SignalTime,
+        bpm: f64,
+        patterns: Option<&crate::live_patterns::Bank>,
+    ) -> Option<f64> {
+        let crate::signals::SignalTime {
+            position,
+            seconds,
+            quantize: grid,
+        } = time;
         self.advance(seconds);
         if self.pattern.note_triggered || !clock.due(position, seconds, bpm, grid) {
             return None;
@@ -287,29 +353,46 @@ impl ValueSequence {
         let cycle: f64 = self.pattern.durations[..self.pattern.duration_count]
             .iter()
             .sum();
-        if !self.pattern.random.active() && position >= clock.next_at + cycle {
+        let live = patterns.is_some_and(|bank| {
+            bank.entry(self.pattern.binding.values, 0).is_some()
+                || bank.entry(self.pattern.binding.timings, 0).is_some()
+        });
+        if !live && !self.pattern.random.active() && position >= clock.next_at + cycle {
             let cycles = ((position - clock.next_at) / cycle).floor() as u64;
             clock.next_at += cycles as f64 * cycle;
-            self.index = (self.index
-                + (cycles % self.pattern.value_count as u64) as usize
-                    * self.pattern.duration_count)
-                % self.pattern.value_count;
+            self.index = self
+                .index
+                .wrapping_add((cycles as usize).wrapping_mul(self.pattern.duration_count));
         }
         let mut value = None;
         for _ in 0..MAX_PATTERN {
             if position + 1e-10 < clock.next_at {
                 break;
             }
-            if let Some(sample) = self.sample(bpm) {
+            let (duration, gate) = if let Some(bank) = patterns {
+                bank.duration(
+                    self.pattern.binding.timings,
+                    &mut self.random,
+                    &self.pattern.random,
+                    (
+                        &self.pattern.durations[..self.pattern.duration_count],
+                        &self.pattern.gates[..self.pattern.duration_count],
+                    ),
+                    self.rhythm,
+                )
+            } else {
+                let (duration, index) = self.random.duration(
+                    &self.pattern.random,
+                    &self.pattern.durations[..self.pattern.duration_count],
+                    self.rhythm % self.pattern.duration_count,
+                );
+                (duration, self.pattern.gates[index])
+            };
+            if gate && let Some(sample) = self.sample(bpm, patterns) {
                 value = Some(sample);
             }
-            let (duration, _) = self.random.duration(
-                &self.pattern.random,
-                &self.pattern.durations[..self.pattern.duration_count],
-                self.rhythm,
-            );
             clock.next_at += duration;
-            self.rhythm = (self.rhythm + 1) % self.pattern.duration_count;
+            self.rhythm = self.rhythm.wrapping_add(1);
         }
         value
     }

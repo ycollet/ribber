@@ -225,6 +225,7 @@ pub struct Sequence {
     pub signal: Option<Signal>,
     pub signal_indices: [Option<u8>; MAX_PATTERN],
     pub random: crate::random::Pattern,
+    pub binding: crate::live_patterns::Binding,
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -241,6 +242,8 @@ pub struct ChordPattern {
     pub duration_count: usize,
     pub signals: Option<Signal>,
     pub random: crate::random::Pattern,
+    pub binding: crate::live_patterns::Binding,
+    pub gates: [bool; MAX_PATTERN],
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize)]
@@ -288,6 +291,8 @@ pub struct ValuePattern {
     pub note_triggered: bool,
     pub rests: [bool; MAX_PATTERN],
     pub random: crate::random::Pattern,
+    pub binding: crate::live_patterns::Binding,
+    pub gates: [bool; MAX_PATTERN],
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -634,6 +639,23 @@ pub struct SampleData {
 // Patterns remain inline; boxing them would deallocate on the audio thread.
 #[allow(clippy::large_enum_variant)]
 pub enum AudioCommand {
+    PatternCreate {
+        id: u16,
+        initial: Arc<crate::live_patterns::Initial>,
+    },
+    PatternOperation {
+        id: u16,
+        operation: crate::live_patterns::Operation,
+        data: Option<Arc<crate::live_patterns::Data>>,
+    },
+    PatternSequence {
+        id: u16,
+        kind: crate::live_patterns::Kind,
+        sequence: Arc<crate::live_patterns::CompiledSequence>,
+    },
+    PatternRelease {
+        ids: Arc<[u16]>,
+    },
     Modulate {
         id: usize,
         target: SequenceTarget,
@@ -1791,6 +1813,7 @@ pub struct Engine {
     offset: i32,
     harmony_octave: i32,
     signals: crate::signals::SignalBank,
+    patterns: crate::live_patterns::Bank,
     signal_error: bool,
     signal_routes: Box<[Option<(usize, SequenceTarget, f64)>]>,
 }
@@ -1853,6 +1876,7 @@ impl Engine {
             offset: 0,
             harmony_octave: 0,
             signals: crate::signals::SignalBank::new(sample_rate),
+            patterns: crate::live_patterns::Bank::new(),
             signal_error: false,
             signal_routes: vec![None; crate::signals::MAX_SIGNALS].into_boxed_slice(),
         })
@@ -1872,6 +1896,7 @@ impl Engine {
     pub fn emergency_stop(&mut self) {
         self.signal_routes.fill(None);
         self.signals.reset();
+        self.patterns.reset();
         for synth in self.synths.iter_mut() {
             synth.pending = None;
             synth.voices.fill(Voice::default());
@@ -1952,7 +1977,7 @@ impl Engine {
         });
         Ok(())
     }
-    fn clear_sequences(&mut self, target: SequenceTarget) {
+    fn clear_sequences(&mut self, target: SequenceTarget) -> Result<(), &'static str> {
         for entry in self.sequences.iter_mut() {
             if entry
                 .as_ref()
@@ -1962,6 +1987,7 @@ impl Engine {
             }
         }
         self.prune_sequence_order();
+        self.patterns.detach(target, None)
     }
     fn prune_sequence_order(&mut self) {
         let mut count = 0;
@@ -1982,6 +2008,12 @@ impl Engine {
         target: SequenceTarget,
         schedule: Schedule,
     ) -> Result<(), &'static str> {
+        self.patterns.bind(
+            target,
+            schedule.number,
+            pattern.binding,
+            (1, pattern.note_count),
+        )?;
         if let Some(signal) = pattern.signal {
             let (min, max) = match target {
                 SequenceTarget::Notef { .. } => (20.0, 10000.0),
@@ -2011,6 +2043,12 @@ impl Engine {
         pattern: &ChordPattern,
         schedule: Schedule,
     ) -> Result<(), &'static str> {
+        self.patterns.bind(
+            SequenceTarget::Chord { id },
+            schedule.number,
+            pattern.binding,
+            (self.synths[id].config.voices, pattern.count),
+        )?;
         if let Some(signal) = pattern.signals {
             self.signals
                 .bind_source(signal, signal.limits.0, signal.limits.1)?;
@@ -2054,6 +2092,18 @@ impl Engine {
         parameter: Parameter,
         control: &Control,
     ) -> Result<(), &'static str> {
+        if let Control::Pattern(pattern) = control {
+            self.patterns.bind(
+                SequenceTarget::Param {
+                    id,
+                    effect,
+                    parameter,
+                },
+                pattern.schedule.number,
+                pattern.binding,
+                (1, pattern.value_count),
+            )?;
+        }
         let (min, max) = if !effect && matches!(parameter, Parameter::Cutoff | Parameter::Q) {
             (0.0, 1.0)
         } else {
@@ -2155,6 +2205,7 @@ impl Engine {
         }
         if matches!(action, SequenceAction::Clear) {
             self.prune_sequence_order();
+            self.patterns.detach(target, number)?;
         }
         if let SequenceTarget::Synth { id } = target
             && matches!(action, SequenceAction::Stop | SequenceAction::Clear)
@@ -2177,6 +2228,31 @@ impl Engine {
 
     pub fn apply_ref(&mut self, command: &AudioCommand) -> Result<(), &'static str> {
         match *command {
+            AudioCommand::PatternCreate { id, ref initial } => self.patterns.create(id, initial)?,
+            AudioCommand::PatternOperation {
+                id,
+                operation,
+                ref data,
+            } => self.patterns.apply(id, operation, data.as_deref())?,
+            AudioCommand::PatternSequence {
+                id,
+                kind,
+                ref sequence,
+            } => self.patterns.sequence(
+                id,
+                kind,
+                sequence,
+                crate::signals::SignalTime {
+                    position: self.whole_notes,
+                    seconds: self.seconds,
+                    quantize: self.quantize,
+                },
+            )?,
+            AudioCommand::PatternRelease { ref ids } => {
+                for id in ids.iter() {
+                    self.patterns.release(*id)?;
+                }
+            }
             AudioCommand::Modulate {
                 id,
                 target,
@@ -2216,17 +2292,36 @@ impl Engine {
                 signal,
                 parameter,
                 ref control,
-            } => self.signals.update(
-                id,
-                signal,
-                parameter,
-                control,
-                crate::signals::SignalTime {
-                    position: self.whole_notes,
-                    seconds: self.seconds,
-                    quantize: self.quantize,
-                },
-            )?,
+            } => {
+                let bounds = signal
+                    .parameter_bounds(parameter)
+                    .ok_or("Signal parameter does not exist")?;
+                let target = SequenceTarget::Signal { id, parameter };
+                self.patterns.set_limits(target, bounds)?;
+                if let Control::Pattern(pattern) = control {
+                    let binding = crate::live_patterns::Binding {
+                        limits: bounds,
+                        ..pattern.binding
+                    };
+                    self.patterns.bind(
+                        target,
+                        pattern.schedule.number,
+                        binding,
+                        (1, pattern.value_count),
+                    )?;
+                }
+                self.signals.update(
+                    id,
+                    signal,
+                    parameter,
+                    control,
+                    crate::signals::SignalTime {
+                        position: self.whole_notes,
+                        seconds: self.seconds,
+                        quantize: self.quantize,
+                    },
+                )?;
+            }
             AudioCommand::Clear => self.emergency_stop(),
             AudioCommand::Tempo(bpm) => self.bpm = bpm,
             AudioCommand::Root(root) => self.root = root,
@@ -2242,7 +2337,7 @@ impl Engine {
             AudioCommand::Transport(running) => self.running = running,
             AudioCommand::Volume(volume) => self.volume = volume,
             AudioCommand::Create { id, config } => {
-                self.clear_sequences(SequenceTarget::Synth { id });
+                self.clear_sequences(SequenceTarget::Synth { id })?;
                 self.extra_controls[id].fill(None);
                 self.synths[id].reset(config);
             }
@@ -2376,7 +2471,20 @@ impl Engine {
                 action,
                 delay,
             } => {
-                if matches!(target, SequenceTarget::Signal { .. }) {
+                if let SequenceTarget::Pattern { id, operation, .. } = target {
+                    self.patterns.control(
+                        id,
+                        operation,
+                        number,
+                        action,
+                        delay,
+                        crate::signals::SignalTime {
+                            position: self.whole_notes,
+                            seconds: self.seconds,
+                            quantize: self.quantize,
+                        },
+                    )?;
+                } else if matches!(target, SequenceTarget::Signal { .. }) {
                     self.signals.control(
                         target,
                         number,
@@ -2388,6 +2496,9 @@ impl Engine {
                             quantize: self.quantize,
                         },
                     )?;
+                    if matches!(action, SequenceAction::Clear) {
+                        self.patterns.detach(target, number)?;
+                    }
                 } else {
                     self.control_sequences(target, number, action, delay)?;
                 }
@@ -2396,7 +2507,7 @@ impl Engine {
                 for route in &mut self.signal_routes {
                     if route.is_some_and(|route| matches!(route.1,SequenceTarget::Param { id: target, effect: false, .. } if target == id)) { *route = None; }
                 }
-                self.clear_sequences(SequenceTarget::Synth { id });
+                self.clear_sequences(SequenceTarget::Synth { id })?;
                 self.synths[id].reset(SynthConfig::default());
                 self.extra_controls[id].fill(None);
             }
@@ -2409,7 +2520,7 @@ impl Engine {
                 self.apply_parameter(id, effect, parameter, control)?;
             }
             AudioCommand::Effect { id, config } => {
-                self.clear_sequences(SequenceTarget::Effect { id });
+                self.clear_sequences(SequenceTarget::Effect { id })?;
                 self.effects[id].reset();
                 self.effects[id].active = true;
                 self.effects[id].config = config;
@@ -2418,7 +2529,7 @@ impl Engine {
                 for route in &mut self.signal_routes {
                     if route.is_some_and(|route| matches!(route.1,SequenceTarget::Param { id: target, effect: true, .. } if target == id)) { *route = None; }
                 }
-                self.clear_sequences(SequenceTarget::Effect { id });
+                self.clear_sequences(SequenceTarget::Effect { id })?;
                 self.effects[id].reset();
                 for synth in self.synths.iter_mut() {
                     synth.routes.retire(id);
@@ -2466,8 +2577,23 @@ impl Engine {
             return [0.0; 2];
         }
         if self
-            .signals
+            .patterns
             .tick(self.whole_notes, self.seconds, self.bpm, self.quantize)
+            .is_err()
+        {
+            self.emergency_stop();
+            self.signal_error = true;
+            return [0.0; 2];
+        }
+        if self
+            .signals
+            .tick_with_patterns(
+                self.whole_notes,
+                self.seconds,
+                self.bpm,
+                self.quantize,
+                Some(&self.patterns),
+            )
             .is_err()
         {
             self.emergency_stop();
@@ -2540,12 +2666,15 @@ impl Engine {
                     harmony.rhythm = (harmony.rhythm + 1) % harmony.pattern.duration_count;
                 }
                 SequenceBody::Values(values) => {
-                    if let Some(value) = values.tick(
+                    if let Some(value) = values.tick_with_patterns(
                         &mut sequence.clock,
-                        self.whole_notes,
-                        self.seconds,
+                        crate::signals::SignalTime {
+                            position: self.whole_notes,
+                            seconds: self.seconds,
+                            quantize: self.quantize,
+                        },
                         self.bpm,
-                        self.quantize,
+                        Some(&self.patterns),
                     ) && let SequenceTarget::Param {
                         id,
                         effect,
@@ -2630,9 +2759,14 @@ impl Engine {
                         else {
                             unreachable!("validated note target")
                         };
-                        let (duration, rhythm) = notes.random.duration(
+                        let (duration, gate) = self.patterns.duration(
+                            notes.pattern.binding.timings,
+                            &mut notes.random,
                             &notes.pattern.random,
-                            &notes.pattern.durations[..notes.pattern.duration_count],
+                            (
+                                &notes.pattern.durations[..notes.pattern.duration_count],
+                                &notes.pattern.gates[..notes.pattern.duration_count],
+                            ),
                             notes.duration_index,
                         );
                         let kind = match sequence.target {
@@ -2640,13 +2774,24 @@ impl Engine {
                             SequenceTarget::Notec { .. } => PitchKind::Continuous,
                             _ => PitchKind::Degree,
                         };
-                        if notes.pattern.gates[rhythm] {
-                            let index = notes.random.index(
+                        if gate {
+                            let count = self
+                                .patterns
+                                .length(notes.pattern.binding.values, notes.pattern.note_count);
+                            let selected = notes.random.index(
                                 &notes.pattern.random,
-                                notes.note_index,
-                                notes.pattern.note_count,
+                                notes.note_index % count,
+                                count,
                             );
-                            let velocity = notes.pattern.velocities[index];
+                            let entry = self.patterns.entry(notes.pattern.binding.values, selected);
+                            let index = entry
+                                .and_then(|entry| entry.source)
+                                .map_or(selected, usize::from);
+                            let velocity = if index < notes.pattern.note_count {
+                                notes.pattern.velocities[index]
+                            } else {
+                                1.0
+                            };
                             let degree = notes
                                 .pattern
                                 .modulation
@@ -2679,13 +2824,37 @@ impl Engine {
                                     (degree, velocity)
                                 };
                             let mut generated = [0.0; MAX_VOICES];
-                            let (degree, velocity) = if notes
-                                .random
-                                .sample(&notes.pattern.random, index, &mut generated)
-                                .is_some()
+                            let (degree, velocity) = if !entry
+                                .is_some_and(|entry| entry.source.is_none())
+                                && notes
+                                    .random
+                                    .sample(&notes.pattern.random, index, &mut generated)
+                                    .is_some()
                             {
                                 let value = generated[0];
                                 if matches!(sequence.target, SequenceTarget::Trigger { .. }) {
+                                    (if value > 0.0 { Some(0.0) } else { None }, value)
+                                } else {
+                                    (
+                                        Some(if matches!(kind, PitchKind::Degree) {
+                                            (value + 0.5).floor()
+                                        } else {
+                                            value
+                                        }),
+                                        velocity,
+                                    )
+                                }
+                            } else {
+                                (degree, velocity)
+                            };
+                            let (degree, velocity) = if let Some(entry) =
+                                entry.filter(|entry| entry.source.is_none())
+                            {
+                                let value = entry.values[0];
+                                if entry.count == 0 {
+                                    (None, velocity)
+                                } else if matches!(sequence.target, SequenceTarget::Trigger { .. })
+                                {
                                     (if value > 0.0 { Some(0.0) } else { None }, value)
                                 } else {
                                     (
@@ -2713,21 +2882,42 @@ impl Engine {
                                 });
                                 event_count += 1;
                             }
-                            notes.note_index = (notes.note_index + 1) % notes.pattern.note_count;
+                            notes.note_index = notes.note_index.wrapping_add(1);
                         }
                         sequence.clock.next_at += duration;
-                        notes.duration_index =
-                            (notes.duration_index + 1) % notes.pattern.duration_count;
+                        notes.duration_index = notes.duration_index.wrapping_add(1);
                     }
                     SequenceBody::Chords(chords) => {
                         let SequenceTarget::Chord { id } = sequence.target else {
                             unreachable!("validated chord target")
                         };
-                        let index = chords.random.index(
+                        let (duration, gate) = self.patterns.duration(
+                            chords.pattern.binding.timings,
+                            &mut chords.random,
                             &chords.pattern.random,
-                            chords.index,
-                            chords.pattern.count,
+                            (
+                                &chords.pattern.durations[..chords.pattern.duration_count],
+                                &chords.pattern.gates[..chords.pattern.duration_count],
+                            ),
+                            chords.rhythm,
                         );
+                        sequence.clock.next_at += duration;
+                        chords.rhythm = chords.rhythm.wrapping_add(1);
+                        if !gate {
+                            continue;
+                        }
+                        let count = self
+                            .patterns
+                            .length(chords.pattern.binding.values, chords.pattern.count);
+                        let selected = chords.random.index(
+                            &chords.pattern.random,
+                            chords.index % count,
+                            count,
+                        );
+                        let entry = self.patterns.entry(chords.pattern.binding.values, selected);
+                        let index = entry
+                            .and_then(|entry| entry.source)
+                            .map_or(selected, usize::from);
                         let mut chord = chords.pattern.chords[index];
                         if chords.pattern.signals.is_some() {
                             for (index, degree) in
@@ -2737,21 +2927,27 @@ impl Engine {
                             }
                         }
                         let mut degrees = chord.degrees.map(f64::from);
-                        if let Some(count) =
-                            chords
-                                .random
-                                .sample(&chords.pattern.random, index, &mut degrees)
+                        if !entry.is_some_and(|entry| entry.source.is_none())
+                            && let Some(count) =
+                                chords
+                                    .random
+                                    .sample(&chords.pattern.random, index, &mut degrees)
                         {
                             chord.count = count;
                             for degree in &mut degrees[..count] {
                                 *degree = (*degree + 0.5).floor();
                             }
                         }
-                        let (duration, _) = chords.random.duration(
-                            &chords.pattern.random,
-                            &chords.pattern.durations[..chords.pattern.duration_count],
-                            chords.rhythm,
-                        );
+                        if let Some(entry) = entry.filter(|entry| entry.source.is_none()) {
+                            degrees = entry.values.map(|value| (value + 0.5).floor());
+                            chord.count = entry.count;
+                        } else if let Some(entry) = entry {
+                            for (index, degree) in degrees[..chord.count].iter_mut().enumerate() {
+                                if !entry.masks[index] {
+                                    *degree = (entry.values[index] + 0.5).floor();
+                                }
+                            }
+                        }
                         self.events[event_count] = Some(NoteEvent {
                             id,
                             degrees,
@@ -2761,9 +2957,7 @@ impl Engine {
                             velocity: 1.0,
                         });
                         event_count += 1;
-                        sequence.clock.next_at += duration;
-                        chords.index = (chords.index + 1) % chords.pattern.count;
-                        chords.rhythm = (chords.rhythm + 1) % chords.pattern.duration_count;
+                        chords.index = chords.index.wrapping_add(1);
                     }
                     _ => unreachable!("note or chord sequence"),
                 }
@@ -2869,12 +3063,15 @@ impl Engine {
             } = sequence.target
                 && owner == id
                 && let SequenceBody::Values(values) = &mut sequence.body
-                && let Some(value) = values.fire(
+                && let Some(value) = values.fire_with_patterns(
                     &mut sequence.clock,
-                    self.whole_notes,
-                    self.seconds,
+                    crate::signals::SignalTime {
+                        position: self.whole_notes,
+                        seconds: self.seconds,
+                        quantize: self.quantize,
+                    },
                     self.bpm,
-                    self.quantize,
+                    Some(&self.patterns),
                 )
             {
                 if matches!(
@@ -4253,7 +4450,7 @@ mod tests {
         let mut engine = engine_with_script("var s = Synth(); s.note.seq([0, 1, 2], 1/7);");
         for sample in 0..200_000 {
             engine.next_sample();
-            let expected = ((sample as f64 / (96_000.0 / 7.0)).floor() as usize + 1) % 3;
+            let expected = (sample as f64 / (96_000.0 / 7.0)).floor() as usize + 1;
             assert_eq!(
                 match &engine.sequences[0].as_ref().unwrap().body {
                     SequenceBody::Notes(notes) => notes.note_index,
@@ -4263,6 +4460,240 @@ mod tests {
                 "sample {sample}"
             );
         }
+    }
+    #[test]
+    fn t13_live_edits_preserve_phase_shared_consumers_and_unrelated_sequences() {
+        let mut runtime = crate::scripting::Runtime::new().unwrap();
+        let mut engine = Engine::new(8000).unwrap();
+        for command in runtime
+            .evaluate(
+                "var a=Synth[1](),b=Synth[1](),c=Synth[1](),notes=[0,1,2,3];\
+                a.note.seq(notes,1/64);b.note.seq(notes,1/64);c.note.seq([7],1/64);",
+            )
+            .unwrap()
+            .audio
+        {
+            engine.apply(command).unwrap();
+        }
+        for _ in 0..751 {
+            engine.next_frame();
+        }
+        for command in runtime.evaluate("notes.set([4,5,6]);").unwrap().audio {
+            engine.apply(command).unwrap();
+        }
+        for _ in 0..250 {
+            engine.next_frame();
+        }
+        for id in [0, 1] {
+            assert_eq!(
+                engine.synths[id].voices[0].frequency,
+                Scale::Minor.frequency(48, 5)
+            );
+        }
+        assert_eq!(
+            engine.synths[2].voices[0].frequency,
+            Scale::Minor.frequency(48, 7)
+        );
+        for command in runtime
+            .evaluate("b.note[0].clear();notes.range(0,1).reverse();")
+            .unwrap()
+            .audio
+        {
+            engine.apply(command).unwrap();
+        }
+        for _ in 0..500 {
+            engine.next_frame();
+        }
+        assert_eq!(
+            engine.synths[0].voices[0].frequency,
+            Scale::Minor.frequency(48, 6)
+        );
+        assert_eq!(
+            engine.synths[2].voices[0].frequency,
+            Scale::Minor.frequency(48, 7)
+        );
+        assert!(!engine.take_signal_error());
+    }
+    #[test]
+    fn t13_transformations_run_before_notes_and_restore_native_snapshots() {
+        let mut runtime = crate::scripting::Runtime::new().unwrap();
+        let mut engine = Engine::new(8000).unwrap();
+        for command in runtime
+            .evaluate(
+                "var s=Synth[1](),notes=[0,1];s.note.seq(notes,1/64);\
+                notes.transpose.seq(1,1/64);notes.reset.seq(1,1/32);",
+            )
+            .unwrap()
+            .audio
+        {
+            engine.apply(command).unwrap();
+        }
+        engine.next_frame();
+        assert_eq!(
+            engine.synths[0].voices[0].frequency,
+            Scale::Minor.frequency(48, 0)
+        );
+        for _ in 0..250 {
+            engine.next_frame();
+        }
+        assert_eq!(
+            engine.synths[0].voices[0].frequency,
+            Scale::Minor.frequency(48, 2)
+        );
+        for _ in 0..250 {
+            engine.next_frame();
+        }
+        assert_eq!(
+            engine.synths[0].voices[0].frequency,
+            Scale::Minor.frequency(48, 0)
+        );
+        for command in runtime
+            .evaluate(
+                "notes.transpose[0].clear();notes.reset[0].clear();\
+                notes.transpose.seq(3,1);notes.store.seq(1,1);",
+            )
+            .unwrap()
+            .audio
+        {
+            engine.apply(command).unwrap();
+        }
+        engine.next_frame();
+        for command in runtime
+            .evaluate(
+                "notes.transpose[0].clear();notes.store[0].clear();\
+                notes.reset();notes.switch(1);",
+            )
+            .unwrap()
+            .audio
+        {
+            engine.apply(command).unwrap();
+        }
+        for _ in 0..249 {
+            engine.next_frame();
+        }
+        assert_eq!(
+            engine.synths[0].voices[0].frequency,
+            Scale::Minor.frequency(48, 4)
+        );
+        assert!(!engine.take_signal_error());
+    }
+    #[test]
+    fn t13_generator_streams_survive_live_moves_and_static_replacements() {
+        let mut a = crate::scripting::Runtime::new().unwrap();
+        let mut b = crate::scripting::Runtime::new().unwrap();
+        let mut left = Engine::new(8000).unwrap();
+        let mut right = Engine::new(8000).unwrap();
+        let source =
+            "Gibber.seed=42;var notes=[Rndi(0,7),Rndi(0,7)],s=Synth[1]();s.note.seq(notes,1/64);";
+        for command in a.evaluate(source).unwrap().audio {
+            left.apply(command).unwrap();
+        }
+        for command in b.evaluate(source).unwrap().audio {
+            right.apply(command).unwrap();
+        }
+        left.next_frame();
+        right.next_frame();
+        for command in a.evaluate("notes.rotate(1);").unwrap().audio {
+            left.apply(command).unwrap();
+        }
+        for command in b.evaluate("notes.range(0,0);").unwrap().audio {
+            right.apply(command).unwrap();
+        }
+        for _ in 0..250 {
+            left.next_frame();
+            right.next_frame();
+        }
+        assert_eq!(
+            left.synths[0].voices[0].frequency,
+            right.synths[0].voices[0].frequency
+        );
+        let SequenceBody::Notes(notes) = &left.sequences[0].as_ref().unwrap().body else {
+            panic!("note sequence");
+        };
+        let state = notes.random;
+        for command in a.evaluate("notes.set([7]);").unwrap().audio {
+            left.apply(command).unwrap();
+        }
+        for _ in 0..250 {
+            left.next_frame();
+        }
+        let SequenceBody::Notes(notes) = &left.sequences[0].as_ref().unwrap().body else {
+            panic!("note sequence");
+        };
+        assert_eq!(notes.random, state);
+        assert_eq!(
+            left.synths[0].voices[0].frequency,
+            Scale::Minor.frequency(48, 7)
+        );
+    }
+    #[test]
+    fn t13_euclidean_edits_rotate_gates_without_advancing_rested_values() {
+        let mut runtime = crate::scripting::Runtime::new().unwrap();
+        let mut engine = Engine::new(8000).unwrap();
+        for command in runtime
+            .evaluate(
+                "var s=Hat(),e=Euclid(1,4);s.trigger.seq(1,e);\
+            e.rotate(1).scale(1/16);",
+            )
+            .unwrap()
+            .audio
+        {
+            engine.apply(command).unwrap();
+        }
+        for _ in 0..501 {
+            engine.next_frame();
+        }
+        let SequenceBody::Notes(notes) = &engine.sequences[0].as_ref().unwrap().body else {
+            panic!("trigger sequence");
+        };
+        assert_eq!(notes.note_index, 1);
+        for command in runtime.evaluate("e.rotate(-1);").unwrap().audio {
+            engine.apply(command).unwrap();
+        }
+        for _ in 0..500 {
+            engine.next_frame();
+        }
+        let SequenceBody::Notes(notes) = &engine.sequences[0].as_ref().unwrap().body else {
+            panic!("trigger sequence");
+        };
+        assert_eq!(notes.note_index, 2);
+        assert!(!engine.take_signal_error());
+    }
+    #[test]
+    fn t13_time_entries_and_mixed_generated_chords_keep_their_original_units_and_types() {
+        let mut runtime = crate::scripting::Runtime::new().unwrap();
+        let mut engine = Engine::new(8000).unwrap();
+        for command in runtime
+            .evaluate(
+                "var s=Synth[3](),times=[1/8,ms(125)],chords=[[gen(2),2,4]];\
+            s.decay.seq(times,1/64);s.chord.seq(chords,1/64);times.reverse();chords.transpose(1);",
+            )
+            .unwrap()
+            .audio
+        {
+            engine.apply(command).unwrap();
+        }
+        engine.next_frame();
+        assert_eq!(engine.synths[0].config.decay, 0.125);
+        for (voice, degree) in engine.synths[0].voices.iter().zip([2, 3, 5]) {
+            assert_eq!(voice.frequency, Scale::Minor.frequency(48, degree));
+        }
+        for _ in 0..250 {
+            engine.next_frame();
+        }
+        assert_eq!(engine.synths[0].config.decay, 0.25);
+        for command in runtime
+            .evaluate("times.set([ms(50)]);chords.set([[2],[4]]).invert();")
+            .unwrap()
+            .audio
+        {
+            engine.apply(command).unwrap();
+        }
+        for _ in 0..250 {
+            engine.next_frame();
+        }
+        assert_eq!(engine.synths[0].config.decay, 0.05);
+        assert!(!engine.take_signal_error());
     }
     #[test]
     fn rests_skip_triggers_and_stop_finishes_release() {

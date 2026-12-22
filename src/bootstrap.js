@@ -16,6 +16,8 @@ var __ribberCompatibility="native";
 const __ribberTargets=new WeakMap();
 const __ribberPublicTargets=new WeakMap();
 const __ribberRandomSources=new WeakMap();
+const __ribberLivePatterns=new WeakMap();
+var __ribberPatternSlots=Array(256).fill(null);
 function __ribberTarget(object){return __ribberTargets.get(object)||object;}
 function __ribberPublic(object){return __ribberPublicTargets.get(object)||object;}
 function __ribberArity(fn,name,maximum) {
@@ -86,6 +88,7 @@ function __ribberPan(control) {
     case "fade": return {...control,from:control.from*2-1,to:control.to*2-1};
     case "pattern": return {...control,values:control.values.map(value=>value===null?null:value*2-1),
       signal:control.signal?signal(control.signal):null,signals:control.signals.map(signal),
+      binding:control.binding?{...control.binding,scale:control.binding.scale*2,bias:control.binding.bias*2-1}:null,
       random:{...control.random,generators:control.random.generators.map(generator=>
         ({...generator,scale:generator.scale*2,bias:generator.bias*2-1}))}};
     default: throw new TypeError("Unsupported pan control");
@@ -220,16 +223,37 @@ function __ribberMatchesSequence(target,other) {
   if(target.kind==="shape") return other.kind==="graphic" && target.id===other.id;
   return JSON.stringify(target)===JSON.stringify(other);
 }
-function __ribberRetireSequence(entry) {
+function __ribberRetireSequence(entry,release=true) {
+  if(!__ribberSequences.includes(entry))return;
+  if(entry.__patterns)for(const meta of entry.__patterns) {
+    const oldAudio=meta.links.some(link=>link.audio),oldGraphics=meta.links.some(link=>link.graphics);
+    meta.links=meta.links.filter(link=>link.entry!==entry);
+    const audio=meta.links.some(link=>link.audio),graphics=meta.links.some(link=>link.graphics);
+    if(oldAudio && !audio || oldGraphics && !graphics) {
+      const releaseAudio=oldAudio&&!audio,releaseGraphics=oldGraphics&&!graphics;
+      if(release) {
+        const previous=__ribberCommands.at(-1);
+        if(previous&&previous.op==="patternrelease"&&previous.audio===releaseAudio&&previous.graphics===releaseGraphics)
+          previous.ids.push(meta.id);
+        else __ribberCommands.push({op:"patternrelease",ids:[meta.id],audio:releaseAudio,graphics:releaseGraphics});
+      }
+      if(!audio)meta.nativeAudio=false;if(!graphics)meta.nativeGraphics=false;
+    }
+    if(!meta.links.length) {
+      for(const transform of __ribberSequences.slice())
+        if(transform.target.kind==="pattern" && transform.target.id===meta.id)__ribberRetireSequence(transform,release);
+      __ribberPatternSlots[meta.id]=null;meta.id=null;meta.base=null;meta.nativeStored.clear();
+    }
+  }
   entry.__retire();
   const method=__ribberTarget(entry.method);
   if(method[entry.number]===entry) delete method[entry.number];
   __ribberSequences.splice(__ribberSequences.indexOf(entry),1);
 }
-function __ribberRetireSequences(matches) {
+function __ribberRetireSequences(matches,release=true) {
   for(const entry of __ribberSequences.slice()) {
     if(!matches(entry.target)) continue;
-    __ribberRetireSequence(entry);
+    __ribberRetireSequence(entry,release);
   }
 }
 function __ribberStopSequences(target) {
@@ -238,12 +262,17 @@ function __ribberStopSequences(target) {
   }
   __ribberCommands.push({op:"sequencecontrol",target,number:null,action:"stop",delay:0});
 }
-function __ribberRegisterSequence(method,target,schedule) {
+function __ribberRegisterSequence(method,target,schedule,sourceValues,sourceTimings,limits=null) {
   method=__ribberTarget(method);
   const previous=__ribberSequences.find(entry=>entry.number===schedule.number &&
     __ribberMatchesSequence(target,entry.target));
   const graphics=target.kind==="graphic";
-  if(!previous && __ribberSequences.filter(entry=>(entry.target.kind==="graphic")===graphics).length>=64) {
+  if(target.kind==="pattern") {
+    if(!previous && __ribberSequences.filter(entry=>entry.target.kind==="pattern" &&
+        (target.audio&&entry.target.audio || target.graphics&&entry.target.graphics)).length>=64)
+      throw new RangeError("At most 64 pattern transformation sequences per output");
+  } else if(!previous && __ribberSequences.filter(entry=>entry.target.kind!=="pattern" &&
+      (entry.target.kind==="graphic")===graphics).length>=64) {
     throw new RangeError("At most 64 audio sequences and 64 graphics sequences; clear a sequence to reclaim it");
   }
   let alive=true,running=true;
@@ -275,11 +304,35 @@ function __ribberRegisterSequence(method,target,schedule) {
     }
   };
   entry=__ribberGuard(entry,"Sequence");
-  if(previous){
-    previous.__retire();
-    __ribberSequences[__ribberSequences.indexOf(previous)]=entry;
-  }else __ribberSequences.push(entry);
+  if(previous&&!limits){
+    __ribberRetireSequence(previous);
+  }
+  __ribberSequences.push(entry);
   method[schedule.number]=entry;
+  if(limits) {
+    const values=__ribberPattern(sourceValues),timings=__ribberPattern(sourceTimings);
+    const metas=[__ribberLivePatterns.get(values),__ribberLivePatterns.get(timings)];
+    Object.defineProperties(__ribberTarget(entry),{
+      values:{get:()=>values,enumerable:true},timings:{get:()=>timings,enumerable:true},
+      __patterns:{value:[...new Set(metas)]}
+    });
+    const ids=metas.map((meta,index)=>{
+      if(meta.id===null) {
+        const id=__ribberPatternSlots.indexOf(null);
+        if(id<0)throw new RangeError("At most 256 live patterns; clear sequences to reclaim them");
+        meta.id=id;meta.base=__ribberPatternCopy(meta.values);__ribberPatternSlots[id]=meta;
+      }
+      const bounds=index===1?[1/1024,16]:limits.musicalTime?
+        [limits.min*(limits.min>=0?400:20)/240,limits.max*(limits.max>=0?20:400)/240]:[limits.min,limits.max];
+      meta.links.push({entry,audio:!graphics,graphics:graphics||target.kind==="signal",min:bounds[0],max:bounds[1],count:index===1?1:limits.count,
+        timing:index===1,seconds:index===0&&!!limits.musicalTime,secondsMin:limits.min,secondsMax:limits.max});
+      if(meta.nativeAudio || meta.nativeGraphics)__ribberPatternActivate(meta);
+      return meta.id;
+    });
+    if(previous)__ribberRetireSequence(previous);
+    return {values:ids[0],timings:ids[1],scale:1,bias:0,musical_time:!!limits.musicalTime};
+  }
+  return null;
 }
 
 function __ribberBegin() {
@@ -364,6 +417,7 @@ function __ribberProperty(object, name, initial, min, max, send, musicalTime=fal
     Object.defineProperty(number,"__modulationTarget",{value:{target,min,max,check:()=>object.__check && object.__check(),
       scale:name==="pan" && object.__compatibility==="upstream"?2:1}});
   number.seq = (values, durations = null,sequenceId=0,startDelay=0,...extra) => {
+    const sourceValues=values,sourceTimings=durations===null?1/4:durations;
     const schedule=__ribberSchedule(sequenceId,startDelay,extra);
     const generated=__ribberGeneratedValues(values,min,max,musicalTime);
     const {signal,signals,signal_indices}=generated;
@@ -382,9 +436,10 @@ function __ribberProperty(object, name, initial, min, max, send, musicalTime=fal
     const rhythm=__ribberRhythm(durations===null?1/4:durations);
     const control={kind:"pattern", values, durations:rhythm.durations,
       whole_notes,schedule,signal,signals,signal_indices,note_triggered,
-      random:__ribberRandomRhythm(generated.random,rhythm)};
+      random:__ribberRandomRhythm(generated.random,rhythm),gates:rhythm.gates};
     if(object.__check)object.__check();
-    __ribberRegisterSequence(number,target,schedule);
+    control.binding=__ribberRegisterSequence(number,target,schedule,sourceValues,sourceTimings,
+      {min,max,count:1,musicalTime});
     send(mapControl(control));
     return __ribberPublic(object);
   };
@@ -593,6 +648,10 @@ function gen(value) {
         __ribberSignalBounds(JSON.stringify(tree),-1000000,1000000);
         for(const [min,max] of bindings)__ribberSignalBounds(JSON.stringify(tree),min,max);
       } catch(error) {Object.assign(node,previous);throw error;}
+      for(const entry of __ribberSequences)if(entry.target.kind==="signal"&&entry.target.id===id&&entry.target.parameter===index)
+        for(const meta of entry.__patterns||[])for(const link of meta.links)if(link.entry===entry&&!link.timing) {
+          link.min=node.min;link.max=node.max;
+        }
       __ribberCommands.push({op:"signalupdate",id,expression:JSON.parse(JSON.stringify(tree)),parameter:index,control});
     },false,{kind:"signal",id,parameter:index});
   });
@@ -830,33 +889,198 @@ function sine(frequency = 1, amplitude = 7, offset = 0) {
   const modulation = lfo(frequency, amplitude, offset);
   return {__sine:true, modulation:{frequency,amplitude,offset,waveform:"sine"}};
 }
-function Pattern(values) {
-  const degree=value=>__ribberDegree(value,__ribberLimits(__ribberCompatibility).degree);
-  values = __ribberArray(values, "Pattern");
-  const pattern = {
-    values,
-    reverse() { this.values.reverse(); return this; },
-    rotate(amount = 1) {
-      if (!Number.isInteger(amount)) throw new RangeError("rotation must be an integer");
-      const offset=((amount % this.values.length)+this.values.length)%this.values.length;
-      this.values=this.values.slice(offset).concat(this.values.slice(0,offset)); return this;
-    },
-    transpose(amount) {
-      degree(amount);
-      this.values=this.values.map(value => value === null || value===_ ? value : degree(value+amount)); return this;
-    },
-    shuffle() {
-      for (let i=this.values.length-1;i>0;i--) {
-        const j=Math.floor(rndf()*(i+1));
-        [this.values[i],this.values[j]]=[this.values[j],this.values[i]];
-      }
-      return this;
-    }
-  };
-  for(const [method,maximum] of Object.entries({reverse:0,rotate:1,transpose:1,shuffle:0}))
-    pattern[method]=__ribberArity(pattern[method],"Pattern."+method,maximum);
-  return pattern;
+function __ribberPatternCopy(values) {return values.map(value=>Array.isArray(value)?value.slice():value);}
+function __ribberPatternSnapshot(meta) {
+  return {values:__ribberPatternCopy(meta.values),gates:meta.gates?meta.gates.slice():null,start:meta.start,end:meta.end};
 }
+function __ribberPatternData(meta,snapshot) {
+  const entries=snapshot.values.map((value,index)=>{
+    const gate=snapshot.gates?snapshot.gates[index]:true;
+    if(value===null || value===_)return {values:[],gate};
+    if(typeof value==="number")return {values:[__ribberNumber(value,"pattern value",-1000000,1000000)],gate};
+    if(Array.isArray(value) && value.every(note=>typeof note==="number"))
+      return {values:value.map(note=>__ribberNumber(note,"chord value",-1000000,1000000)),gate,chord:true};
+    if(value&&["ms","samples"].includes(value.type))return {values:[__ribberSeconds(value,"pattern time",0,1000000)],gate,seconds:true};
+    const source=meta.base.findIndex(original=>original===value || Array.isArray(original)&&Array.isArray(value)
+      &&original.length===value.length&&original.every((item,index)=>
+        typeof item==="number"&&typeof value[index]==="number"||item===value[index]));
+    if(source<0)throw new TypeError("New generator identities require a fresh pattern and resequencing");
+    if(Array.isArray(value))return {values:value.map(item=>typeof item==="number"?item:0),
+      source,gate,masks:value.map(item=>typeof item!=="number"),chord:true};
+    return {values:[0],source,gate};
+  });
+  return {entries,start:snapshot.start,end:snapshot.end};
+}
+function __ribberPatternValidate(meta,snapshot) {
+  __ribberArray(snapshot.values,"Pattern");
+  for(const value of snapshot.values) {
+    if(value===null||value===_)continue;
+    const values=Array.isArray(value)?value:[value];
+    if(values.length>8)throw new RangeError("Chord patterns support at most eight values");
+    for(const number of values)if(typeof number==="number"&&number!==_)
+      __ribberNumber(number,"pattern value",-1000000,1000000);
+  }
+  if(!meta.links.length)return;
+  const data=__ribberPatternData(meta,snapshot);
+  for(const link of meta.links)for(const entry of data.entries) {
+    if(entry.values.length>link.count)throw new RangeError("Pattern exceeds its bound sequence's value count");
+    if(link.timing&&!entry.values.length)throw new RangeError("Timing patterns require values; use gates for rests");
+    if(entry.seconds&&!link.seconds)throw new TypeError("Explicit time requires a duration property");
+    const values=entry.values.filter((_,index)=>entry.source===undefined||entry.masks&&!entry.masks[index]);
+    const bounds=[Math.min(...values),Math.max(...values)];
+    if(values.length && (bounds[0]<(entry.seconds?link.secondsMin:link.min) || bounds[1]>(entry.seconds?link.secondsMax:link.max)))
+      throw new RangeError("Pattern transformation exceeds its bound sequence limits");
+  }
+}
+function __ribberPatternActivate(meta) {
+  const audio=meta.links.some(link=>link.audio)&&!meta.nativeAudio;
+  const graphics=meta.links.some(link=>link.graphics)&&!meta.nativeGraphics;
+  if(!audio && !graphics)return;
+  __ribberCommands.push({op:"patterncreate",id:meta.id,audio,graphics,initial:{
+    current:__ribberPatternData(meta,__ribberPatternSnapshot(meta)),
+    stored:meta.stored.map(snapshot=>snapshot?__ribberPatternData(meta,snapshot):null)}});
+  meta.nativeAudio=meta.nativeAudio||audio;meta.nativeGraphics=meta.nativeGraphics||graphics;
+}
+function __ribberPatternOperation(meta,kind,args) {
+  const number=(value,name)=>__ribberNumber(value,name,-1000000,1000000);
+  switch(kind) {
+    case "range": {
+      const range=Array.isArray(args[0])?args[0]:args;
+      if(range.length!==2 || !range.every(Number.isInteger))throw new RangeError("Pattern range requires two integer indices");
+      const start=Math.min(...range),end=Math.max(...range);
+      if(start<0 || end>=meta.values.length)throw new RangeError("Pattern range is outside its entries");
+      return {kind,start,end};
+    }
+    case "rotate": {
+      const amount=args[0]===undefined?1:args[0];
+      if(!Number.isInteger(amount) || amount< -2147483648 || amount>2147483647)
+        throw new RangeError("Pattern rotation requires a signed 32-bit integer");
+      return {kind,amount};
+    }
+    case "transpose":case "scale":return {kind,amount:number(args[0],kind)};
+    case "store":case "switch": {
+      const slot=args[0]===undefined&&kind==="store"?meta.stored.findIndex((value,index)=>index>0&&!value):args[0];
+      if(!Number.isInteger(slot) || slot<0 || slot>7 || kind==="store"&&slot===0)
+        throw new RangeError("Pattern storage uses slots one to seven; slot zero holds the original");
+      if(kind==="switch"&&!meta.stored[slot]&&!meta.nativeStored.has(slot))throw new RangeError("Pattern storage slot is empty");
+      return {kind,slot};
+    }
+    case "set": {
+      const values=__ribberArray(args[0],"set");
+      const snapshot={values,gates:meta.gates?values.map(()=>true):null,start:0,end:values.length-1};
+      return {kind,data:meta.links.length?__ribberPatternData(meta,snapshot):null,__snapshot:snapshot};
+    }
+    case "shuffle":return {kind,seed:__ribberNextSeed()};
+    default:return {kind};
+  }
+}
+function __ribberPatternEdit(meta,operation) {
+  const next=__ribberPatternSnapshot(meta);
+  const mapNumbers=fn=>{next.values=next.values.map(value=>value===null||value===_?value:
+    typeof value==="number"?fn(value):Array.isArray(value)?value.map(note=>typeof note==="number"&&note!==_?fn(note):note):value);};
+  switch(operation.kind) {
+    case "range":next.start=operation.start;next.end=operation.end;break;
+    case "rotate": {
+      const offset=((operation.amount%next.values.length)+next.values.length)%next.values.length;
+      const rotate=values=>values.slice(values.length-offset).concat(values.slice(0,values.length-offset));
+      next.values=rotate(next.values);if(next.gates)next.gates=rotate(next.gates);break;
+    }
+    case "reverse":next.values.reverse();if(next.gates)next.gates.reverse();break;
+    case "transpose":mapNumbers(value=>value+operation.amount);break;
+    case "scale":mapNumbers(value=>value*operation.amount);break;
+    case "invert": {
+      const prime=next.values.find(value=>typeof value==="number"&&value!==_);
+      if(prime!==undefined)next.values=next.values.map(value=>
+        typeof value==="number"&&value!==_?2*prime-value:value);
+      break;
+    }
+    case "reset":case "switch": {
+      const stored=meta.stored[operation.kind==="reset"?0:operation.slot];
+      // Native schedules own these snapshots; the worker has no copy.
+      if(!stored)return next;
+      next.values=__ribberPatternCopy(stored.values);next.gates=stored.gates?stored.gates.slice():null;
+      next.start=Math.min(next.start,next.values.length-1);next.end=Math.min(next.end,next.values.length-1);break;
+    }
+    case "set":return operation.__snapshot;
+    case "shuffle": {
+      let seed=operation.seed;
+      for(let index=next.values.length-1;index>0;index--) {
+        const descriptor={min:0,max:1,count:1,integer:false,can_repeat:true,seed,scale:1,bias:0};
+        const [values,state]=JSON.parse(__ribberRandom(JSON.stringify(descriptor),true));seed=state;
+        const other=Math.floor(values[0]*(index+1));
+        [next.values[index],next.values[other]]=[next.values[other],next.values[index]];
+        if(next.gates)[next.gates[index],next.gates[other]]=[next.gates[other],next.gates[index]];
+      }
+      break;
+    }
+  }
+  return next;
+}
+function __ribberPattern(source) {
+  if(source&&__ribberLivePatterns.has(source))return source;
+  if(!Array.isArray(source) && !(source&&source.__euclid)) {
+    if(source&&Array.isArray(source.values))source=source.values;
+    else source=[source];
+  }
+  if(__ribberLivePatterns.has(source))return source;
+  const values=source.__euclid?source.durations:source;
+  __ribberArray(values,"Pattern");
+  const meta={object:source,values,gates:source.__euclid?source.gates:null,
+    start:0,end:values.length-1,id:null,base:null,links:[],nativeAudio:false,nativeGraphics:false,
+    nativeStored:new Set(),stored:Array(8).fill(null)};
+  meta.stored[0]=__ribberPatternSnapshot(meta);
+  __ribberLivePatterns.set(source,meta);
+  Object.defineProperty(source,"values",{get:()=>meta.values,configurable:true});
+  const limits={range:2,rotate:1,transpose:1,scale:1,invert:1,reverse:1,store:1,switch:1,reset:1,set:1,shuffle:0};
+  for(const [kind,maximum] of Object.entries(limits)) {
+    const method=__ribberArity((...args)=>{
+      const operation=__ribberPatternOperation(meta,kind,args);
+      const next=__ribberPatternEdit(meta,operation);
+      __ribberPatternValidate(meta,next);
+      if(meta.links.length) {
+        __ribberPatternActivate(meta);
+        const {__snapshot,...wire}=operation;
+        __ribberCommands.push({op:"patternoperation",id:meta.id,operation:wire,
+          audio:meta.links.some(link=>link.audio),graphics:meta.links.some(link=>link.graphics)});
+      }
+      if(kind==="store")meta.stored[operation.slot]=next;
+      else {
+        meta.values.splice(0,meta.values.length,...next.values);
+        if(meta.gates)meta.gates.splice(0,meta.gates.length,...next.gates);
+        meta.start=next.start;meta.end=next.end;
+      }
+      return source;
+    },"Pattern."+kind,maximum);
+    method.seq=__ribberArity((args,timings=1,sequenceId=0,startDelay=0)=>{
+      if(!meta.links.length)throw new Error("Sequence a pattern before scheduling its transformations");
+      const schedule=__ribberSchedule(sequenceId,startDelay);
+      const input=__ribberArray(args,"transformation");
+      const operations=input.map(value=>{
+        const operation=__ribberPatternOperation(meta,kind,["set","range"].includes(kind)&&Array.isArray(value)?[value]:[value]);
+        const {__snapshot,...wire}=operation;
+        return wire;
+      });
+      const rhythm=__ribberRhythm(timings);
+      const target={kind:"pattern",id:meta.id,operation:kind,
+        get audio(){return meta.links.some(link=>link.audio);},get graphics(){return meta.links.some(link=>link.graphics);}};
+      __ribberPatternActivate(meta);
+      __ribberRegisterSequence(method,target,schedule);
+      __ribberCommands.push({op:"patternsequence",id:meta.id,kind,sequence:{
+        operations,durations:rhythm.durations,schedule,random:__ribberRandomRhythm(__ribberRandomPattern(input),rhythm)},
+        audio:target.audio,graphics:target.graphics});
+      if(kind==="store")for(const operation of operations)meta.nativeStored.add(operation.slot);
+      return source;
+    },"Pattern."+kind+".seq",4);
+    method.seq.stop=__ribberArity(()=>{
+      if(meta.id!==null)__ribberStopSequences({kind:"pattern",id:meta.id,operation:kind,
+        audio:meta.links.some(link=>link.audio),graphics:meta.links.some(link=>link.graphics)});
+      return source;
+    },"Pattern."+kind+".seq.stop",0);
+    Object.defineProperty(source,kind,{value:method,configurable:true});
+  }
+  return source;
+}
+function Pattern(values) {return __ribberPattern(values);}
 function Euclid(pulses, steps = 16, rotation = 0) {
   if (!Number.isInteger(pulses) || !Number.isInteger(steps) || !Number.isInteger(rotation) ||
       steps<1 || steps>64 || pulses<0 || pulses>steps) {
@@ -864,7 +1088,8 @@ function Euclid(pulses, steps = 16, rotation = 0) {
   }
   const gates=Array.from({length:steps},(_,i)=>((i*pulses)%steps)<pulses);
   const offset=((rotation%steps)+steps)%steps;
-  return {__euclid:true, durations:Array(steps).fill(1/steps), gates:gates.slice(offset).concat(gates.slice(0,offset))};
+  return __ribberPattern({__euclid:true,durations:Array(steps).fill(1/steps),
+    gates:gates.slice(steps-offset).concat(gates.slice(0,steps-offset))});
 }
 
 var __ribberPresets = {
@@ -1022,6 +1247,7 @@ function __ribberSynth(preset={},options,convertTime=true,name="Synth",catalog=_
   const degree=value=>__ribberDegree(value,limits.degree);
   function note(value) { check(); __ribberCommands.push({op:"note",id,value:degree(value),compatibility}); return synth; }
   note.seq=function(values,durations=1/4,sequenceId=0,startDelay=0,...extra) {
+    const sourceValues=values,sourceTimings=durations;
     check();
     const schedule=__ribberSchedule(sequenceId,startDelay,extra);
     let modulation=null;
@@ -1030,9 +1256,10 @@ function __ribberSynth(preset={},options,convertTime=true,name="Synth",catalog=_
     values=generated.values.map(value=>value===null || value===_ ? null : degree(value));
     const rhythm=__ribberRhythm(durations);
     const target={kind:"note",id};
-    __ribberRegisterSequence(note,target,schedule);
+    const binding=__ribberRegisterSequence(note,target,schedule,sourceValues,sourceTimings,
+      {min:-limits.degree,max:limits.degree,count:1});
     __ribberCommands.push({op:"sequence",id,values,durations:rhythm.durations,gates:rhythm.gates,modulation,target,schedule,signal,signals,signal_indices,compatibility,
-      random:__ribberRandomRhythm(generated.random,rhythm)});
+      random:__ribberRandomRhythm(generated.random,rhythm),binding});
     return synth;
   };
   note.seq.stop=__ribberArity(()=>{check();__ribberStopSequences({kind:"note",id});return synth;},"note.seq.stop",0);
@@ -1043,6 +1270,7 @@ function __ribberSynth(preset={},options,convertTime=true,name="Synth",catalog=_
       check();__ribberCommands.push({op:"pitchnote",id,value:validate(value),kind,compatibility});return synth;
     }
     entry.seq=function(values,durations=1/4,sequenceId=0,startDelay=0,...extra) {
+      const sourceValues=values,sourceTimings=durations;
       check();
       const schedule=__ribberSchedule(sequenceId,startDelay,extra),
         generated=__ribberGeneratedValues(values,frequency?20:-limits.degree,frequency?10000:limits.degree);
@@ -1050,9 +1278,10 @@ function __ribberSynth(preset={},options,convertTime=true,name="Synth",catalog=_
       values=generated.values.map((value,index)=>value===null||value===_?null:
         signal||signal_indices[index]!==null||generated.random.indices[index]!==null?frequency?20:0:validate(value));
       const rhythm=__ribberRhythm(durations),target={kind:method,id};
-      __ribberRegisterSequence(entry,target,schedule);
+      const binding=__ribberRegisterSequence(entry,target,schedule,sourceValues,sourceTimings,
+        {min:frequency?20:-limits.degree,max:frequency?10000:limits.degree,count:1});
       __ribberCommands.push({op:"sequence",id,values,durations:rhythm.durations,gates:rhythm.gates,
-        target,schedule,signal,signals,signal_indices,compatibility,random:__ribberRandomRhythm(generated.random,rhythm)});
+        target,schedule,signal,signals,signal_indices,compatibility,random:__ribberRandomRhythm(generated.random,rhythm),binding});
       return synth;
     };
     entry.seq.stop=__ribberArity(()=>{check();__ribberStopSequences({kind:method,id});return synth;},method+".seq.stop",0);
@@ -1068,6 +1297,7 @@ function __ribberSynth(preset={},options,convertTime=true,name="Synth",catalog=_
     __ribberCommands.push({op:"chord",id,values,compatibility}); return synth;
   }
   chord.seq=(values,durations=1,sequenceId=0,startDelay=0,...extra)=>{
+    const sourceValues=values,sourceTimings=durations;
     check();
     const schedule=__ribberSchedule(sequenceId,startDelay,extra);
     if(typeof values==="function"){
@@ -1093,9 +1323,10 @@ function __ribberSynth(preset={},options,convertTime=true,name="Synth",catalog=_
       return notes;
     });
     const rhythm=__ribberRhythm(durations);
-    __ribberRegisterSequence(chord,{kind:"chord",id},schedule);
+    const binding=__ribberRegisterSequence(chord,{kind:"chord",id},schedule,sourceValues,sourceTimings,
+      {min:-limits.degree,max:limits.degree,count:config.voices});
     __ribberCommands.push({op:"chordsequence",id,values,durations:rhythm.durations,schedule,signals,compatibility,
-      random:__ribberRandomRhythm(random,rhythm)});
+      random:__ribberRandomRhythm(random,rhythm),binding,gates:rhythm.gates});
     return synth;
   };
   chord.seq.stop=__ribberArity(()=>{check();__ribberStopSequences({kind:"chord",id});return synth;},"chord.seq.stop",0);
@@ -1261,6 +1492,7 @@ function __ribberTrigger(synth) {
     return synth;
   }
   trigger.seq=(values=1,durations=1/4,sequenceId=0,startDelay=0,...extra)=>{
+    const sourceValues=values,sourceTimings=durations;
     const schedule=__ribberSchedule(sequenceId,startDelay,extra);
     const generated=__ribberGeneratedValues(values,0,limits.trigger);
     const {signal,signals,signal_indices}=generated;
@@ -1272,10 +1504,11 @@ function __ribberTrigger(synth) {
     synth.__check();
     const rhythm=__ribberRhythm(durations);
     const target={kind:"trigger",id:synth.__id};
-    __ribberRegisterSequence(trigger,target,schedule);
+    const binding=__ribberRegisterSequence(trigger,target,schedule,sourceValues,sourceTimings,
+      {min:0,max:limits.trigger,count:1});
     __ribberCommands.push({op:"sequence",id:synth.__id,values:velocities.map(value=>value===null ? null : 0),
       velocities:velocities.map(value=>value===null ? 0 : value),durations:rhythm.durations,gates:rhythm.gates,target,schedule,signal,signals,signal_indices,compatibility,
-      random:__ribberRandomRhythm(generated.random,rhythm)});
+      random:__ribberRandomRhythm(generated.random,rhythm),binding});
     return synth;
   };
   trigger.seq.stop=__ribberArity(()=>{synth.__check();__ribberStopSequences({kind:"trigger",id:synth.__id});return synth;},"trigger.seq.stop",0);
@@ -1681,7 +1914,7 @@ Object.defineProperty(Graphics,"quality",{get:()=>["low","med","high"][__ribberC
 var Gibber={
   clear(){
     __ribberFlushScene();
-    __ribberRetireSequences(()=>true);
+    __ribberRetireSequences(()=>true,false);
     __ribberSynths.forEach(synth=>{if(synth)synth.__retire();});
     __ribberEffects.forEach(effect=>{if(effect)effect.__retire();});
     __ribberSignals.forEach(signal=>signal.__retire());__ribberSignals.length=0;

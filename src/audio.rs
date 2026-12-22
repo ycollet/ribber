@@ -278,7 +278,9 @@ impl AudioOutput {
             self.shared
                 .command_error
                 .swap(false, Ordering::AcqRel)
-                .then(|| "Rejected native audio routing or signal controls".to_owned()),
+                .then(|| {
+                    "Rejected native audio routing, signal, or live pattern controls".to_owned()
+                }),
         )
     }
 }
@@ -910,5 +912,69 @@ mod tests {
             .join()
             .unwrap();
         assert!(batches.iter().all(|batch| Arc::strong_count(batch) == 1));
+    }
+    #[test]
+    fn t13_live_patterns_and_replacements_fit_the_small_audio_stack_at_capacity() {
+        let mut runtime = Runtime::new().unwrap();
+        runtime.evaluate("var live=[],owners=[];").unwrap();
+        let mut batches = Vec::new();
+        for _ in 0..4 {
+            let program = runtime
+                .evaluate(
+                    "for(var i=0;i<4;i++){\
+                var s=Synth[8](),n=Array(64).fill([0,2,4,7,9,11,14,16]);\
+                s.chord.seq(n,1/64);s.note.seq(Array(64).fill(0),1/64);\
+                s.gain.seq(Array(64).fill(.1),1/64);s.pan.seq(Array(64).fill(.5),1/64);\
+                owners.push(s);live.push(n);}",
+                )
+                .unwrap();
+            batches.push(Arc::new(CommandBatch::new(&program.audio).unwrap()));
+        }
+        for start in [0, 4, 8, 12] {
+            let program = runtime
+                .evaluate(&format!(
+                    "for(var i={start};i<{};i++){{\
+                var n=live[i];n.rotate.seq(1,1/64);n.reverse.seq(1,1/64);\
+                n.set.seq(Array(8).fill(Array(64).fill([0,2,4,7,9,11,14,16])),1/64);\
+                n.reset.seq(1,1/64);}}",
+                    start + 4
+                ))
+                .unwrap();
+            batches.push(Arc::new(CommandBatch::new(&program.audio).unwrap()));
+        }
+        let clear = runtime.evaluate("Gibber.clear();").unwrap();
+        let clear = Arc::new(CommandBatch::new(&clear.audio).unwrap());
+        let (mut producer, mut consumer) = RingBuffer::new(16);
+        for batch in &batches {
+            producer.push(batch.clone()).unwrap();
+        }
+        producer.push(clear.clone()).unwrap();
+        let mut engine = Box::new(Engine::new(8000).unwrap());
+        std::thread::Builder::new()
+            .name("t13-live-pattern-capacity".into())
+            .stack_size(128 * 1024)
+            .spawn(move || {
+                let shared = Shared::default();
+                consume(&mut consumer, &mut engine, &shared, &mut 0);
+                consume(&mut consumer, &mut engine, &shared, &mut 0);
+                assert!(!shared.command_error.load(Ordering::Acquire));
+                let mut peak = 0.0_f32;
+                for _ in 0..1000 {
+                    for sample in engine.next_frame() {
+                        assert!(sample.is_finite());
+                        peak = peak.max(sample.abs());
+                    }
+                    assert!(!engine.take_signal_error());
+                }
+                assert!(peak > 0.001);
+                consume(&mut consumer, &mut engine, &shared, &mut 0);
+                assert!(!shared.command_error.load(Ordering::Acquire));
+                assert_eq!(engine.next_frame(), [0.0; 2]);
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+        assert!(batches.iter().all(|batch| Arc::strong_count(batch) == 1));
+        assert_eq!(Arc::strong_count(&clear), 1);
     }
 }
