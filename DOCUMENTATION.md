@@ -129,9 +129,9 @@ For example, `melody.pan = lfo(0.2, 0.8, 0)` moves the sound between channels.
 | Discrete synth settings | Mutable `octave`, `waveform`, `antialias`, `useADSR`, `shape`, `filter`, `filterModel`, `filterMode`; instrument restrictions apply |
 | Drums | `Kick("deep")`, `Kick("long")`, `Kick("tight")`, `Snare("snappy")`, `Hat()`; `.trigger` and `.trigger.seq`; `Drums().tidal(text)` |
 | Samples | `Sampler("local.wav", options)`, with the same trigger interface |
-| Effects | `Delay`, `Reverb`, native `Freeverb`, `Filter`, `Distortion("earshred")`; `.bus()`, multiple sends, variadic `.fx.add(effect1, effect2)` |
+| Effects | `Delay`, `Reverb`, native `Freeverb`, `Filter`, `Distortion("earshred")`, `BitCrusher`; multiple sends, variadic `.fx.add(effect1, effect2)` |
 | Stereo buses | `Bus2(options)`, named presets, `gain`, `pan`, and effect collections |
-| Effect controls | `gain`, `pan`, `mix`; filter `cutoff`; delay/reverb `feedback`; delay `time`; `.seq`, modulation, and `.fade` |
+| Effect controls | `gain`, `pan`, `mix`; filter `cutoff`; delay `time`, `feedback`, `wetdry`; additional controls below |
 | Theory | Note-name or MIDI roots, modes, offline tunings, and Roman degrees; see [scales, tuning, and pitch entry](#scales-tuning-and-pitch-entry) |
 | Pattern tools | `Pattern(values).reverse().rotate(n).transpose(n).shuffle()`, `Euclid(pulses, steps, rotation)` |
 | Modulation | `lfo(frequencyHz, amplitude, offset, waveform)`; `sine(frequencyHz, amplitude, offset)` for note patterns |
@@ -432,6 +432,9 @@ Envelope and fade durations allow at most 120 seconds.
 `null` fade endpoints use the last JavaScript property value.
 For example, `s.gain.fade(0,null,4)` fades toward the configured gain.
 Getters do not continuously sample native automation.
+Fades begin when native commands commit, even when the instrument has no active notes.
+They stop competing property sequences; existing handles can restart those sequences.
+For example, `s.gain.fade(0,.2,4); s.gain[0].start()` restarts a previously registered gain sequence.
 Delayed fades remain unsupported and produce an error.
 For example, use `s.gain.fade(0,.2,4)`, not `s.gain.fade(0,.2,4,2)`.
 
@@ -446,6 +449,79 @@ For example, click **Reset**, then rerun `s=Synth();s.gain=gen(beats(4))`.
 `Gibber.clear()` clears signals without rewinding transport.
 Frame callbacks use transport seconds, unlike upstream's browser timestamp.
 For example, `onframe=t=>shape.rotate(t*30)` pauses with the transport.
+
+### Fades and effect controls
+
+Fades use whole-note durations and capture the tempo when created.
+They finish at the exact duration boundary and remain constant afterward.
+Pause preserves their position; Reset discards them.
+Null endpoints use the last assigned value or a previous fade's destination.
+In upstream compatibility mode, `.fade()` defaults to `0`, `1`, and four measures.
+Native mode retains its null endpoints and one-measure default.
+
+```javascript
+var bass = Monosynth("bass.stab").note.seq([0, 7], 1/4);
+bass.gain.fade(0, null, 8);
+```
+
+Gain changes final output strength without changing synthesis.
+Loudness also changes modulation and envelope-driven filtering.
+For example, compare `bass.gain.fade(0,1,4)` with `bass.loudness.fade(0,1,4)` in separate sessions.
+
+BitCrusher holds independent stereo samples and reduces their amplitude precision.
+`sampleRate` ranges from `0` to `1`, as a fraction of the device sample rate.
+Zero holds the last captured sample; one captures every frame.
+`bitDepth` ranges from `1/16` to `1`.
+The pinned multiplier is `(bitDepth * 16)^2`, not a literal bit count.
+For example, `.5` quantizes values in steps of `1/64`.
+Native sample holding fixes the pinned implementation's missing history updates and shared right-channel history.
+It does not reproduce those defects.
+
+```javascript
+var crusher = BitCrusher({sampleRate: .5, bitDepth: .5});
+Synth("bleep").fx.add(crusher).note.seq([0, 2, 4], 1/4);
+crusher.sampleRate.seq([.25, .35, .5], 1/2);
+crusher.bitDepth.seq([.25, .5], 1);
+```
+
+All listed controls support assignments, sequences, generated signals, and fades.
+Effect gain, pan, and blend retain their existing behavior.
+
+| Effect | Additional controls | Native behavior |
+| --- | --- | --- |
+| Delay | `time`, `feedback`, `wetdry` | `wetdry` shares the `mix` property and its sequences |
+| Distortion | `drive`, `pregain`, `postgain` | Hyperbolic-tangent shaping, not upstream's asymmetric distortion |
+| Reverb / Freeverb | `roomSize`, `damping`, `dry`, `wet1`, `wet2` | Fixed delay taps, damped feedback, and independent stereo weights |
+| BitCrusher | `sampleRate`, `bitDepth` | Normalized sampling and quantization controls |
+
+```javascript
+var delay = Delay({time: 1/8, wetdry: .5});
+delay.wetdry.fade(null, .25, 2);
+var distortion = Distortion("earshred");
+distortion.pregain.seq([10, 30], 1/2);
+distortion.postgain = .1;
+```
+
+Reverb maps room size to feedback using `roomSize * .98`.
+Damping smooths the wet signal before feeding it back.
+Assigning feedback replaces room-size control; assigning room size replaces feedback control.
+Explicit dry and wet weights override the corresponding blend weights.
+`wet1` weights the same channel; `wet2` weights the opposite channel.
+Assigning or sequencing `mix` restores its ordinary complementary dry/wet blend.
+During construction, choose either `roomSize` or `feedback`.
+For delay construction, choose either `wetdry` or `mix`.
+
+```javascript
+var reverb = Reverb({roomSize: .985, damping: .5, dry: 1, wet1: .5, wet2: .1});
+Synth("bleep").connect(reverb).note(0);
+reverb.roomSize.seq([.5, .9], 2);
+reverb.dry.fade(null, .5, 4);
+```
+
+The native reverb does not reproduce Freeverb's eight comb filters and four all-pass filters.
+Distortion shape controls remain unsupported.
+All processing uses fixed storage and keeps the existing eight-effect and 128 KiB callback limits.
+Run the upstream effects tutorial in separate sections instead of accumulating every example's effects.
 
 ### Upstream acid bass example
 
@@ -971,7 +1047,7 @@ cargo test --test upstream --test features --locked -- --nocapture
 ```
 
 Whole-file checks use a fresh process for each file.
-The manifest also defines 42 isolated tutorial cases through inclusive, one-based line ranges.
+The manifest also defines 46 isolated tutorial cases through inclusive, one-based line ranges.
 For example, `graphics-sphere` selects line 26 from `graphics.intro.js`.
 Native checks cover audio, musical onsets, geometry sequences, frame callbacks, and the full acid harmony cycle.
 T07 adds unchanged FM, Conga, Pluck, Bleep, and Earshred tutorial selections with native audio checks.

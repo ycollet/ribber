@@ -602,6 +602,47 @@ mod tests {
         assert_eq!(Arc::strong_count(&batch), 1);
     }
     #[test]
+    fn t10_fades_and_crusher_controls_fit_the_small_audio_stack_at_effect_capacity() {
+        let program = Runtime::new()
+            .unwrap()
+            .evaluate(
+                "var s=Synth({decay:1}),fx=[];for(var i=0;i<8;i++){\
+             var b=BitCrusher({sampleRate:.5,bitDepth:.5});\
+             b.sampleRate.seq(Array(64).fill(.5),1/64);\
+             b.bitDepth.seq(Array(64).fill(.25),1/64);\
+             b.gain.fade(0,1,1/4);b.pan.seq([0],1/64);fx.push(b);}\
+             s.fx.add(...fx).note(0);s.loudness.fade(0,null,1/4);",
+            )
+            .unwrap();
+        let batch = Arc::new(CommandBatch::new(&program.audio).unwrap());
+        let (mut producer, mut consumer) = RingBuffer::new(4);
+        producer.push(batch.clone()).unwrap();
+        let mut engine = Box::new(Engine::new(8000).unwrap());
+        std::thread::Builder::new()
+            .name("t10-audio-effect-capacity".into())
+            .stack_size(128 * 1024)
+            .spawn(move || {
+                let shared = Shared::default();
+                consume(&mut consumer, &mut engine, &shared, &mut 0);
+                assert!(!shared.command_error.load(Ordering::Acquire));
+                for _ in 0..8000 {
+                    assert!(
+                        engine
+                            .next_frame()
+                            .iter()
+                            .all(|sample| sample.is_finite() && sample.abs() <= 1.0)
+                    );
+                }
+                engine.reset();
+                assert_eq!(engine.next_frame(), [0.0; 2]);
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+        assert_eq!(Arc::strong_count(&batch), 1);
+    }
+
+    #[test]
     fn maximum_patterns_and_stop_fit_the_small_audio_stack() {
         let program = Runtime::new()
             .unwrap()

@@ -360,7 +360,11 @@ impl Automation {
                 seconds: duration,
             } => {
                 let start = *self.started_seconds.get_or_insert(seconds);
-                from + (to - from) * ((seconds - start) / duration).clamp(0.0, 1.0)
+                if seconds - start + 1e-10 >= duration {
+                    to
+                } else {
+                    from + (to - from) * ((seconds - start) / duration).clamp(0.0, 1.0)
+                }
             }
         }
     }
@@ -398,6 +402,16 @@ pub enum Parameter {
     FilterMult,
     Loudness,
     LoudnessV,
+    SampleRate,
+    BitDepth,
+    Drive,
+    Pregain,
+    Postgain,
+    RoomSize,
+    Damping,
+    Dry,
+    Wet1,
+    Wet2,
 }
 
 impl Parameter {
@@ -424,16 +438,51 @@ impl Parameter {
             Self::Glide => (0.0, 1000.0),
             Self::Q => (0.0, 1.0),
             Self::Saturation => (0.0, 100.0),
+            Self::SampleRate | Self::RoomSize | Self::Damping => (0.0, 1.0),
+            Self::BitDepth => (1.0 / 16.0, 1.0),
+            Self::Drive => (1.0, 20.0),
+            Self::Pregain => (0.0, 100.0),
+            Self::Postgain => (0.0, 10.0),
+            Self::Dry | Self::Wet1 | Self::Wet2 => (0.0, 1.0),
         }
     }
     pub fn target_bounds(self, effect: bool) -> Result<(f64, f64), String> {
         let valid = if effect {
             matches!(
                 self,
-                Self::Cutoff | Self::Feedback | Self::Mix | Self::Time | Self::Gain | Self::Pan
+                Self::Cutoff
+                    | Self::Feedback
+                    | Self::Mix
+                    | Self::Time
+                    | Self::Gain
+                    | Self::Pan
+                    | Self::SampleRate
+                    | Self::BitDepth
+                    | Self::Drive
+                    | Self::Pregain
+                    | Self::Postgain
+                    | Self::RoomSize
+                    | Self::Damping
+                    | Self::Dry
+                    | Self::Wet1
+                    | Self::Wet2
             )
         } else {
-            !matches!(self, Self::Mix | Self::Time)
+            !matches!(
+                self,
+                Self::Mix
+                    | Self::Time
+                    | Self::SampleRate
+                    | Self::BitDepth
+                    | Self::Drive
+                    | Self::Pregain
+                    | Self::Postgain
+                    | Self::RoomSize
+                    | Self::Damping
+                    | Self::Dry
+                    | Self::Wet1
+                    | Self::Wet2
+            )
         };
         if !valid {
             return Err("Parameter does not belong to its target".into());
@@ -453,6 +502,16 @@ impl Parameter {
                 Self::Time => 3,
                 Self::Gain => 4,
                 Self::Pan => 5,
+                Self::SampleRate => 6,
+                Self::BitDepth => 7,
+                Self::Drive => 8,
+                Self::Pregain => 9,
+                Self::Postgain => 10,
+                Self::RoomSize => 11,
+                Self::Damping => 12,
+                Self::Dry => 13,
+                Self::Wet1 => 14,
+                Self::Wet2 => 15,
                 _ => unreachable!("validated effect parameter"),
             }
         } else {
@@ -498,6 +557,7 @@ pub enum EffectKind {
     Reverb,
     Filter,
     Distortion,
+    BitCrusher,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize)]
@@ -513,6 +573,13 @@ pub struct EffectConfig {
     pub drive: f64,
     pub pregain: f64,
     pub postgain: f64,
+    pub sample_rate: f64,
+    pub bit_depth: f64,
+    pub room_size: Option<f64>,
+    pub damping: f64,
+    pub dry: Option<f64>,
+    pub wet1: Option<f64>,
+    pub wet2: f64,
 }
 
 impl Default for EffectConfig {
@@ -528,6 +595,13 @@ impl Default for EffectConfig {
             drive: 2.0,
             pregain: 1.0,
             postgain: 1.0,
+            sample_rate: 0.5,
+            bit_depth: 0.5,
+            room_size: None,
+            damping: 0.0,
+            dry: None,
+            wet1: None,
+            wet2: 0.0,
         }
     }
 }
@@ -1443,7 +1517,9 @@ struct Effect {
     cursor: usize,
     filter: [f64; 2],
     routes: Routes,
-    controls: [Option<Automation>; 6],
+    controls: [Option<Automation>; 16],
+    held: [f64; 2],
+    phase: f64,
 }
 
 impl Effect {
@@ -1458,7 +1534,9 @@ impl Effect {
             cursor: 0,
             filter: [0.0; 2],
             routes: Routes::default(),
-            controls: [None; 6],
+            controls: [None; 16],
+            held: [0.0; 2],
+            phase: 0.0,
         }
     }
     fn reset(&mut self) {
@@ -1467,7 +1545,26 @@ impl Effect {
         self.cursor = 0;
         self.filter = [0.0; 2];
         self.routes = Routes::default();
-        self.controls = [None; 6];
+        self.controls.fill(None);
+        self.held = [0.0; 2];
+        self.phase = 0.0;
+    }
+    fn set_control(&mut self, parameter: Parameter, control: Automation) {
+        match parameter {
+            Parameter::Feedback => {
+                self.config.room_size = None;
+                self.controls[11] = None;
+            }
+            Parameter::RoomSize => self.controls[1] = None,
+            Parameter::Mix => {
+                self.config.dry = None;
+                self.config.wet1 = None;
+                self.config.wet2 = 0.0;
+                self.controls[13..16].fill(None);
+            }
+            _ => {}
+        }
+        self.controls[parameter.index(true)] = Some(control);
     }
     fn delayed(&self, offset: usize) -> [f64; 2] {
         let index = (self.cursor + self.buffer.len() - offset.min(self.buffer.len() - 1))
@@ -1486,36 +1583,58 @@ impl Effect {
         rate: f64,
         bpm: f64,
     ) -> [f64; 2] {
-        let cutoff = self.controls[0]
-            .as_mut()
-            .map_or(self.config.cutoff, |control| {
-                control.value_with_tempo(position, seconds, bpm)
-            });
-        let feedback = self.controls[1]
-            .as_mut()
-            .map_or(self.config.feedback, |control| {
-                control.value_with_tempo(position, seconds, bpm)
-            });
-        let mix = self.controls[2]
-            .as_mut()
-            .map_or(self.config.mix, |control| {
-                control.value_with_tempo(position, seconds, bpm)
-            });
-        let time = self.controls[3]
-            .as_mut()
-            .map_or(self.config.time, |control| {
-                control.value_with_tempo(position, seconds, bpm)
-            });
-        let gain = self.controls[4]
-            .as_mut()
-            .map_or(self.config.gain, |control| {
-                control.value_with_tempo(position, seconds, bpm)
-            });
-        let pan = self.controls[5]
-            .as_mut()
-            .map_or(self.config.pan, |control| {
-                control.value_with_tempo(position, seconds, bpm)
-            });
+        let mut values = [
+            self.config.cutoff,
+            self.config.feedback,
+            self.config.mix,
+            self.config.time,
+            self.config.gain,
+            self.config.pan,
+            self.config.sample_rate,
+            self.config.bit_depth,
+            self.config.drive,
+            self.config.pregain,
+            self.config.postgain,
+            self.config.room_size.unwrap_or(self.config.feedback / 0.98),
+            self.config.damping,
+            self.config.dry.unwrap_or(1.0 - self.config.mix),
+            self.config.wet1.unwrap_or(self.config.mix),
+            self.config.wet2,
+        ];
+        for (value, control) in values.iter_mut().zip(self.controls.iter_mut()) {
+            if let Some(control) = control {
+                *value = control.value_with_tempo(position, seconds, bpm);
+            }
+        }
+        let [
+            cutoff,
+            feedback,
+            mix,
+            time,
+            gain,
+            pan,
+            sample_rate,
+            bit_depth,
+            drive,
+            pregain,
+            postgain,
+            room_size,
+            damping,
+            mut dry,
+            mut wet1,
+            wet2,
+        ] = values;
+        if self.config.dry.is_none() && self.controls[13].is_none() {
+            dry = 1.0 - mix;
+        }
+        if self.config.wet1.is_none() && self.controls[14].is_none() {
+            wet1 = mix;
+        }
+        let feedback = if self.config.room_size.is_some() || self.controls[11].is_some() {
+            room_size * 0.98
+        } else {
+            feedback
+        };
         if matches!(self.config.kind, EffectKind::Bus) {
             return [
                 input[0] * gain * ((pan + 1.0) * FRAC_PI_4).cos(),
@@ -1532,7 +1651,15 @@ impl Effect {
                     wet[0] += delayed[index % 2] * 0.25;
                     wet[1] += delayed[(index + 1) % 2] * 0.25;
                 }
-                wet
+                if damping > 0.0 {
+                    for (state, sample) in self.filter.iter_mut().zip(wet) {
+                        *state += (1.0 - damping * 0.9) * (sample - *state);
+                    }
+                    self.filter
+                } else {
+                    self.filter = wet;
+                    wet
+                }
             }
             EffectKind::Filter => {
                 let coefficient = 1.0 - (-TAU * cutoff.min(rate * 0.45) / rate).exp();
@@ -1541,9 +1668,18 @@ impl Effect {
                 }
                 self.filter
             }
-            EffectKind::Distortion => input.map(|sample| {
-                (sample * self.config.drive * self.config.pregain).tanh() * self.config.postgain
-            }),
+            EffectKind::Distortion => {
+                input.map(|sample| (sample * drive * pregain).tanh() * postgain)
+            }
+            EffectKind::BitCrusher => {
+                self.phase += sample_rate;
+                if self.phase >= 1.0 {
+                    self.phase -= 1.0;
+                    let steps = (bit_depth * 16.0).powi(2);
+                    self.held = input.map(|sample| (sample * steps).floor() / steps);
+                }
+                self.held
+            }
         };
         self.buffer[self.cursor] = [input[0] + wet[0] * feedback, input[1] + wet[1] * feedback];
         self.tags[self.cursor] = self.epoch;
@@ -1557,7 +1693,12 @@ impl Effect {
             ]
         };
         [0, 1].map(|channel| {
-            (input[channel] * (1.0 - mix) + wet[channel] * mix) * gain * balance[channel]
+            let output = if matches!(self.config.kind, EffectKind::Reverb) {
+                input[channel] * dry + wet[channel] * wet1 + wet[1 - channel] * wet2
+            } else {
+                input[channel] * (1.0 - mix) + wet[channel] * mix
+            };
+            output * gain * balance[channel]
         })
     }
 }
@@ -1834,8 +1975,22 @@ impl Engine {
             return Ok(());
         }
         let index = parameter.index(effect);
+        let mut automation = Automation::new(*control, self.whole_notes)?;
+        if matches!(automation.source, AutomationSource::Fade { .. }) {
+            automation.started_seconds = Some(self.seconds);
+            self.control_sequences(
+                SequenceTarget::Param {
+                    id,
+                    effect,
+                    parameter,
+                },
+                None,
+                SequenceAction::Stop,
+                0.0,
+            )?;
+        }
         if effect {
-            self.effects[id].controls[index] = Some(Automation::new(*control, self.whole_notes)?);
+            self.effects[id].set_control(parameter, automation);
         } else {
             if matches!(
                 parameter,
@@ -1853,7 +2008,7 @@ impl Engine {
             } else {
                 &mut self.extra_controls[id][index - 16]
             };
-            *target = Some(Automation::new(*control, self.whole_notes)?);
+            *target = Some(automation);
         }
         Ok(())
     }
@@ -2182,7 +2337,7 @@ impl Engine {
                     {
                         let control = Automation::constant(value);
                         if effect {
-                            self.effects[id].controls[parameter.index(true)] = Some(control);
+                            self.effects[id].set_control(parameter, control);
                         } else {
                             if matches!(
                                 parameter,
@@ -2576,6 +2731,239 @@ mod tests {
     fn synthesis_audio(source: &str) -> Vec<f32> {
         let mut engine = engine_with_rate(source, 8000);
         (0..2000).map(|_| engine.next_sample()).collect()
+    }
+    #[test]
+    fn fades_start_at_commit_and_finish_exactly_while_transport_pauses() {
+        for bpm in [60, 120] {
+            let mut engine =
+                engine_with_rate(&format!("Clock.bpm={bpm};var s=Synth({{gain:.4}});"), 8000);
+            for _ in 0..1000 {
+                engine.next_frame();
+            }
+            let start = engine.seconds();
+            let duration = 60.0 / f64::from(bpm);
+            engine
+                .apply(AudioCommand::Param {
+                    id: 0,
+                    effect: false,
+                    parameter: Parameter::Gain,
+                    control: Control::Fade {
+                        from: 0.0,
+                        to: 0.4,
+                        seconds: duration,
+                    },
+                })
+                .unwrap();
+            let mut fade = engine.synths[0].controls[0].unwrap();
+            assert_eq!(fade.value(0.0, start), 0.0);
+            assert!((fade.value(0.0, start + duration / 2.0) - 0.2).abs() < 1e-12);
+            assert_eq!(fade.value(0.0, start + duration), 0.4);
+            assert_eq!(fade.value(0.0, start + duration * 2.0), 0.4);
+            engine.apply(AudioCommand::Transport(false)).unwrap();
+            for _ in 0..1000 {
+                assert_eq!(engine.next_frame(), [0.0; 2]);
+            }
+            assert_eq!(engine.seconds(), start);
+            engine.apply(AudioCommand::Transport(true)).unwrap();
+            for _ in 0..(duration * 8000.0) as usize {
+                engine.next_frame();
+            }
+            let mut fade = engine.synths[0].controls[0].unwrap();
+            assert_eq!(fade.value(engine.position(), engine.seconds()), 0.4);
+        }
+    }
+
+    #[test]
+    fn fades_stop_conflicting_sequences_and_preserve_restart_handles() {
+        let mut runtime = crate::scripting::Runtime::new().unwrap();
+        let program = runtime
+            .evaluate(
+                "var s=Synth({gain:.4});s.gain.seq([.2,.8],1/64);s.gain.fade(null,0,1/4);\
+             console.log(s.gain[0].isRunning);",
+            )
+            .unwrap();
+        assert_eq!(program.logs[0].1, "false");
+        let mut engine = Engine::new(8000).unwrap();
+        for command in &program.audio {
+            engine.apply_ref(command).unwrap();
+        }
+        let mut previous = 0.4;
+        for _ in 0..4001 {
+            engine.next_frame();
+            let mut fade = engine.synths[0].controls[0].unwrap();
+            let current = fade.value(engine.position(), engine.seconds());
+            assert!(current <= previous && previous - current <= 0.000101);
+            previous = current;
+        }
+        assert_eq!(previous, 0.0);
+        let program = runtime.evaluate("s.gain[0].start();").unwrap();
+        for command in &program.audio {
+            engine.apply_ref(command).unwrap();
+        }
+        engine.next_frame();
+        assert!(matches!(
+            engine.synths[0].controls[0].unwrap().source,
+            AutomationSource::Value(_)
+        ));
+        engine.reset();
+        assert!(engine.synths[0].controls[0].is_none());
+    }
+
+    #[test]
+    fn gain_and_loudness_fades_reach_identical_endpoints_with_distinct_timbres() {
+        let mut gain = engine_with_rate(
+            "var s=FM({gain:.1,index:3,feedback:.2,decay:2});s.note(0);s.gain.fade(0,null,1/4);",
+            8000,
+        );
+        let mut loudness = engine_with_rate(
+            "var s=FM({gain:.1,index:3,feedback:.2,decay:2});s.note(0);s.loudness.fade(0,null,1/4);",
+            8000,
+        );
+        let mut difference = 0.0_f32;
+        for _ in 0..4001 {
+            difference += (gain.next_sample() - loudness.next_sample()).abs();
+        }
+        assert!(difference > 1.0);
+        let mut fade = gain.synths[0].controls[0].unwrap();
+        assert_eq!(fade.value(gain.position(), gain.seconds()), 0.1);
+        assert_eq!(loudness.synths[0].config.loudness, 1.0);
+    }
+
+    #[test]
+    fn bitcrusher_quantizes_and_holds_independent_stereo_samples() {
+        let mut effect = Effect::new(8000);
+        effect.config = EffectConfig {
+            kind: EffectKind::BitCrusher,
+            mix: 1.0,
+            sample_rate: 0.5,
+            ..Default::default()
+        };
+        assert_eq!(
+            effect.sample([0.3, -0.2], 0.0, 0.0, 8000.0, 120.0),
+            [0.0; 2]
+        );
+        let captured = [19.0 / 64.0, -13.0 / 64.0];
+        assert_eq!(
+            effect.sample([0.3, -0.2], 0.0, 0.0, 8000.0, 120.0),
+            captured
+        );
+        assert_eq!(
+            effect.sample([-0.4, 0.1], 0.0, 0.0, 8000.0, 120.0),
+            captured
+        );
+        effect.set_control(Parameter::SampleRate, Automation::constant(0.0));
+        effect.set_control(Parameter::BitDepth, Automation::constant(0.25));
+        assert_eq!(
+            effect.sample([-0.4, 0.1], 0.0, 0.0, 8000.0, 120.0),
+            captured
+        );
+        effect.set_control(Parameter::SampleRate, Automation::constant(1.0));
+        assert_eq!(
+            effect.sample([0.3, -0.2], 0.0, 0.0, 8000.0, 120.0),
+            [4.0 / 16.0, -4.0 / 16.0]
+        );
+        effect.reset();
+        assert_eq!(effect.held, [0.0; 2]);
+        assert_eq!(effect.phase, 0.0);
+    }
+
+    #[test]
+    fn bitcrusher_sequences_update_both_native_controls_at_the_event_boundary() {
+        let mut engine = engine_with_rate(
+            "var b=BitCrusher({sampleRate:1,bitDepth:.5});\
+             Synth({decay:1}).fx.add(b).note(0);\
+             b.sampleRate.seq([1,.5],1/64);b.bitDepth.seq([.5,.25],1/64);",
+            8000,
+        );
+        for _ in 0..250 {
+            assert!(
+                engine
+                    .next_frame()
+                    .iter()
+                    .all(|sample| sample.is_finite() && sample.abs() <= 1.0)
+            );
+        }
+        assert!(matches!(
+            engine.effects[0].controls[6].unwrap().source,
+            AutomationSource::Value(1.0)
+        ));
+        engine.next_frame();
+        assert!(matches!(
+            engine.effects[0].controls[6].unwrap().source,
+            AutomationSource::Value(0.5)
+        ));
+        assert!(matches!(
+            engine.effects[0].controls[7].unwrap().source,
+            AutomationSource::Value(0.25)
+        ));
+    }
+
+    #[test]
+    fn mutable_distortion_and_reverb_controls_reach_native_processing() {
+        let mut effect = Effect::new(8000);
+        effect.config = EffectConfig {
+            kind: EffectKind::Distortion,
+            mix: 1.0,
+            ..Default::default()
+        };
+        effect.set_control(Parameter::Drive, Automation::constant(2.0));
+        effect.set_control(Parameter::Pregain, Automation::constant(10.0));
+        effect.set_control(Parameter::Postgain, Automation::constant(0.2));
+        assert_eq!(
+            effect.sample([0.1; 2], 0.0, 0.0, 8000.0, 120.0),
+            [2.0_f64.tanh() * 0.2; 2]
+        );
+        effect.reset();
+        effect.config = EffectConfig {
+            kind: EffectKind::Reverb,
+            mix: 0.0,
+            dry: Some(0.25),
+            wet1: Some(0.0),
+            ..Default::default()
+        };
+        assert_eq!(
+            effect.sample([0.4, 0.2], 0.0, 0.0, 8000.0, 120.0),
+            [0.1, 0.05]
+        );
+        effect.set_control(Parameter::Dry, Automation::constant(0.5));
+        assert_eq!(
+            effect.sample([0.4, 0.2], 0.0, 0.0, 8000.0, 120.0),
+            [0.2, 0.1]
+        );
+        effect.set_control(Parameter::Mix, Automation::constant(0.25));
+        let output = effect.sample([0.4, 0.2], 0.0, 0.0, 8000.0, 120.0);
+        assert!((output[0] - 0.3).abs() < 1e-12 && (output[1] - 0.15).abs() < 1e-12);
+        let render = |room_size, damping, wet2| {
+            let mut effect = Effect::new(8000);
+            effect.config = EffectConfig {
+                kind: EffectKind::Reverb,
+                mix: 1.0,
+                room_size: Some(room_size),
+                damping,
+                wet2,
+                ..Default::default()
+            };
+            (0..2000)
+                .map(|index| {
+                    effect.sample(
+                        if index == 0 { [0.4, 0.0] } else { [0.0; 2] },
+                        0.0,
+                        0.0,
+                        8000.0,
+                        120.0,
+                    )
+                })
+                .collect::<Vec<_>>()
+        };
+        let baseline = render(0.5, 0.0, 0.0);
+        assert_ne!(baseline, render(0.9, 0.0, 0.0));
+        assert_ne!(baseline, render(0.5, 0.9, 0.0));
+        assert_ne!(baseline, render(0.5, 0.0, 0.5));
+        effect.set_control(Parameter::RoomSize, Automation::constant(0.9));
+        effect.set_control(Parameter::Feedback, Automation::constant(0.5));
+        assert!(effect.controls[11].is_none() && effect.config.room_size.is_none());
+        effect.set_control(Parameter::RoomSize, Automation::constant(0.9));
+        assert!(effect.controls[1].is_none());
     }
     fn audio_difference(first: &[f32], second: &[f32]) -> f32 {
         first.iter().zip(second).map(|(a, b)| (a - b).abs()).sum()

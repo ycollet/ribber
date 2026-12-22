@@ -323,12 +323,27 @@ See [scales, tuning, and pitch entry](DOCUMENTATION.md#scales-tuning-and-pitch-e
 
 ### T10: Add fades and the remaining effect controls
 
-- [ ] Add `.fade(start, end, measures)`, including null endpoints referencing the current value.
-- [ ] Support gain and loudness fades without conflating their synthesis effects.
-- [ ] Add `BitCrusher` with sequenced `sampleRate` and `bitDepth`.
-- [ ] Review mutable delay/reverb/distortion controls required by presets and tutorials.
+- [x] Add `.fade(start, end, measures)`, including null endpoints referencing the current value.
+- [x] Support gain and loudness fades without conflating their synthesis effects.
+- [x] Add `BitCrusher` with sequenced `sampleRate` and `bitDepth`.
+- [x] Review mutable delay/reverb/distortion controls required by presets and tutorials.
 
 **Example:** `bass.gain.fade(0, null, 8)`.
+**Completion:** fades start when native commands commit and finish at their exact captured-duration boundary.
+Null endpoints use the last JavaScript property value, including a previous fade's destination.
+Fades stop competing property sequences while preserving restartable handles.
+Gain scales final output; loudness also changes synthesis and filter strength.
+BitCrusher uses bounded stereo sample holding and the pinned normalized quantization formula.
+Sample rate and bit depth accept assignments, sequences, generators, and fades.
+Delay exposes `wetdry` as a shared alias for `mix`.
+Distortion exposes mutable drive, pregain, and postgain.
+Reverb adds room size, damping, and independent dry and stereo wet controls.
+Native reverb and distortion remain documented approximations.
+Four unchanged tutorial selections cover bus effects and gain/loudness fades.
+Whole-file execution reaches the eight-effect limit; independent tutorial sections run within the existing bounds.
+The Make constructor, Clave, random generators, and external samples remain separate tasks.
+Eight-effect callback tests preserve the 128 KiB stack limit.
+See [fades and effect controls](DOCUMENTATION.md#fades-and-effect-controls) for timing, limits, and native differences.
 **Acceptance:** ramps finish at exact musical boundaries without clicks or unbounded work.
 **Evidence:** [effects.js], [make.js], [picksomesamples.js], [sounddesign_envelopes.js].
 **Dependencies:** T02, T05, T08.

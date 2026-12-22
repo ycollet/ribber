@@ -128,13 +128,25 @@ struct Case {
 #[derive(Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 enum Oracle {
-    Audio,
-    Retrigger { period_seconds: f64 },
-    Scene { nodes: usize, radius: f32 },
+    Audio {
+        #[serde(default)]
+        duration_seconds: Option<f64>,
+    },
+    Retrigger {
+        period_seconds: f64,
+    },
+    Scene {
+        nodes: usize,
+        radius: f32,
+    },
     SizeSequence,
     Onframe,
-    Octave { control_ranges: Vec<[usize; 2]> },
-    SequenceIds { control_ranges: Vec<[usize; 2]> },
+    Octave {
+        control_ranges: Vec<[usize; 2]>,
+    },
+    SequenceIds {
+        control_ranges: Vec<[usize; 2]>,
+    },
 }
 
 fn root() -> PathBuf {
@@ -317,7 +329,11 @@ fn world(program: Program) -> World {
 
 fn assert_oracle(case: &Case, oracle: &Oracle, mut runtime: Runtime, program: Program) {
     match oracle {
-        Oracle::Audio => assert_audio(&render(program, 16_000)),
+        Oracle::Audio { duration_seconds } => {
+            let duration = duration_seconds.unwrap_or(2.0);
+            assert!(duration.is_finite() && (0.125..=120.0).contains(&duration));
+            assert_audio(&render(program, (duration * 8000.0).round() as usize));
+        }
         Oracle::Retrigger { period_seconds } => {
             let period = (period_seconds * 8000.0).round() as usize;
             let samples = render(program, period * 2 + 128);

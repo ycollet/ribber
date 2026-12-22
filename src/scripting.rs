@@ -1068,6 +1068,19 @@ impl Program {
                     range(config.drive, 1.0, 20.0, "Distortion drive")?;
                     range(config.pregain, 0.0, 100.0, "Distortion pregain")?;
                     range(config.postgain, 0.0, 10.0, "Distortion postgain")?;
+                    range(config.sample_rate, 0.0, 1.0, "BitCrusher sampleRate")?;
+                    range(config.bit_depth, 1.0 / 16.0, 1.0, "BitCrusher bitDepth")?;
+                    range(config.damping, 0.0, 1.0, "Reverb damping")?;
+                    range(config.wet2, 0.0, 1.0, "Reverb wet2")?;
+                    for (name, value) in [
+                        ("roomSize", config.room_size),
+                        ("dry", config.dry),
+                        ("wet1", config.wet1),
+                    ] {
+                        if let Some(value) = value {
+                            range(value, 0.0, 1.0, name)?;
+                        }
+                    }
                     Some(AudioCommand::Effect { id: slot, config })
                 }
                 ScriptCommand::EffectStop { id: slot } => {
@@ -1384,7 +1397,7 @@ mod tests {
             "Synth().filterModel=5;",
             "Synth().filterMode=4;",
             "Synth().waveform='invalid';",
-            "Reverb().roomSize=.9;",
+            "Reverb().roomSize=1.01;",
             "Delay().cutoff=100;",
             "Graphics.animate=true;",
             "Theory.tuning='unsupported';",
@@ -1626,6 +1639,65 @@ mod tests {
             "Synth().gain.fade(0,1,1,2);",
             "Synth().gain=gen(cycle(btof(Math.random())));",
             "var ramp=phasor(1,0,{min:0});Synth().pan=gen(ramp);",
+        ] {
+            assert!(
+                Runtime::new().unwrap().evaluate(source).is_err(),
+                "{source}"
+            );
+        }
+    }
+
+    #[test]
+    fn t10_effect_controls_and_fade_endpoints_are_validated_before_commit() {
+        let program = Runtime::new()
+            .unwrap()
+            .evaluate(
+                "Gibber.compatibility='upstream';var s=Synth({gain:.4});s.gain.fade();\
+             console.log(Number(s.gain));s.gain.fade(null,.2,1);s.gain.fade(0,null,1);\
+             var b=BitCrusher({sampleRate:.25,bitDepth:.5});b.sampleRate.seq([.25,.5],1/2);\
+             b.bitDepth.seq([.25,.5],1/2);b.mix.fade(null,.75,1);\
+             var d=Delay({wetdry:.3});d.wetdry=.5;\
+             var r=Reverb({roomSize:.985,damping:.5,dry:1,wet1:.5,wet2:.1});\
+             r.roomSize.seq([.5,.8],1);r.damping=gen(.5);r.dry.fade(null,0,1);\
+             var x=Distortion();x.drive.seq([2,4],1);x.pregain=10;x.postgain.fade(null,.2,1);",
+            )
+            .unwrap();
+        assert_eq!(program.logs[0].1, "1");
+        assert!(program.audio.iter().any(|command| matches!(
+            command,
+            AudioCommand::Param {
+                parameter: Parameter::Gain,
+                control: Control::Fade {
+                    from: 0.0,
+                    to: 1.0,
+                    seconds: 8.0
+                },
+                ..
+            }
+        )));
+        for (from, to) in [(1.0, 0.2), (0.0, 0.2)] {
+            assert!(program.audio.iter().any(|command| matches!(command,
+                AudioCommand::Param { parameter: Parameter::Gain,
+                    control: Control::Fade { from: start, to: end, .. }, .. }
+                    if *start == from && *end == to
+            )));
+        }
+        for source in [
+            "BitCrusher({},1);",
+            "BitCrusher({sampleRate:1.01});",
+            "BitCrusher({bitDepth:0});",
+            "BitCrusher({sampleRate:NaN});",
+            "BitCrusher({inputGain:2});",
+            "BitCrusher().bitDepth.seq([.5,0],1);",
+            "Delay({mix:.5,wetdry:.5});",
+            "Reverb({roomSize:.5,feedback:.5});",
+            "Reverb({roomSize:null});",
+            "Reverb({dry:null});",
+            "Reverb().damping=2;",
+            "Distortion().pregain=-1;",
+            "Distortion().postgain.seq([1,11],1);",
+            "var s=Synth();s.dispose();s.gain.fade(0,1,1);",
+            "var b=BitCrusher();b.dispose();b.bitDepth.fade(.5,1,1);",
         ] {
             assert!(
                 Runtime::new().unwrap().evaluate(source).is_err(),

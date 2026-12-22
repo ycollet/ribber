@@ -8,7 +8,7 @@
     { "path": "playground/examples/arp.js", "git_blob": "c8bd3d124f0f0891a2ec48b968b40376b7f5e56e", "kind": "tutorial", "validation": { "outcome": "unsupported", "diagnostic": "gen supports cycle(frequency), beats(period), phasor(frequency), and btof(period) calls" } },
     { "path": "playground/examples/console.js", "git_blob": "4a50d469bed5ba0e500fa0ad406b965e91cdb1c6", "kind": "tutorial", "validation": { "outcome": "unsupported", "diagnostic": "not a callable function", "source_line": 41 } },
     { "path": "playground/examples/creating.objects.js", "git_blob": "fa064b34a0f45f1f79d02522fa96dafe9fd1ca27", "kind": "tutorial", "validation": { "outcome": "pass" } },
-    { "path": "playground/examples/effects.js", "git_blob": "9133853d4b3b2a9e195712f2857d5e07f9ffa021", "kind": "tutorial", "validation": { "outcome": "unsupported", "diagnostic": "BitCrusher is not defined", "source_line": 107 } },
+    { "path": "playground/examples/effects.js", "git_blob": "9133853d4b3b2a9e195712f2857d5e07f9ffa021", "kind": "tutorial", "validation": { "outcome": "unsupported", "diagnostic": "At most 8 active buses and effects", "source_line": 107 } },
     { "path": "playground/examples/fractal_fun.js", "git_blob": "356f450528417f2c15d4009b7922f85f0be4a96f", "kind": "script", "validation": { "outcome": "unsupported", "diagnostic": "Blur is not defined" } },
     { "path": "playground/examples/freesound.js", "git_blob": "56c862ed66f61ed6e45ad18474cccd6fcc641d5b", "kind": "tutorial", "validation": { "outcome": "unsupported", "diagnostic": "Freesound is not defined" } },
     { "path": "playground/examples/graphics.intro.js", "git_blob": "c812bb77425717cc59a8e8d4df97d66c4e0c6a30", "kind": "tutorial", "validation": { "outcome": "unsupported", "diagnostic": "Twist is not defined" } },
@@ -43,6 +43,7 @@
     { "path": "playground/examples/tidal.js", "git_blob": "073ec99b170c6750a7bbf47933110b86ee4f9b3e", "kind": "tutorial", "validation": { "outcome": "unsupported", "diagnostic": "not a callable function", "source_line": 82 } }
   ],
   "annotations": [
+    { "path": "playground/examples/effects.js", "kind": "tutorial_state", "tasks": ["T10", "T30"], "detail": "T10 implements fades and BitCrusher. Run tutorial sections independently to stay within the eight-effect limit." },
     { "path": "playground/examples/acid.js", "kind": "tutorial_state", "tasks": ["T02"], "detail": "T02 corrects beats to a captured-tempo ramp and covers the original nested hat modulation. Sound generators remain native approximations." },
     { "path": "playground/examples/arp.js", "kind": "tutorial_state", "tasks": ["T30"], "detail": "Run the evolving arpeggio definitions separately, not as one accumulated resource allocation." },
     { "path": "playground/examples/creating.objects.js", "kind": "tutorial_state", "tasks": ["T06", "T09"], "detail": "T06 implements constructor and mutable octave. Isolated cases verify native pitch changes without changing upstream source." },
@@ -65,6 +66,10 @@
     { "path": "playground/examples/multithreaded.js", "kind": "unsupported_integration", "tasks": ["T26"], "detail": "AudioWorkletProcessor, window, alert, and arbitrary audio-thread callbacks need native alternatives." }
   ],
   "cases": [
+    { "id": "bus-gain-fade-and-bitcrusher", "path": "playground/examples/effects.js", "ranges": [[97,110]], "coverage": "supported", "validation": { "outcome": "pass" }, "oracle": { "kind": "audio" } },
+    { "id": "gain-fade-null-endpoint", "path": "playground/examples/sounddesign_envelopes.js", "ranges": [[140,141]], "coverage": "supported", "validation": { "outcome": "pass" }, "oracle": { "kind": "audio" } },
+    { "id": "loudness-fade-null-endpoint", "path": "playground/examples/sounddesign_envelopes.js", "ranges": [[144,145]], "coverage": "supported", "validation": { "outcome": "pass" }, "oracle": { "kind": "audio" } },
+    { "id": "bass-gain-fade", "path": "playground/examples/picksomesamples.js", "ranges": [[11,20]], "coverage": "supported", "validation": { "outcome": "pass" }, "oracle": { "kind": "audio", "duration_seconds": 16.0 } },
     { "id": "lydian-scale", "path": "playground/examples/scales.tunings.js", "ranges": [[18,19],[27,30]], "coverage": "supported", "validation": { "outcome": "pass" }, "oracle": { "kind": "audio" } },
     { "id": "phrygian-scale", "path": "playground/examples/scales.tunings.js", "ranges": [[18,19],[27,27],[31,31]], "coverage": "supported", "validation": { "outcome": "pass" }, "oracle": { "kind": "audio" } },
     { "id": "roman-degree-suffixes", "path": "playground/examples/scales.tunings.js", "ranges": [[38,41],[61,63]], "coverage": "supported", "validation": { "outcome": "pass" }, "oracle": { "kind": "audio" } },

@@ -298,7 +298,8 @@ function __ribberProperty(object, name, initial, min, max, send, musicalTime=fal
     return __ribberPublic(object);
   };
   number.seq.stop=__ribberArity(()=>{if(object.__check)object.__check();__ribberStopSequences(target);return __ribberPublic(object);},name+".seq.stop",0);
-  number.fade = (from=null,to=null,duration=1,...extra) => {
+  number.fade = (from=object.__compatibility==="upstream"?0:null,
+    to=object.__compatibility==="upstream"?1:null,duration=object.__compatibility==="upstream"?4:1,...extra) => {
     if(extra.length && !(extra.length===1 && extra[0]===0)) {
       throw new RangeError("Delayed fades are not supported; use at most three arguments");
     }
@@ -307,6 +308,9 @@ function __ribberProperty(object, name, initial, min, max, send, musicalTime=fal
     to=to===null ? current : musicalTime ? __ribberSeconds(to,name,min,max)
       : __ribberNumber(Number(to),name,min,max);
     const seconds=__ribberSeconds(duration,"fade duration",1/384000,120);
+    if(object.__check)object.__check();
+    for(const entry of __ribberSequences)
+      if(__ribberMatchesSequence(target,entry.target))entry.__stop();
     send(mapControl({kind:"fade",from,to,seconds}));
     current=to;
     return __ribberPublic(object);
@@ -1143,11 +1147,22 @@ function __ribberEffect(kind,options={},overrides) {
   } else if(overrides!==undefined) {
     throw new TypeError("Second options argument requires an effect preset name");
   }
-  const allowed={bus:["gain","pan","input","inputs"],delay:["gain","pan","input","time","feedback","mix"],
-    reverb:["gain","pan","input","feedback","mix"],filter:["gain","pan","input","cutoff","mix"],
-    distortion:["gain","pan","input","drive","pregain","postgain","mix"]};
+  const allowed={bus:["gain","pan","input","inputs"],delay:["gain","pan","input","time","feedback","mix","wetdry"],
+    reverb:["gain","pan","input","feedback","mix","roomSize","damping","dry","wet1","wet2"],
+    filter:["gain","pan","input","cutoff","mix"],
+    distortion:["gain","pan","input","drive","pregain","postgain","mix"],
+    bitcrusher:["gain","pan","input","sampleRate","bitDepth","mix"]};
   __ribberOptions(options,kind,allowed[kind]);
   const {input,inputs,...parameters}=options;
+  if(parameters.wetdry!==undefined) {
+    if(parameters.mix!==undefined)throw new TypeError("Use either mix or wetdry");
+    parameters.mix=parameters.wetdry;
+    delete parameters.wetdry;
+  }
+  if(parameters.roomSize!==undefined && parameters.feedback!==undefined)
+    throw new TypeError("Use either roomSize or feedback");
+  for(const key of ["roomSize","dry","wet1"])
+    if(Object.prototype.hasOwnProperty.call(parameters,key))__ribberNumber(parameters[key],key,0,1);
   if(Object.prototype.hasOwnProperty.call(parameters,"kind"))
     throw new TypeError("Effect kind comes from its constructor");
   if(inputs!==undefined && kind!=="bus")throw new TypeError("Use input for a single effect source");
@@ -1164,7 +1179,13 @@ function __ribberEffect(kind,options={},overrides) {
   const id=__ribberEffects.findIndex(value=>value===null);
   if (id<0) throw new RangeError("At most 8 active buses and effects");
   const driven=kind==="distortion" && Object.prototype.hasOwnProperty.call(options,"pregain");
-  const config=Object.assign({kind,time:0.25,feedback:0.35,mix:driven ? 1 : 0.5,cutoff:1200,drive:driven ? 1 : 2,pregain:1,postgain:1},parameters);
+  const config=Object.assign({kind,time:0.25,feedback:0.35,mix:driven || kind==="bitcrusher" ? 1 : 0.5,
+    cutoff:1200,drive:driven ? 1 : 2,pregain:1,postgain:1,sample_rate:.5,bit_depth:.5,
+    room_size:null,damping:0,dry:null,wet1:null,wet2:0},parameters);
+  for(const [publicName,nativeName] of [["sampleRate","sample_rate"],["bitDepth","bit_depth"],["roomSize","room_size"]]) {
+    if(parameters[publicName]!==undefined)config[nativeName]=parameters[publicName];
+    delete config[publicName];
+  }
   config.gain=parameters.gain===undefined?1:parameters.gain;
   config.pan=parameters.pan===undefined?compatibility==="upstream"?.5:0:parameters.pan;
   __ribberNumber(config.pan,"pan",compatibility==="upstream"?0:-1,1);
@@ -1173,12 +1194,15 @@ function __ribberEffect(kind,options={},overrides) {
     config.time=__ribberSeconds(options.time,"delay time",1/384000,2);
   }
   for(const [key,min,max] of [["gain",0,1],["pan",-1,1],["time",1/384000,2],["feedback",0,.95],
-    ["mix",0,1],["cutoff",20,20000],["drive",1,20],["pregain",0,100],["postgain",0,10]])
+    ["mix",0,1],["cutoff",20,20000],["drive",1,20],["pregain",0,100],["postgain",0,10],
+    ["sample_rate",0,1],["bit_depth",1/16,1],["damping",0,1],["wet2",0,1]])
     __ribberNumber(config[key],key,min,max);
+  for(const key of ["room_size","dry","wet1"])
+    if(config[key]!==null)__ribberNumber(config[key],key,0,1);
   let alive=true;
   const check=()=>{if(!alive)throw new Error("This effect was disposed");};
   let effect={
-    __effect:id,__kind:kind,__attachedFx:false,__alive:()=>alive,__retire:()=>{alive=false;},__check:check,
+    __effect:id,__kind:kind,__compatibility:compatibility,__attachedFx:false,__alive:()=>alive,__retire:()=>{alive=false;},__check:check,
     __routes:[{destination:Out,gain:1}],__connected:false,
     bus(){check();return effect;},
     connect(destination=Out,gain=1){
@@ -1256,12 +1280,21 @@ function __ribberEffect(kind,options={},overrides) {
   if(kind==="delay") properties.push(["time",1/384000,2]);
   if(kind==="filter")properties.push(["cutoff",20,20000]);
   if(kind==="delay"||kind==="reverb")properties.push(["feedback",0,0.95]);
+  if(kind==="bitcrusher")properties.push(["sampleRate",0,1],["bitDepth",1/16,1]);
+  if(kind==="distortion")properties.push(["drive",1,20],["pregain",0,100],["postgain",0,10]);
+  if(kind==="reverb")properties.push(["roomSize",0,1],["damping",0,1],["dry",0,1],["wet1",0,1],["wet2",0,1]);
   for(const [property,min,max] of properties) {
     const pan=property==="pan" && compatibility==="upstream";
-    __ribberProperty(effect,property,pan?(config.pan+1)/2:config[property],pan?0:min,max,control=>{
-      check();__ribberCommands.push({op:"param",id,effect:true,parameter:property,control});
-    },kind==="delay" && property==="time",{kind:"param",id,effect:true,parameter:property},false,pan?__ribberPan:value=>value);
+    const nativeName={sampleRate:"samplerate",bitDepth:"bitdepth",roomSize:"roomsize"}[property]||property;
+    const configName={sampleRate:"sample_rate",bitDepth:"bit_depth",roomSize:"room_size"}[property]||property;
+    const initial=config[configName]===null ? property==="roomSize"?config.feedback/.98
+      :property==="dry"?1-config.mix:config.mix:config[configName];
+    __ribberProperty(effect,property,pan?(config.pan+1)/2:initial,pan?0:min,max,control=>{
+      check();__ribberCommands.push({op:"param",id,effect:true,parameter:nativeName,control});
+    },kind==="delay" && property==="time",{kind:"param",id,effect:true,parameter:nativeName},false,pan?__ribberPan:value=>value);
   }
+  if(kind==="delay")Object.defineProperty(effect,"wetdry",{enumerable:true,
+    get:()=>effect.mix,set:value=>{effect.mix=value;}});
   effect=__ribberGuard(effect,kind==="bus"?"Bus2":kind);
   __ribberEffects[id]=effect;
   __ribberCommands.push({op:"effect",id,config});
@@ -1274,6 +1307,7 @@ function Reverb(preset={},options) {return __ribberEffect("reverb",preset,option
 function Freeverb(preset={},options) {return __ribberEffect("reverb",preset,options);}
 function Filter(options={}) {return __ribberEffect("filter",options);}
 function Distortion(preset={},options) {return __ribberEffect("distortion",preset,options);}
+function BitCrusher(options={}) {return __ribberEffect("bitcrusher",options);}
 function Bus2(preset={},options,...extra) {
   if(extra.length)throw new TypeError("Bus2 expects options or a preset and options");
   let name=null;
@@ -1455,7 +1489,7 @@ Graphics=__ribberGuard(Graphics,"Graphics");
 Gibber=__ribberGuard(Gibber,"Gibber");
 for(const [name,maximum] of Object.entries({Synth:2,Monosynth:2,FM:2,PolySynth:2,PolyFM:2,PolyMono:2,
   Sine:1,Pluck:1,Conga:1,PolyConga:1,Kick:2,Snare:2,Hat:1,Drums:1,Sampler:2,
-  Delay:2,Reverb:2,Freeverb:2,Filter:1,Distortion:2,Bus2:2,Pattern:1,Euclid:3,lfo:4,sine:3,gen:1,cycle:1,beats:1,
+  Delay:2,Reverb:2,Freeverb:2,Filter:1,Distortion:2,BitCrusher:1,Bus2:2,Pattern:1,Euclid:3,lfo:4,sine:3,gen:1,cycle:1,beats:1,
   phasor:1,btof:1,btos:1,stob:1,mstos:1,btoms:1,ms:1,samples:1,time:1,Material:2,Sphere:1,Box:3,
   Torus:2,Union:2,Difference:2,Intersection:2,SmoothUnion:3})) {
   globalThis[name]=__ribberArity(globalThis[name],name,maximum);
@@ -1537,11 +1571,15 @@ for(const [name,instrument] of [["Kick","kick"],["Snare","snare"],["Hat","hat"]]
     {constructor:["gain","pan","attack","decay","sustainLevel","hold","release","voices","maxVoices"],
      mutable:["gain","pan","attack","decay","sustainLevel","hold","release"]});
 const __ribberEffectControls={constructor:["gain","pan","input","mix","feedback"],mutable:["gain","pan","mix","feedback"]};
-for(const name of ["Reverb","Freeverb"])__ribberCatalog(name,{space:{feedback:.85,mix:.75}},__ribberEffectControls,{});
+for(const name of ["Reverb","Freeverb"])__ribberCatalog(name,{space:{feedback:.85,mix:.75}},
+  {constructor:[...__ribberEffectControls.constructor,"roomSize","damping","dry","wet1","wet2"],
+    mutable:[...__ribberEffectControls.mutable,"roomSize","damping","dry","wet1","wet2"]},{});
 __ribberCatalog("Distortion",{earshred:{pregain:100,drive:5,postgain:.06,mix:1}},
-  {constructor:["gain","pan","input","mix","drive","pregain","postgain"],mutable:["gain","pan","mix"]},{});
+  {constructor:["gain","pan","input","mix","drive","pregain","postgain"],mutable:["gain","pan","mix","drive","pregain","postgain"]},{});
 __ribberCatalog("Delay",{short:{time:ms(125),feedback:.3,mix:.35}},
-  {constructor:[...__ribberEffectControls.constructor,"time"],mutable:[...__ribberEffectControls.mutable,"time"]},{});
+  {constructor:[...__ribberEffectControls.constructor,"time","wetdry"],mutable:[...__ribberEffectControls.mutable,"time","wetdry"]},{});
+__ribberCatalog("BitCrusher",{},
+  {constructor:["gain","pan","input","mix","sampleRate","bitDepth"],mutable:["gain","pan","mix","sampleRate","bitDepth"]},{});
 const __ribberBusPresets={spaceverb:{}},__ribberBusEffects={spaceverb:[{kind:"reverb",options:{feedback:.85,mix:.75}}]};
 for(const fraction of [3,5,6,8,9]) {
   const preset="delay.1/"+fraction;
