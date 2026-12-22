@@ -104,6 +104,7 @@ Sphere(0.9).material(Material("blue")).render();
 ```
 
 Notes are integer scale degrees, not Musical Instrument Digital Interface (MIDI) note numbers.
+Use `notec` for fractional degrees and `notef` for direct frequencies.
 `null` is a rest.
 Rhythm durations are whole-note fractions.
 For example, `1/4` is a quarter note, or 0.5 seconds at 120 beats per minute (BPM).
@@ -127,7 +128,7 @@ For example, `melody.pan = lfo(0.2, 0.8, 0)` moves the sound between channels.
 | Effects | `Delay`, `Reverb`, native `Freeverb`, `Filter`, `Distortion("earshred")`; `.bus()`, multiple sends, variadic `.fx.add(effect1, effect2)` |
 | Stereo buses | `Bus2(options)`, named presets, `gain`, `pan`, and effect collections |
 | Effect controls | `gain`, `pan`, `mix`; filter `cutoff`; delay/reverb `feedback`; delay `time`; `.seq`, modulation, and `.fade` |
-| Theory | `Theory.root`: note name or MIDI root; `Theory.mode`: minor, major, dorian, pentatonic, chromatic, aeolian, ionian; `Theory.degree.seq(values, durations)` |
+| Theory | Note-name or MIDI roots, modes, offline tunings, and Roman degrees; see [scales, tuning, and pitch entry](#scales-tuning-and-pitch-entry) |
 | Pattern tools | `Pattern(values).reverse().rotate(n).transpose(n).shuffle()`, `Euclid(pulses, steps, rotation)` |
 | Modulation | `lfo(frequencyHz, amplitude, offset, waveform)`; `sine(frequencyHz, amplitude, offset)` for note patterns |
 | Transport | `Clock.bpm`, `.time` in seconds, `.position` in whole notes, `.sampleRate`, time conversions, `.pause()`, `.resume()`, `.quantize`; `Out.gain` |
@@ -247,7 +248,7 @@ It retires synth/effect handles, but does not reset JavaScript variables or temp
 
 ### Sequence identities and lifecycle
 
-Use `.seq(values, timings, sequenceId, startDelay)` for notes, chords, triggers, properties, and `Theory.degree`.
+Use `.seq(values, timings, sequenceId, startDelay)` for note methods, chords, triggers, properties, and `Theory.degree`.
 For example, `synth.note.seq(0, 1/4, 0); synth.note.seq(7, 1/8, 1)` creates concurrent sequences.
 Each target supports identifiers from `0` to `7`; omitted identifiers default to `0`.
 Matching target/identifier pairs replace only their previous sequence.
@@ -486,9 +487,110 @@ The kit's `.fx` collection applies shared effects to its instruments.
 Lowercase selects minor; uppercase selects major.
 Each `-` lowers the root by an octave; each `+` raises it.
 Up to two octave prefixes are supported.
-Offsets follow the minor-key degree intervals.
+Offsets follow the selected base mode, not a fixed minor-key table.
 For example, `Theory.degree.seq(['i', '-iv', '-V'], [8, 4, 4])` sequences root offsets and modes.
 Native sequencing does not update JavaScript property getters on each audio sample.
+
+### Scales, tuning, and pitch entry
+
+`Theory.mode` supports major/ionian, minor/aeolian, dorian, phrygian, lydian, mixolydian, locrian, pentatonic, chromatic, and `null`.
+It also supports the pinned upstream `melodicminor` intervals.
+For example, `Theory.mode = "lydian"` raises the fourth degree of the major scale.
+`Theory.root` retains note-name and integer MIDI-root semantics.
+For example, `Theory.root = "A4"` anchors degree zero at 440 hertz.
+Negative degrees wrap through lower octaves.
+For example, degree `-7` in a seven-note mode sits one octave below degree zero.
+
+Tunings change the frequency ratios between steps.
+They do not change the native root automatically.
+`Theory.mode = null` removes mode mapping and addresses tuning steps directly.
+For example, Slendro degree `5` sits one octave above degree zero because this tuning has five steps.
+Chromatic mode also addresses tuning steps directly.
+For example, `Theory.mode = "chromatic"` exposes all twelve steps of `ji_12`.
+
+```javascript
+Theory.root = "A4";
+Theory.tuning = "slendro";
+Theory.mode = null;
+Synth("square.perc").notec.seq([0, .5, 1, 5], 1/8);
+```
+
+All supported tunings load from fixed native tables without network access.
+The four added tables preserve ratios from the pinned upstream tuning files.
+Hertz measures cycles per second.
+
+| Tuning | Native steps per octave | Example with mode `null` |
+| --- | --- | --- |
+| `et` | 12 equal-tempered steps | Root A4, degree `12`: 880 hertz |
+| `ji_12` | 12 just-intonation steps | Root A4, degree `4`: 550 hertz |
+| `pyth_12` | 12 Pythagorean steps | Root A4, degree `4`: 556.875 hertz |
+| `bach2` | 12 Bach temperament steps | Root C4, degree `4`: approximately 327.771638 hertz |
+| `slendro` | 5 observed Javanese steps | Root C4, degree `1`: approximately 298.452952 hertz |
+
+Unknown tuning names report errors instead of substituting another tuning.
+For example, `Theory.tuning = "missing"` fails.
+Use `null` mode for non-twelve-step tunings unless you intentionally want western mode mapping.
+For example, `Theory.tuning = "slendro"; Theory.mode = null` exposes the five-step scale.
+Native equal temperament retains the existing precise formula, rather than upstream's rounded default table.
+
+| Pitch method | Behavior | Example |
+| --- | --- | --- |
+| `note` | Integer scale degrees; generated notes round at trigger time | `Synth().note.seq([0,2,4],1/4)` |
+| `notec` | Fractional degrees interpolate adjacent frequencies linearly in hertz | `Synth().notec.seq([0,.25,.5,.75,1],1/8)` |
+| `notef` | Direct frequencies from 20 through 10000 hertz | `Synth().notef.seq([100,200,300,400],1/4)` |
+
+`notec` uses the same captured degree limits as `note`.
+For example, native `notec(-.5)` interpolates between degrees `-1` and `0`.
+Both new methods support direct calls, static patterns, pure generators, rests, delays, and independent sequence identifiers.
+For example, `bass.notef.seq([100,gen(200),_],1/8,1)` creates frequency sequence `1`.
+Their handles remain separate from `note` handles.
+For example, `bass.notef[1].stop()` leaves `bass.note[1]` running.
+Instrument-wide stop and disposal include all three note methods.
+For example, `bass.stop()` stops both degree and frequency sequences.
+Native drums reject the new pitch methods because they use fixed oscillators.
+For example, `Kick().notef(100)` fails rather than ignoring frequency.
+
+`notef` bypasses root, mode, tuning, Roman transposition, instrument octave, and the mutable frequency override.
+For example, `Synth({frequency:880,octave:3}).notef(220)` still targets 220 hertz.
+Glide and envelope controls still apply.
+`note` and `notec` retain the existing constructor-frequency and mutable-frequency precedence.
+For example, `Synth({frequency:220}).notec(.5)` retains the explicit 220-hertz override.
+Oscillators limit their rendered frequency below the sample rate's halfway point.
+For example, a requested 10000-hertz note cannot render unchanged at an 8000-hertz sample rate.
+Theory changes affect subsequent notes, not pitches already captured by active voices.
+For example, changing `Theory.tuning` does not retune a sustained note.
+
+Roman degrees select a root from the base mode set through `Theory.mode`.
+Chord modes do not change that base mode.
+For example, `Theory.mode = "major"; Theory.degree = "III"` selects E from a C root.
+With minor mode, the same degree selects E-flat.
+For example, `Theory.degree.seq(["I","iii","VI"],1)` retains the selected key throughout the progression.
+Changing `Theory.mode` changes the reference for subsequent scheduled degrees.
+For example, switching major to minor changes a later `VI` offset from nine semitones to eight.
+Direct degree assignments apply immediately without creating a repeating sequence.
+For example, `Theory.degree = "IV"` selects the new root before a following `Theory.mode = null`.
+
+| Roman suffix | Selected chord mode | Example |
+| --- | --- | --- |
+| None, lowercase | Minor | `"iv"` |
+| None, uppercase | Major | `"IV"` |
+| `7`, lowercase | Dorian | `"iv7"` |
+| `7`, uppercase | Mixolydian | `"IV7"` |
+| `o`, lowercase | Locrian | `"ivo"` |
+| `M7`, lowercase | Pinned upstream `melodicminor` | `"ivM7"` |
+
+The pinned `melodicminor` mode uses `[0,2,3,5,7,8,11]`, not the conventional ascending melodic-minor scale.
+For example, its sixth degree remains eight semitones above its root.
+Prefixes `-`, `--`, `+`, and `++` shift one or two octaves in every tuning.
+For example, `Theory.degree = "+I"` doubles the tonic frequency even with five-step Slendro.
+Malformed numerals and unsupported suffixes report errors.
+For example, `"IIIo"` fails because the diminished suffix supports lowercase numerals.
+
+Pinned tuning references:
+- [ji_12.js](https://github.com/gibber-cc/gibber/blob/f4ec1cce11134ca793eb82b2d73d600b5834f4b2/playground/resources/tune.json/ji_12.js), blob `46597e911558c35de0deb00f6cdb7a15f23bbdf6`.
+- [pyth_12.js](https://github.com/gibber-cc/gibber/blob/f4ec1cce11134ca793eb82b2d73d600b5834f4b2/playground/resources/tune.json/pyth_12.js), blob `cb017196c7c875f2f90cd54c5ca065d7c587d64d`.
+- [bach2.js](https://github.com/gibber-cc/gibber/blob/f4ec1cce11134ca793eb82b2d73d600b5834f4b2/playground/resources/tune.json/bach2.js), blob `120f7f07559de97349bc531940fa66b41fee89a4`.
+- [slendro.js](https://github.com/gibber-cc/gibber/blob/f4ec1cce11134ca793eb82b2d73d600b5834f4b2/playground/resources/tune.json/slendro.js), blob `9a19dfee7940da81c58eceb950c892e4191ce9a1`.
 
 ## Graphics and animation
 
@@ -865,11 +967,12 @@ cargo test --test upstream --test features --locked -- --nocapture
 ```
 
 Whole-file checks use a fresh process for each file.
-The manifest also defines 33 isolated tutorial cases through inclusive, one-based line ranges.
+The manifest also defines 42 isolated tutorial cases through inclusive, one-based line ranges.
 For example, `graphics-sphere` selects line 26 from `graphics.intro.js`.
 Native checks cover audio, musical onsets, geometry sequences, frame callbacks, and the full acid harmony cycle.
 T07 adds unchanged FM, Conga, Pluck, Bleep, and Earshred tutorial selections with native audio checks.
 T08 adds unchanged PWM, ADSR, exponential envelope, filter multiplier, biquad, and three-oscillator Monosynth selections.
+T09 adds nine unchanged scale, tuning, Roman-suffix, and pitch-entry selections.
 The cases distinguish supported behavior, known gaps, and blocked sections.
 For example, `mutable-octave` confirms that assigning `-2` lowers the native pitch by two octaves.
 Known gaps must not count as supported features.

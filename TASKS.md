@@ -293,15 +293,30 @@ See [synthesis controls](DOCUMENTATION.md#synthesis-controls) for ranges, aliase
 
 ### T09: Complete scales, tuning, and pitch entry
 
-- [ ] Add lydian, phrygian, mixolydian, locrian, and the required degree suffixes.
-- [ ] Support `Theory.mode = null` and `Theory.tuning`.
-- [ ] Implement the demonstrated `ji_12`, `pyth_12`, `bach2`, and `slendro` tunings.
+- [x] Add lydian, phrygian, mixolydian, locrian, and the required degree suffixes.
+- [x] Support `Theory.mode = null` and `Theory.tuning`.
+- [x] Implement the demonstrated `ji_12`, `pyth_12`, `bach2`, and `slendro` tunings.
 - [x] Add constructor and mutable octave controls through T06.
-- [ ] Add direct-frequency `notef` and interpolated-degree `notec`.
-- [ ] Verify Roman-degree changes against the current scale rather than assuming minor-key offsets.
+- [x] Add direct-frequency `notef` and interpolated-degree `notec`.
+- [x] Verify Roman-degree changes against the current scale rather than assuming minor-key offsets.
 
 **Example:** `Theory.degree = 'IV7'` or `Synth().notec.seq([0, .25, .5], 1/8)`.
-Basic roots, selected modes, and simple Roman-degree sequencing already exist.
+**Completion:** native modes now include lydian, phrygian, mixolydian, locrian, and pinned melodicminor.
+Roman suffixes select minor, major, dorian, mixolydian, locrian, or pinned melodicminor.
+Roman progressions retain the selected base mode and resolve later degrees against explicit mode changes.
+Direct degree assignments apply immediately without creating implicit repeating sequences.
+Octave prefixes preserve octave shifts in twelve-step and five-step tunings.
+Four fixed tuning tables preserve ratios from the pinned upstream files without network access.
+Null mode exposes tuning steps directly, including all five Slendro steps.
+Direct-frequency and continuous-degree methods support native patterns, generators, rests, delays, and independent lifecycle handles.
+Frequency notes bypass theory and instrument pitch overrides.
+Native frequency regressions cover reference ratios, interpolation boundaries, and chord transitions.
+Fixed heap-backed event storage and in-place instrument resets preserve small-stack callback safety.
+Nine unchanged tutorial selections cover scales, tunings, suffixes, and pitch entry.
+The whole scales and tunings tutorial now validates without changes.
+Remaining newintro blockers remain explicit.
+Native integer-note rules, root defaults, and storage limits remain unchanged.
+See [scales, tuning, and pitch entry](DOCUMENTATION.md#scales-tuning-and-pitch-entry) for controls and reference data.
 **Acceptance:** expected frequencies and chord transitions match reference calculations.
 **Evidence:** [scales.tunings.js], [newintro.js], [creating.objects.js].
 **Dependencies:** T02, T04, T06.

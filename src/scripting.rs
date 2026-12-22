@@ -14,7 +14,7 @@ use crate::{
         Parameter, SampleData, Sequence, SynthConfig, SynthSetting, ValuePattern, validate_routing,
     },
     geometry::{Camera, GeometryNode, GraphicParameter, GraphicsCommand, Scene},
-    music::{Scale, parse_root},
+    music::{PitchKind, Scale, Tuning, parse_root},
     patterns,
     sequencing::{Schedule, SequenceAction, SequenceTarget},
     signals::{self, RawSignal, Signal},
@@ -80,7 +80,13 @@ pub enum ScriptCommand {
         value: Root,
     },
     Scale {
-        value: Scale,
+        value: Option<Scale>,
+    },
+    Tuning {
+        value: Tuning,
+    },
+    Degree {
+        value: Harmony,
     },
     Quantize {
         value: f64,
@@ -111,6 +117,13 @@ pub enum ScriptCommand {
     Note {
         id: usize,
         value: i32,
+        #[serde(default)]
+        compatibility: Compatibility,
+    },
+    PitchNote {
+        id: usize,
+        value: f64,
+        kind: PitchKind,
         #[serde(default)]
         compatibility: Compatibility,
     },
@@ -145,7 +158,7 @@ pub enum ScriptCommand {
     },
     Sequence {
         id: usize,
-        values: Vec<Option<i32>>,
+        values: Vec<Option<f64>>,
         durations: Vec<f64>,
         #[serde(default)]
         gates: Vec<bool>,
@@ -413,12 +426,13 @@ fn compile_generators(
 }
 
 fn sequence(
-    values: Vec<Option<i32>>,
+    values: Vec<Option<f64>>,
     durations: Vec<f64>,
     gates: Vec<bool>,
     modulation: Option<Modulation>,
     velocities: Vec<f64>,
     compatibility: Compatibility,
+    kind: PitchKind,
 ) -> Result<Sequence, String> {
     if values.is_empty()
         || values.len() > MAX_PATTERN
@@ -427,13 +441,12 @@ fn sequence(
     {
         return Err("Patterns must contain 1 to 64 entries".into());
     }
+    let (minimum, maximum) = kind.bounds(compatibility.degree_limit());
     for degree in values.iter().flatten() {
-        range(
-            f64::from(*degree),
-            -compatibility.degree_limit(),
-            compatibility.degree_limit(),
-            "Scale degree",
-        )?;
+        range(*degree, minimum, maximum, "Note pitch")?;
+        if matches!(kind, PitchKind::Degree) && degree.fract() != 0.0 {
+            return Err("Notes must be integer scale degrees".into());
+        }
     }
     for duration in &durations {
         range(*duration, 1.0 / 1024.0, 16.0, "Duration")?;
@@ -442,8 +455,7 @@ fn sequence(
         return Err("Euclidean gates must match the duration pattern".into());
     }
     if let Some(modulation) = modulation {
-        RawControl::Lfo { modulation }
-            .compile(-compatibility.degree_limit(), compatibility.degree_limit())?;
+        RawControl::Lfo { modulation }.compile(minimum, maximum)?;
     }
     if !velocities.is_empty() && velocities.len() != values.len() {
         return Err("Trigger velocities must match the note pattern".into());
@@ -476,6 +488,17 @@ fn sequence(
         pattern.velocities[..velocities.len()].copy_from_slice(&velocities);
     }
     Ok(pattern)
+}
+
+fn validate_harmony(value: Harmony) -> Result<(), String> {
+    range(f64::from(value.offset), -24.0, 35.0, "Harmony offset")?;
+    if value.degree.is_some_and(|degree| degree > 6) {
+        return Err("Roman degrees must select indices 0 to 6".into());
+    }
+    if value.degree.is_some() && (value.offset.abs() > 24 || value.offset % 12 != 0) {
+        return Err("Roman octave offsets must be -24, -12, 0, 12, or 24".into());
+    }
+    Ok(())
 }
 
 fn durations(values: &[f64]) -> Result<[f64; MAX_PATTERN], String> {
@@ -571,7 +594,14 @@ impl Program {
                     Root::Midi(note) if note <= 127 => note,
                     Root::Midi(_) => return Err("MIDI root must be from 0 to 127".into()),
                 })),
-                ScriptCommand::Scale { value } => Some(AudioCommand::Scale(value)),
+                ScriptCommand::Scale { value } => {
+                    Some(AudioCommand::Scale(value.unwrap_or(Scale::Unmapped)))
+                }
+                ScriptCommand::Tuning { value } => Some(AudioCommand::Tuning(value)),
+                ScriptCommand::Degree { value } => {
+                    validate_harmony(value)?;
+                    Some(AudioCommand::Degree(value))
+                }
                 ScriptCommand::Quantize { value } => {
                     range(value, 0.0, 4.0, "Quantization")?;
                     if value > 0.0 && value < 1.0 / 1024.0 {
@@ -697,6 +727,24 @@ impl Program {
                         degree: value,
                     })
                 }
+                ScriptCommand::PitchNote {
+                    id: slot,
+                    value,
+                    kind,
+                    compatibility,
+                } => {
+                    id(slot, MAX_SYNTHS, "Synth")?;
+                    let (minimum, maximum) = kind.bounds(compatibility.degree_limit());
+                    range(value, minimum, maximum, "Note pitch")?;
+                    if matches!(kind, PitchKind::Degree) && value.fract() != 0.0 {
+                        return Err("Notes must be integer scale degrees".into());
+                    }
+                    Some(AudioCommand::PitchNote {
+                        id: slot,
+                        value,
+                        kind,
+                    })
+                }
                 ScriptCommand::Chord {
                     id: slot,
                     values,
@@ -809,9 +857,10 @@ impl Program {
                     let mut entries = [Harmony {
                         offset: 0,
                         scale: Scale::Minor,
+                        degree: None,
                     }; MAX_PATTERN];
                     for (index, value) in values.iter().enumerate() {
-                        range(f64::from(value.offset), -24.0, 35.0, "Harmony offset")?;
+                        validate_harmony(*value)?;
                         entries[index] = *value;
                     }
                     Some(AudioCommand::Harmony {
@@ -842,10 +891,16 @@ impl Program {
                     id(slot, MAX_SYNTHS, "Synth")?;
                     let target = target.unwrap_or(SequenceTarget::Note { id: slot });
                     if !matches!(target,SequenceTarget::Note {id} | SequenceTarget::Trigger {id} |
-                        SequenceTarget::Tidal {id} if id==slot)
+                        SequenceTarget::Tidal {id} | SequenceTarget::Notef {id} | SequenceTarget::Notec {id} if id==slot)
                     {
                         return Err("Note sequence target does not match its instrument".into());
                     }
+                    let kind = match target {
+                        SequenceTarget::Notef { .. } => PitchKind::Frequency,
+                        SequenceTarget::Notec { .. } => PitchKind::Continuous,
+                        _ => PitchKind::Degree,
+                    };
+                    let (minimum, maximum) = kind.bounds(compatibility.degree_limit());
                     Some(AudioCommand::Sequence {
                         id: slot,
                         schedule,
@@ -858,6 +913,7 @@ impl Program {
                                 modulation,
                                 velocities,
                                 compatibility,
+                                kind,
                             )?;
                             let (signal, indices) = compile_generators(
                                 signal,
@@ -867,12 +923,12 @@ impl Program {
                                 if matches!(target, SequenceTarget::Trigger { .. }) {
                                     0.0
                                 } else {
-                                    -compatibility.degree_limit()
+                                    minimum
                                 },
                                 if matches!(target, SequenceTarget::Trigger { .. }) {
                                     compatibility.trigger_limit()
                                 } else {
-                                    compatibility.degree_limit()
+                                    maximum
                                 },
                             )?;
                             pattern.signal = signal;
@@ -898,12 +954,16 @@ impl Program {
                         schedule: Schedule::default(),
                         target: SequenceTarget::Tidal { id: slot },
                         pattern: sequence(
-                            values,
+                            values
+                                .into_iter()
+                                .map(|value| value.map(f64::from))
+                                .collect(),
                             durations,
                             Vec::new(),
                             None,
                             Vec::new(),
                             compatibility,
+                            PitchKind::Degree,
                         )?,
                     })
                 }
@@ -921,12 +981,16 @@ impl Program {
                         schedule: Schedule::default(),
                         target: SequenceTarget::Tidal { id: slot },
                         pattern: sequence(
-                            values,
+                            values
+                                .into_iter()
+                                .map(|value| value.map(f64::from))
+                                .collect(),
                             durations,
                             Vec::new(),
                             None,
                             Vec::new(),
                             Compatibility::Native,
+                            PitchKind::Degree,
                         )?,
                     })
                 }
@@ -1323,7 +1387,7 @@ mod tests {
             "Reverb().roomSize=.9;",
             "Delay().cutoff=100;",
             "Graphics.animate=true;",
-            "Theory.tuning='et';",
+            "Theory.tuning='unsupported';",
             "Sphere().position.w=1;",
             "Synth().note=()=>{};",
             "Synth().note.unknown=1;",
@@ -1419,6 +1483,46 @@ mod tests {
                 "{source}"
             );
         }
+    }
+    #[test]
+    fn pitch_entry_methods_and_tuning_settings_validate_inputs_and_preserve_handles() {
+        for source in [
+            "Theory.tuning='unknown';",
+            "Theory.mode=1;",
+            "Theory.degree='IIo';",
+            "Theory.degree='+++I';",
+            "Synth().notef(0);",
+            "Synth().notef(10001);",
+            "Synth().notef(440,1);",
+            "Synth().notec(Infinity);",
+            "Synth().notec(29);",
+            "Synth().notec.seq([0,.5],1/4,8);",
+            "Kick().notef(100);",
+            "Synth().notef.seq([100,_,-1],1/4);",
+            "__ribberCommands.push({op:'sequence',id:0,values:[.5],durations:[.25]});",
+            "__ribberCommands.push({op:'sequence',id:0,values:[100],durations:[.25],target:{kind:'notef',id:1}});",
+        ] {
+            assert!(
+                Runtime::new().unwrap().evaluate(source).is_err(),
+                "{source}"
+            );
+        }
+        let mut runtime = Runtime::new().unwrap();
+        let program = runtime
+            .evaluate(
+                "Theory.tuning='slendro';Theory.mode=null;var s=Synth();\
+                 console.log([Theory.tuning,Theory.mode,s.notec.seq([0,.5,1],1/8)===s]);\
+                 s.notef.seq([100,200],1/8);s.notef[0].stop();s.stop();s.notec[0].start(ms(20));",
+            )
+            .unwrap();
+        assert_eq!(program.logs[0].1, "[\"slendro\",null,true]");
+        assert!(program.audio.iter().any(|command| matches!(
+            command,
+            AudioCommand::SequenceControl {
+                target: SequenceTarget::Notef { id: 0 },
+                ..
+            }
+        )));
     }
     #[test]
     fn compatibility_is_explicit_and_captured_by_each_instrument() {
@@ -1890,7 +1994,7 @@ mod tests {
         let AudioCommand::Sequence { pattern, .. } = &program.audio[3] else {
             panic!("missing sequence");
         };
-        assert_eq!(&pattern.notes[..3], &[Some(2), Some(0), Some(4)]);
+        assert_eq!(&pattern.notes[..3], &[Some(2.0), Some(0.0), Some(4.0)]);
         assert_eq!(pattern.gates[..8].iter().filter(|gate| **gate).count(), 3);
     }
     #[test]

@@ -34,6 +34,12 @@ pub enum SequenceTarget {
     Note {
         id: usize,
     },
+    Notef {
+        id: usize,
+    },
+    Notec {
+        id: usize,
+    },
     Trigger {
         id: usize,
     },
@@ -68,7 +74,7 @@ impl SequenceTarget {
     pub fn matches(self, target: Self) -> bool {
         match self {
             Self::Synth { id } => matches!(target,
-                Self::Note { id: other } | Self::Trigger { id: other } |
+                Self::Note { id: other } | Self::Notef { id: other } | Self::Notec { id: other } | Self::Trigger { id: other } |
                 Self::Chord { id: other } | Self::Tidal { id: other } |
                 Self::Param { id: other, effect: false, .. } if id == other),
             Self::Effect { id } => matches!(target,
@@ -81,6 +87,8 @@ impl SequenceTarget {
     pub fn validate(self) -> Result<(), &'static str> {
         match self {
             Self::Note { id }
+            | Self::Notef { id }
+            | Self::Notec { id }
             | Self::Trigger { id }
             | Self::Chord { id }
             | Self::Tidal { id }

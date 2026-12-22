@@ -131,6 +131,54 @@ fn isolated_worker_serializes_extended_synthesis_settings_and_controls() {
     assert!(peak > 0.001);
 }
 #[test]
+fn isolated_worker_preserves_tuning_and_distinct_pitch_sequence_targets() {
+    let mut worker = ready();
+    worker
+        .submit(
+            "Theory.root='A4';Theory.mode=null;Theory.tuning='slendro';\
+        var s=Synth[3]({decay:1});s.notec.seq([0,.5,5],1/8);\
+        Synth().notef.seq([100,gen(200),_],1/8);"
+                .into(),
+            ".".into(),
+        )
+        .unwrap();
+    let program = finish(&mut worker).unwrap().program;
+    assert!(program.audio.iter().any(|command| matches!(
+        command,
+        AudioCommand::Sequence {
+            target: SequenceTarget::Notec { id: 0 },
+            ..
+        }
+    )));
+    assert!(program.audio.iter().any(|command| matches!(
+        command,
+        AudioCommand::Sequence {
+            target: SequenceTarget::Notef { id: 1 },
+            ..
+        }
+    )));
+    let mut engine = Engine::new(8000).unwrap();
+    for command in program.audio {
+        engine.apply(command).unwrap();
+    }
+    assert!((0..4000).any(|_| engine.next_sample().abs() > 0.001));
+    worker
+        .submit(
+            "console.log([Theory.tuning,Theory.mode]);s.notec[0].stop();s.notef(300);".into(),
+            ".".into(),
+        )
+        .unwrap();
+    let program = finish(&mut worker).unwrap().program;
+    assert_eq!(program.logs[0].1, "[\"slendro\",null]");
+    assert!(program.audio.iter().any(|command| matches!(
+        command,
+        AudioCommand::SequenceControl {
+            target: SequenceTarget::Notec { id: 0 },
+            ..
+        }
+    )));
+}
+#[test]
 fn isolated_worker_returns_renderable_bus_chains_and_bus_controls() {
     let mut worker = ready();
     worker

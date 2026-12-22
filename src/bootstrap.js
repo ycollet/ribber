@@ -32,7 +32,7 @@ function __ribberMethod(fn,name,maximum) {
 function __ribberGuard(object,name) {
   if(__ribberTargets.has(object))return object;
   if(__ribberPublicTargets.has(object))return __ribberPublicTargets.get(object);
-  const limits={note:1,chord:1,trigger:1,tidal:2,connect:2,disconnect:0,stop:0,dispose:0,
+  const limits={note:1,notef:1,notec:1,chord:1,trigger:1,tidal:2,connect:2,disconnect:0,stop:0,dispose:0,
     bus:0,render:0,translate:3,scale:1,rotate:4,color:3,material:1,lookAt:3,clear:0,
     pause:0,resume:0,start:1,btos:1,stob:1,mstos:1,btoms:1,toSamples:1,ms:1,samples:1,
     reverse:0,transpose:1,shuffle:0,spread:1};
@@ -141,7 +141,7 @@ function __ribberSchedule(number=0,delay=0,extra=[]) {
 }
 function __ribberMatchesSequence(target,other) {
   if(target.kind==="synth") return target.id===other.id &&
-    ["note","trigger","chord","tidal","param"].includes(other.kind) && !other.effect;
+    ["note","notef","notec","trigger","chord","tidal","param"].includes(other.kind) && !other.effect;
   if(target.kind==="effect") return other.kind==="param" && other.effect && target.id===other.id;
   if(target.kind==="shape") return other.kind==="graphic" && target.id===other.id;
   return JSON.stringify(target)===JSON.stringify(other);
@@ -383,7 +383,7 @@ function __ribberSeconds(value,name,min,max) {
   return __ribberNumber(time(value)/Clock.sampleRate,name,min,max);
 }
 var Theory = {
-  __root:"C3", __mode:"minor",
+  __root:"C3", __mode:"minor", __tuning:"et",
   get root() { return this.__root; },
   set root(value) {
     if (typeof value !== "string" && !(Number.isInteger(value) && value >= 0 && value <= 127)) {
@@ -393,10 +393,17 @@ var Theory = {
   },
   get mode() { return this.__mode; },
   set mode(value) {
-    if (!["minor","major","aeolian","ionian","dorian","pentatonic","chromatic"].includes(value)) {
+    if (![null,"minor","major","aeolian","ionian","dorian","phrygian","lydian","mixolydian",
+        "locrian","melodicminor","pentatonic","chromatic"].includes(value)) {
       throw new RangeError("Unsupported Theory.mode");
     }
     this.__mode=value; __ribberCommands.push({op:"scale",value});
+  },
+  get tuning() { return this.__tuning; },
+  set tuning(value) {
+    if(!["et","ji_12","pyth_12","bach2","slendro"].includes(value))
+      throw new RangeError("Unsupported Theory.tuning; use et, ji_12, pyth_12, bach2, or slendro");
+    this.__tuning=value;__ribberCommands.push({op:"tuning",value});
   }
 };
 var Out = {
@@ -428,14 +435,17 @@ function phasor(frequency=1,...extra) {
 
 function __ribberHarmony(value) {
   if (typeof value!=="string") throw new TypeError("Theory.degree expects a Roman numeral");
-  const match=/^(\+{0,2}|-{1,2})([ivIV]+)$/.exec(value);
+  const match=/^(\+{0,2}|-{1,2})([ivIV]+)(M7|7|o)?$/.exec(value);
   if (!match) throw new RangeError("Unsupported Theory.degree: "+value);
   const roman=match[2], index=["i","ii","iii","iv","v","vi","vii"].indexOf(roman.toLowerCase());
   if (index<0 || (roman!==roman.toLowerCase() && roman!==roman.toUpperCase())) {
     throw new RangeError("Unsupported Theory.degree: "+value);
   }
   const octave=match[1].length*(match[1].startsWith("-") ? -12 : 12);
-  return {offset:[0,2,3,5,7,8,10][index]+octave,scale:roman===roman.toLowerCase() ? "minor" : "major"};
+  const minor=roman===roman.toLowerCase(),suffix=match[3];
+  if(!minor && ["o","M7"].includes(suffix))throw new RangeError("Unsupported Theory.degree: "+value);
+  return {offset:octave,degree:index,scale:suffix==="o"?"locrian":suffix==="M7"?"melodicminor":
+    suffix==="7"?(minor?"dorian":"mixolydian"):minor?"minor":"major"};
 }
 Theory.__degree="i";
 const __ribberDegreeProperty = {
@@ -455,7 +465,11 @@ const __ribberDegreeProperty = {
 __ribberDegreeProperty.seq.stop=()=>{__ribberStopSequences({kind:"harmony"});return Theory;};
 Object.defineProperty(Theory,"degree",{
   get(){return __ribberDegreeProperty;},
-  set(value){__ribberDegreeProperty.seq([value],16);}
+  set(value){
+    const harmony=__ribberHarmony(value);
+    Theory.__degree=value;Theory.__mode=harmony.scale;
+    __ribberCommands.push({op:"degree",value:harmony});
+  }
 });
 
 function __ribberConnect(source,effect,destination=Out,gain=1) {
@@ -816,6 +830,27 @@ function __ribberSynth(preset={},options,convertTime=true,name="Synth",catalog=_
     return synth;
   };
   note.seq.stop=__ribberArity(()=>{check();__ribberStopSequences({kind:"note",id});return synth;},"note.seq.stop",0);
+  const pitchedNote=method=>{
+    const frequency=method==="notef",kind=frequency?"frequency":"continuous";
+    const validate=value=>__ribberNumber(value,method,frequency?20:-limits.degree,frequency?10000:limits.degree);
+    function entry(value) {
+      check();__ribberCommands.push({op:"pitchnote",id,value:validate(value),kind,compatibility});return synth;
+    }
+    entry.seq=function(values,durations=1/4,sequenceId=0,startDelay=0,...extra) {
+      check();
+      const schedule=__ribberSchedule(sequenceId,startDelay,extra),generated=__ribberGeneratedValues(values);
+      const {signal,signals,signal_indices}=generated;
+      values=generated.values.map((value,index)=>value===null||value===_?null:
+        signal||signal_indices[index]!==null?frequency?20:0:validate(value));
+      const rhythm=__ribberRhythm(durations),target={kind:method,id};
+      __ribberRegisterSequence(entry,target,schedule);
+      __ribberCommands.push({op:"sequence",id,values,durations:rhythm.durations,gates:rhythm.gates,
+        target,schedule,signal,signals,signal_indices,compatibility});
+      return synth;
+    };
+    entry.seq.stop=__ribberArity(()=>{check();__ribberStopSequences({kind:method,id});return synth;},method+".seq.stop",0);
+    return entry;
+  };
   note.tidal=__ribberArity((pattern,duration=1)=>{
     check();__ribberRegisterSequence(note.tidal,{kind:"tidal",id},{number:0,delay:0});
     __ribberCommands.push({op:"tidal",id,pattern,duration,compatibility});return synth;
@@ -854,6 +889,7 @@ function __ribberSynth(preset={},options,convertTime=true,name="Synth",catalog=_
   let synth={
     __id:id,__compatibility:compatibility,__alive:()=>alive,
     note,
+    ...(pitched?{notef:pitchedNote("notef"),notec:pitchedNote("notec")}:{}),
     chord,
     spread(amount=1){
       check();__ribberNumber(amount,"spread",0,1);

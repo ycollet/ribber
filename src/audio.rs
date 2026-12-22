@@ -499,7 +499,8 @@ mod tests {
                 "var m=Monosynth[8]({waveform:'pwm',useADSR:true,shape:'exponential',cutoff:.2});\
                  m.pulsewidth=gen(.5+cycle(1)*.4);m.detune2=-.5;m.detune3=1;\
                  m.sustainTime=ms(50);m.filterMult=2;m.loudness=2;m.loudnessV.seq([.5,1]);m.chord([0,2,4,7,9,11,14,16]);\
-                 var f=FM[8]();f.index=gen(4+cycle(1)*3);f.feedback=.5;f.cmRatio=3;f.note(0);\
+                 m.notec.seq([-.5,0,.5,6.5],1/16);\
+                 var f=FM[8]();f.index=gen(4+cycle(1)*3);f.feedback=.5;f.cmRatio=3;f.notef.seq([100,gen(200),400],1/16);\
                  var p=Pluck[8]();p.blend=gen(.5+cycle(1)*.5);p.note(0);\
                  Synth[8]({antialias:false,filterModel:4,filterMode:2,cutoff:.5,Q:1,decay:1}).note(0);"
             ).unwrap();
