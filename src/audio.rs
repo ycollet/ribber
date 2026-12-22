@@ -24,6 +24,7 @@ struct Shared {
     bpm: AtomicU64,
     volume: AtomicU64,
     running: AtomicBool,
+    dc_blocker: AtomicBool,
     command_error: AtomicBool,
     sample_rate: u32,
 }
@@ -39,6 +40,7 @@ impl Default for Shared {
             bpm: AtomicU64::new(120.0_f64.to_bits()),
             volume: AtomicU64::new(0.8_f64.to_bits()),
             running: AtomicBool::new(true),
+            dc_blocker: AtomicBool::new(false),
             command_error: AtomicBool::new(false),
             sample_rate: 48_000,
         }
@@ -227,6 +229,9 @@ impl AudioOutput {
             .volume
             .store(volume.to_bits(), Ordering::Release);
     }
+    pub fn set_dc_blocker(&self, enabled: bool) {
+        self.shared.dc_blocker.store(enabled, Ordering::Release);
+    }
     pub fn clock(&self) -> ClockSnapshot {
         self.shared.clock()
     }
@@ -273,6 +278,48 @@ fn consume(
     engine.volume = f64::from_bits(shared.volume.load(Ordering::Acquire));
 }
 
+struct DcBlocker {
+    coefficient: f64,
+    input: [f64; 2],
+    output: [f64; 2],
+    enabled: bool,
+    generation: u64,
+}
+
+impl DcBlocker {
+    fn new(sample_rate: u32) -> Self {
+        Self {
+            coefficient: (-std::f64::consts::TAU * 5.0 / f64::from(sample_rate)).exp(),
+            input: [0.0; 2],
+            output: [0.0; 2],
+            enabled: false,
+            generation: 0,
+        }
+    }
+
+    fn configure(&mut self, enabled: bool, generation: u64) {
+        if self.enabled != enabled || self.generation != generation {
+            self.input = [0.0; 2];
+            self.output = [0.0; 2];
+        }
+        self.enabled = enabled;
+        self.generation = generation;
+    }
+
+    fn process(&mut self, frame: [f32; 2]) -> [f32; 2] {
+        if !self.enabled {
+            return frame;
+        }
+        std::array::from_fn(|channel| {
+            let input = f64::from(frame[channel]);
+            let output = input - self.input[channel] + self.coefficient * self.output[channel];
+            self.input[channel] = input;
+            self.output[channel] = output;
+            output.clamp(-1.0, 1.0) as f32
+        })
+    }
+}
+
 fn build<T>(
     device: &cpal::Device,
     config: &cpal::StreamConfig,
@@ -289,13 +336,18 @@ where
         return Err("Audio device reports zero output channels".into());
     }
     let mut generation = 0;
+    let mut dc_blocker = DcBlocker::new(config.sample_rate.0);
     device
         .build_output_stream(
             config,
             move |output: &mut [T], _: &cpal::OutputCallbackInfo| {
                 consume(&mut consumer, &mut engine, &shared, &mut generation);
+                dc_blocker.configure(
+                    shared.dc_blocker.load(Ordering::Acquire) && engine.running,
+                    shared.generation.load(Ordering::Acquire),
+                );
                 for frame in output.chunks_mut(channels) {
-                    let [left, right] = engine.next_frame();
+                    let [left, right] = dc_blocker.process(engine.next_frame());
                     if channels == 1 {
                         frame[0] = T::from_sample((left + right) * 0.5);
                     } else {
@@ -323,6 +375,66 @@ where
 mod tests {
     use super::*;
     use crate::scripting::Runtime;
+
+    #[test]
+    fn dc_blocker_removes_stereo_offset_at_supported_sample_rates() {
+        for sample_rate in [8000, 48_000, 96_000] {
+            let mut blocker = DcBlocker::new(sample_rate);
+            blocker.configure(true, 0);
+            let mut output = [0.0; 2];
+            for _ in 0..sample_rate {
+                output = blocker.process([0.3, -0.2]);
+            }
+            assert!(output.iter().all(|sample| sample.abs() < 0.000001));
+            blocker.configure(true, 1);
+            for _ in 0..100 {
+                assert_eq!(blocker.process([0.3, 0.0])[1], 0.0);
+            }
+        }
+    }
+
+    #[test]
+    fn dc_blocker_preserves_musical_bass_and_bounds_output() {
+        let mut blocker = DcBlocker::new(48_000);
+        blocker.configure(true, 0);
+        let mut input_energy = 0.0_f64;
+        let mut output_energy = 0.0_f64;
+        for index in 0..48_000 {
+            let sample =
+                (std::f64::consts::TAU * 50.0 * f64::from(index) / 48_000.0).sin() as f32 * 0.2;
+            let output = blocker.process([sample, sample])[0];
+            if index >= 24_000 {
+                input_energy += f64::from(sample).powi(2);
+                output_energy += f64::from(output).powi(2);
+            }
+        }
+        assert!((0.98..=1.01).contains(&(output_energy / input_energy).sqrt()));
+        for sample in [-1.0, 1.0].into_iter().cycle().take(1000) {
+            assert!(
+                blocker
+                    .process([sample; 2])
+                    .iter()
+                    .all(|sample| sample.is_finite() && sample.abs() <= 1.0)
+            );
+        }
+    }
+
+    #[test]
+    fn dc_blocker_bypass_pause_and_reset_discard_filter_history() {
+        let mut blocker = DcBlocker::new(48_000);
+        assert_eq!(blocker.process([0.3, -0.2]), [0.3, -0.2]);
+        blocker.configure(true, 0);
+        for _ in 0..1000 {
+            blocker.process([0.3, -0.2]);
+        }
+        blocker.configure(false, 0);
+        assert_eq!(blocker.process([0.0; 2]), [0.0; 2]);
+        assert_eq!(blocker.process([0.3, -0.2]), [0.3, -0.2]);
+        blocker.configure(true, 0);
+        assert_eq!(blocker.process([0.3, -0.2]), [0.3, -0.2]);
+        blocker.configure(true, 1);
+        assert_eq!(blocker.process([0.0; 2]), [0.0; 2]);
+    }
 
     #[test]
     fn reset_ignores_clock_publications_from_the_old_audio_generation() {

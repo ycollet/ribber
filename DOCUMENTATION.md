@@ -70,6 +70,10 @@ The binary includes the JavaScript bootstrap and the example menu.
   The latest edit replaces obsolete highlighting jobs.
 - **Pause/Resume** freezes/restarts musical time.
   **Volume** adjusts stereo output.
+- **DC Blocker** removes constant offset with a 5 Hz high-pass filter.
+  DC means direct current, a constant signal offset.
+  For example, enable it when an asymmetric waveform shifts the audio baseline.
+  It starts disabled and remembers your choice across launches.
 - **Stop** cancels JavaScript immediately and resets the entire live session.
   **Reset** also creates a fresh session.
   Neither changes editor text.
@@ -83,7 +87,7 @@ A failed evaluation does not restore the previous session.
 For example, `console.log(Clock.bpm)` prints the tempo.
 Reported source locations are clickable.
 Completion and diagnostics are basic, not a language server or debugger.
-Ribber recovers editor text, file path, volume, and overlay preference between launches.
+Ribber recovers editor text, file path, volume, and display and audio preferences between launches.
 It saves every ten seconds and on normal exit.
 Recovery never executes code automatically.
 Explicit `--file` overrides recovered editor text.

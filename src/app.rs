@@ -29,6 +29,8 @@ struct Session {
     volume: f64,
     #[serde(default)]
     overlay_code: bool,
+    #[serde(default)]
+    dc_blocker: bool,
 }
 
 struct Message {
@@ -53,6 +55,7 @@ pub struct App {
     help: HelpViewer,
     highlighter: BackgroundHighlighter,
     overlay_code: bool,
+    dc_blocker: bool,
     focus_editor: bool,
     jump: Option<usize>,
     selection_line: usize,
@@ -91,6 +94,7 @@ impl App {
             help: HelpViewer::default(),
             highlighter: BackgroundHighlighter::new(cc.egui_ctx.clone())?,
             overlay_code: false,
+            dc_blocker: false,
             focus_editor: false,
             jump: None,
             selection_line: 1,
@@ -116,6 +120,7 @@ impl App {
                     app.file_path = session.path;
                     app.volume = session.volume;
                     app.overlay_code = session.overlay_code;
+                    app.dc_blocker = session.dc_blocker;
                     app.log(
                         false,
                         "Recovered editor session; audio is not started automatically.",
@@ -128,6 +133,7 @@ impl App {
         match AudioOutput::open() {
             Ok(audio) => {
                 audio.set_volume(app.volume);
+                audio.set_dc_blocker(app.dc_blocker);
                 app.log(false, format!("Audio ready: {}", audio.description));
                 app.audio = Some(audio);
             }
@@ -296,6 +302,20 @@ impl App {
             .on_hover_text("Edit code over the graphics in a single canvas, like Gibber.");
         if response.changed() {
             self.focus_editor = true;
+        }
+        response
+    }
+
+    fn dc_blocker_toggle(&mut self, ui: &mut egui::Ui) -> egui::Response {
+        let response = ui
+            .checkbox(&mut self.dc_blocker, "DC Blocker")
+            .on_hover_text(
+                "Remove constant offset from audio output with a 5 Hz high-pass filter.",
+            );
+        if response.changed()
+            && let Some(audio) = &self.audio
+        {
+            audio.set_dc_blocker(self.dc_blocker);
         }
         response
     }
@@ -537,6 +557,7 @@ impl eframe::App for App {
                     match AudioOutput::open() {
                         Ok(audio) => {
                             audio.set_volume(self.volume);
+                            audio.set_dc_blocker(self.dc_blocker);
                             self.log(false, format!("Audio ready: {}", audio.description));
                             self.audio = Some(audio);
                             self.reset();
@@ -557,6 +578,7 @@ impl eframe::App for App {
                     self.help.open(ctx);
                 }
                 self.overlay_toggle(ui);
+                self.dc_blocker_toggle(ui);
             });
             ui.horizontal(|ui| {
                 if ui.button("Open...").clicked()
@@ -718,6 +740,7 @@ impl eframe::App for App {
             path: self.file_path.clone(),
             volume: self.volume,
             overlay_code: self.overlay_code,
+            dc_blocker: self.dc_blocker,
         };
         match serde_json::to_string(&session) {
             Ok(encoded) => storage.set_string("ribber.session", encoded),
@@ -750,6 +773,7 @@ mod tests {
             help: HelpViewer::default(),
             highlighter: BackgroundHighlighter::new(ctx.clone()).unwrap(),
             overlay_code: false,
+            dc_blocker: false,
             focus_editor: false,
             jump: None,
             selection_line: 1,
@@ -940,7 +964,43 @@ mod tests {
     }
 
     #[test]
-    fn overlay_setting_is_saved_and_older_sessions_remain_readable() {
+    fn dc_blocker_checkbox_toggles_without_changing_editor_or_overlay() {
+        let ctx = egui::Context::default();
+        let mut app = app(&ctx);
+        let original = app.source.clone();
+        let mut rect = egui::Rect::NOTHING;
+        for enabled in [true, false] {
+            let _ = ctx.run_ui(egui::RawInput::default(), |ui| {
+                rect = app.dc_blocker_toggle(ui).rect;
+            });
+            let pos = rect.center();
+            for pressed in [true, false] {
+                let _ = ctx.run_ui(
+                    egui::RawInput {
+                        events: vec![
+                            egui::Event::PointerMoved(pos),
+                            egui::Event::PointerButton {
+                                pos,
+                                button: egui::PointerButton::Primary,
+                                pressed,
+                                modifiers: egui::Modifiers::NONE,
+                            },
+                        ],
+                        ..Default::default()
+                    },
+                    |ui| {
+                        app.dc_blocker_toggle(ui);
+                    },
+                );
+            }
+            assert_eq!(app.dc_blocker, enabled);
+            assert_eq!(app.source, original);
+            assert!(!app.overlay_code);
+        }
+    }
+
+    #[test]
+    fn gui_settings_are_saved_and_older_sessions_remain_readable() {
         #[derive(Default)]
         struct Storage(Option<String>);
         impl eframe::Storage for Storage {
@@ -959,13 +1019,16 @@ mod tests {
         let previous: Session =
             serde_json::from_str(r#"{"source":"old code","path":"","volume":0.8}"#).unwrap();
         assert!(!previous.overlay_code);
+        assert!(!previous.dc_blocker);
         let ctx = egui::Context::default();
         let mut app = app(&ctx);
         app.overlay_code = true;
+        app.dc_blocker = true;
         let mut storage = Storage::default();
         eframe::App::save(&mut app, &mut storage);
         let saved: Session = serde_json::from_str(storage.0.as_ref().unwrap()).unwrap();
         assert!(saved.overlay_code);
+        assert!(saved.dc_blocker);
         assert_eq!(saved.source, app.source);
     }
 }
