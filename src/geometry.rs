@@ -350,10 +350,39 @@ impl GraphicParameter {
         }
         Ok(())
     }
+    fn value(self, node: &GeometryNode) -> f64 {
+        f64::from(match self {
+            Self::Radius | Self::Size => node.parameters[0],
+            Self::X => node.position[0],
+            Self::Y => node.position[1],
+            Self::Z => node.position[2],
+            Self::Rotation => Quat::from_array(node.rotation)
+                .to_euler(glam::EulerRot::YXZ)
+                .0
+                .to_degrees(),
+        })
+    }
 }
 
 #[derive(Clone, Debug)]
 pub enum GraphicsCommand {
+    ResetSignals,
+    Modulate {
+        id: usize,
+        target: SequenceTarget,
+        scale: f64,
+        connect: bool,
+    },
+    SignalCreate {
+        id: usize,
+        signal: crate::signals::Signal,
+    },
+    SignalUpdate {
+        id: usize,
+        signal: crate::signals::Signal,
+        parameter: u8,
+        control: Box<Control>,
+    },
     Scene(Scene),
     Clear,
     Quantize(f64),
@@ -378,6 +407,9 @@ pub struct World {
     sequences: Vec<(u32, GraphicParameter, SequenceClock, ValueSequence)>,
     seconds: f64,
     quantize: f64,
+    signals: crate::signals::SignalBank,
+    signal_snapshot: Option<crate::signals::SignalSnapshot>,
+    signal_routes: Vec<(usize, u32, GraphicParameter, f64)>,
 }
 
 impl World {
@@ -392,12 +424,96 @@ impl World {
     ) -> Result<(), String> {
         self.seconds = seconds;
         match command {
+            GraphicsCommand::ResetSignals => {
+                self.signals.reset();
+                self.signal_snapshot = None;
+            }
+            GraphicsCommand::Modulate {
+                id,
+                target,
+                scale,
+                connect,
+            } => {
+                let SequenceTarget::Graphic {
+                    id: target_id,
+                    property,
+                } = target
+                else {
+                    return Err("Signal connection requires a graphics property".into());
+                };
+                target.validate()?;
+                if !scale.is_finite() || !(1.0..=2.0).contains(&scale) {
+                    return Err("Invalid signal connection scale".into());
+                }
+                self.signals
+                    .bind(id, -1000000.0, 1000000.0)
+                    .map_err(str::to_owned)?;
+                if !connect {
+                    self.signal_routes.retain(|entry| {
+                        !(entry.0 == id && entry.1 == target_id && entry.2 == property)
+                    });
+                    return Ok(());
+                }
+                let node = self
+                    .scene
+                    .nodes
+                    .iter()
+                    .find(|node| node.id == target_id)
+                    .ok_or("Signal connection geometry does not exist")?;
+                if !self
+                    .controls
+                    .iter()
+                    .any(|entry| entry.0 == target_id && entry.1 == property)
+                {
+                    if self.controls.len() == 64 {
+                        return Err("At most 64 graphics property controls are supported".into());
+                    }
+                    self.controls.push((
+                        target_id,
+                        property,
+                        Automation::constant(property.value(node)),
+                    ));
+                }
+                self.signal_routes.retain(|entry| {
+                    !(entry.0 == id && entry.1 == target_id && entry.2 == property)
+                });
+                if connect {
+                    if self.signal_routes.len() == 64 {
+                        return Err("At most 64 signal connections are supported".into());
+                    }
+                    self.signal_routes.push((id, target_id, property, scale));
+                }
+            }
+            GraphicsCommand::SignalCreate { id, signal } => self
+                .signals
+                .create(id, signal, seconds)
+                .map_err(str::to_owned)?,
+            GraphicsCommand::SignalUpdate {
+                id,
+                signal,
+                parameter,
+                control,
+            } => self
+                .signals
+                .update(
+                    id,
+                    signal,
+                    parameter,
+                    &control,
+                    crate::signals::SignalTime {
+                        position,
+                        seconds,
+                        quantize: self.quantize,
+                    },
+                )
+                .map_err(str::to_owned)?,
             GraphicsCommand::Quantize(grid) => self.quantize = grid,
             GraphicsCommand::Scene(mut scene) => {
                 scene.camera = self.scene.camera;
                 self.scene = scene;
             }
             GraphicsCommand::Clear => {
+                self.signal_routes.clear();
                 self.scene.visible = false;
                 self.scene.nodes.clear();
                 self.scene.root = None;
@@ -413,6 +529,21 @@ impl World {
                 parameter,
                 control,
             } => {
+                let (min, max) = parameter.bounds();
+                match &*control {
+                    Control::Signal(signal) => self
+                        .signals
+                        .bind_source(*signal, min, max)
+                        .map_err(str::to_owned)?,
+                    Control::Pattern(pattern) => {
+                        if let Some(signal) = pattern.signal {
+                            self.signals
+                                .bind_source(signal, min, max)
+                                .map_err(str::to_owned)?;
+                        }
+                    }
+                    _ => {}
+                }
                 if let Control::Pattern(pattern) = *control {
                     pattern.schedule.validate()?;
                     let sequence = ValueSequence::new(pattern);
@@ -451,6 +582,22 @@ impl World {
                 action,
                 delay,
             } => {
+                if matches!(target, SequenceTarget::Signal { .. }) {
+                    self.signals
+                        .control(
+                            target,
+                            number,
+                            action,
+                            delay,
+                            crate::signals::SignalTime {
+                                position,
+                                seconds,
+                                quantize: self.quantize,
+                            },
+                        )
+                        .map_err(str::to_owned)?;
+                    return Ok(());
+                }
                 let mut found = false;
                 target.validate()?;
                 Schedule {
@@ -493,6 +640,16 @@ impl World {
     }
     pub fn tick_with_tempo(&mut self, position: f64, seconds: f64, bpm: f64) -> Result<(), String> {
         self.seconds = seconds;
+        self.signals
+            .tick(position, seconds, bpm, self.quantize)
+            .map_err(str::to_owned)?;
+        if let Some(snapshot) = self.signal_snapshot {
+            self.signals.use_snapshot(snapshot);
+        }
+        let snapshot = self.signals.snapshot();
+        for (_, _, _, sequence) in &mut self.sequences {
+            sequence.resolve_shared(snapshot, seconds);
+        }
         for (id, parameter, clock, sequence) in &mut self.sequences {
             if let Some(value) = sequence.tick(clock, position, seconds, bpm, self.quantize) {
                 let control = Automation::constant(value);
@@ -510,13 +667,38 @@ impl World {
             }
         }
         for (id, parameter, control) in &mut self.controls {
+            control.resolve_shared(snapshot, seconds);
             if let Some(node) = self.scene.nodes.iter_mut().find(|node| node.id == *id) {
                 parameter.apply(node, control.value(position, seconds))?;
+            }
+            for (index, (_, id, parameter, _)) in self.signal_routes.iter().enumerate() {
+                if self.signal_routes[..index]
+                    .iter()
+                    .any(|entry| entry.1 == *id && entry.2 == *parameter)
+                {
+                    continue;
+                }
+                let delta: f64 = self
+                    .signal_routes
+                    .iter()
+                    .filter(|entry| entry.1 == *id && entry.2 == *parameter)
+                    .map(|entry| snapshot.values[entry.0].unwrap_or(0.0) * entry.3)
+                    .sum();
+                if let Some(node) = self.scene.nodes.iter_mut().find(|node| node.id == *id) {
+                    let (min, max) = parameter.bounds();
+                    parameter.apply(node, (parameter.value(node) + delta).clamp(min, max))?;
+                }
             }
         }
         self.scene.sync_preview();
         self.scene.uniform(seconds as f32, 1.0)?;
         Ok(())
+    }
+    pub fn set_signal_snapshot(&mut self, snapshot: Option<crate::signals::SignalSnapshot>) {
+        self.signal_snapshot = snapshot;
+    }
+    pub fn set_sample_rate(&mut self, rate: u32) {
+        self.signals.set_sample_rate(rate);
     }
 }
 
@@ -524,6 +706,71 @@ impl World {
 mod tests {
     use super::*;
     use crate::scripting::Runtime;
+
+    #[test]
+    fn t11_audio_snapshots_share_phase_without_overriding_new_graph_versions() {
+        let mut runtime = Runtime::new().unwrap();
+        let program = runtime
+            .evaluate("var a=gen(.5+cycle(1)*.25),s=Synth(),b=Box().render();s.gain=a;b.size=a;")
+            .unwrap();
+        let mut engine = crate::engine::Engine::new(8000).unwrap();
+        let mut world = World::default();
+        world.set_sample_rate(8000);
+        for command in program.audio {
+            engine.apply(command).unwrap();
+        }
+        for command in program.graphics {
+            world.apply_at(command, 0.0, 0.0).unwrap();
+        }
+        for _ in 0..2001 {
+            engine.next_frame();
+        }
+        let snapshot = engine.signal_snapshot();
+        world.set_signal_snapshot(Some(snapshot));
+        world.tick(0.0, 0.1).unwrap();
+        assert!(
+            (f64::from(world.scene.nodes[0].parameters[0]) - snapshot.values[0].unwrap()).abs()
+                < 1e-6
+        );
+        let program = runtime
+            .evaluate("Gibber.clear();a=gen(1);b=Box().render();b.size=a;")
+            .unwrap();
+        for command in program.graphics {
+            world.apply_at(command, 0.0, 0.0).unwrap();
+        }
+        world.set_signal_snapshot(Some(snapshot));
+        world.tick(0.0, 0.1).unwrap();
+        assert_eq!(world.scene.nodes[0].parameters[0], 1.0);
+    }
+
+    #[test]
+    fn t11_graphics_modulation_adds_to_sequences_without_accumulating() {
+        let mut runtime = Runtime::new().unwrap();
+        let program = runtime
+            .evaluate("var b=Box().render();b.size.seq([1],1/16);var a=gen(.25);a.connect(b.size);")
+            .unwrap();
+        let mut world = World::default();
+        for command in program.graphics {
+            world.apply(command, 0.0).unwrap();
+        }
+        for seconds in [0.0, 0.01, 0.1, 0.5] {
+            world.tick(seconds / 2.0, seconds).unwrap();
+            assert_eq!(world.scene.nodes[0].parameters[0], 1.25);
+        }
+        for command in runtime
+            .evaluate("Graphics.clear();b.render();a.connect(b.size);")
+            .unwrap()
+            .graphics
+        {
+            world.apply(command, 0.0).unwrap();
+        }
+        world.tick(0.0, 0.6).unwrap();
+        assert_eq!(world.scene.nodes[0].parameters[0], 1.25);
+        world.apply(GraphicsCommand::Clear, 0.0).unwrap();
+        assert!(world.signal_routes.is_empty());
+        world.tick(0.0, 0.6).unwrap();
+        assert_eq!(world.signals.snapshot().values[0], Some(0.25));
+    }
 
     #[test]
     fn csg_graphs_and_transforms_compile_in_postfix_order() {

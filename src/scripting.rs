@@ -4,7 +4,7 @@ use std::{
     sync::Arc,
 };
 
-use boa_engine::{Context, Source};
+use boa_engine::{Context, JsNativeError, JsString, JsValue, NativeFunction, Source, js_string};
 use serde::{Deserialize, Serialize};
 
 use crate::{
@@ -73,6 +73,22 @@ pub enum Root {
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(tag = "op", rename_all = "lowercase", deny_unknown_fields)]
 pub enum ScriptCommand {
+    Modulate {
+        id: usize,
+        target: SequenceTarget,
+        scale: f64,
+        connect: bool,
+    },
+    SignalCreate {
+        id: usize,
+        expression: RawSignal,
+    },
+    SignalUpdate {
+        id: usize,
+        expression: RawSignal,
+        parameter: u8,
+        control: RawControl,
+    },
     Tempo {
         bpm: f64,
     },
@@ -585,6 +601,78 @@ impl Program {
         let mut last_camera = None;
         for command in commands {
             let audio = match command {
+                ScriptCommand::Modulate {
+                    id: slot,
+                    target,
+                    scale,
+                    connect,
+                } => {
+                    id(slot, crate::signals::MAX_SIGNALS, "Signal")?;
+                    target.validate()?;
+                    range(scale, 1.0, 2.0, "Signal connection scale")?;
+                    match target {
+                        SequenceTarget::Param {
+                            effect, parameter, ..
+                        } if matches!(parameter, Parameter::Gain | Parameter::Pan)
+                            || !effect && matches!(parameter, Parameter::Frequency) =>
+                        {
+                            Some(AudioCommand::Modulate {
+                                id: slot,
+                                target,
+                                scale,
+                                connect,
+                            })
+                        }
+                        SequenceTarget::Graphic { .. } => {
+                            program.graphics.push(GraphicsCommand::Modulate {
+                                id: slot,
+                                target,
+                                scale,
+                                connect,
+                            });
+                            None
+                        }
+                        _ => return Err("Unsupported signal connection target".into()),
+                    }
+                }
+                ScriptCommand::SignalCreate {
+                    id: slot,
+                    expression,
+                } => {
+                    id(slot, crate::signals::MAX_SIGNALS, "Signal")?;
+                    let signal = expression.compile(-1_000_000.0, 1_000_000.0)?;
+                    program
+                        .graphics
+                        .push(GraphicsCommand::SignalCreate { id: slot, signal });
+                    Some(AudioCommand::SignalCreate { id: slot, signal })
+                }
+                ScriptCommand::SignalUpdate {
+                    id: slot,
+                    expression,
+                    parameter,
+                    control,
+                } => {
+                    id(slot, crate::signals::MAX_SIGNALS, "Signal")?;
+                    id(
+                        usize::from(parameter),
+                        crate::signals::MAX_NODES,
+                        "Signal parameter",
+                    )?;
+                    let signal = expression.compile(-1_000_000.0, 1_000_000.0)?;
+                    let control = control.compile(-1_000_000.0, 1_000_000.0)?;
+                    program.graphics.push(GraphicsCommand::SignalUpdate {
+                        id: slot,
+                        signal,
+                        parameter,
+                        control: Box::new(control),
+                    });
+                    Some(AudioCommand::SignalUpdate {
+                        id: slot,
+                        signal,
+                        parameter,
+                        control,
+                    })
+                }
                 ScriptCommand::Tempo { bpm } => {
                     range(bpm, 20.0, 400.0, "BPM")?;
                     Some(AudioCommand::Tempo(bpm))
@@ -1010,6 +1098,14 @@ impl Program {
                         delay,
                     }
                     .validate()?;
+                    if matches!(target, SequenceTarget::Signal { .. }) {
+                        program.graphics.push(GraphicsCommand::SequenceControl {
+                            target,
+                            number,
+                            action,
+                            delay,
+                        });
+                    }
                     if matches!(
                         target,
                         SequenceTarget::Graphic { .. } | SequenceTarget::Shape { .. }
@@ -1152,6 +1248,7 @@ impl Program {
                 ScriptCommand::Clear => {
                     program.scene = Some(Scene::default());
                     program.graphics.push(GraphicsCommand::Clear);
+                    program.graphics.push(GraphicsCommand::ResetSignals);
                     Some(AudioCommand::Clear)
                 }
                 ScriptCommand::GraphicClear => {
@@ -1185,6 +1282,35 @@ impl Runtime {
             .runtime_limits_mut()
             .set_loop_iteration_limit(10_000);
         context.runtime_limits_mut().set_recursion_limit(128);
+        context
+            .register_global_builtin_callable(
+                js_string!("__ribberSignalBounds"),
+                3,
+                NativeFunction::from_fn_ptr(|_, args, context| {
+                    let source = args
+                        .first()
+                        .ok_or_else(|| {
+                            JsNativeError::typ().with_message("Signal expression is required")
+                        })?
+                        .to_string(context)?
+                        .to_std_string_escaped();
+                    let min = args
+                        .get(1)
+                        .map_or(Ok(-1_000_000.0), |value| value.to_number(context))?;
+                    let max = args
+                        .get(2)
+                        .map_or(Ok(1_000_000.0), |value| value.to_number(context))?;
+                    let raw: RawSignal = serde_json::from_str(&source)
+                        .map_err(|error| JsNativeError::typ().with_message(error.to_string()))?;
+                    let signal = raw
+                        .compile(min, max)
+                        .map_err(|error| JsNativeError::range().with_message(error))?;
+                    let bounds = serde_json::to_string(&signal.bounds)
+                        .map_err(|error| JsNativeError::typ().with_message(error.to_string()))?;
+                    Ok(JsValue::from(JsString::from(bounds)))
+                }),
+            )
+            .map_err(|error| format!("Cannot initialize signal validation: {error}"))?;
         context
             .eval(Source::from_bytes(include_str!("bootstrap.js")))
             .map_err(|error| format!("Cannot initialize JavaScript: {error}"))?;
@@ -1638,7 +1764,6 @@ mod tests {
             "Synth().gain.fade(0,1,0);",
             "Synth().gain.fade(0,1,1,2);",
             "Synth().gain=gen(cycle(btof(Math.random())));",
-            "var ramp=phasor(1,0,{min:0});Synth().pan=gen(ramp);",
         ] {
             assert!(
                 Runtime::new().unwrap().evaluate(source).is_err(),

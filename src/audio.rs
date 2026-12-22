@@ -27,6 +27,9 @@ struct Shared {
     dc_blocker: AtomicBool,
     command_error: AtomicBool,
     sample_rate: u32,
+    signal_values: [AtomicU64; crate::signals::MAX_SIGNALS],
+    signal_versions: [AtomicU64; crate::signals::MAX_SIGNALS],
+    signal_epoch: AtomicU64,
 }
 
 impl Default for Shared {
@@ -43,11 +46,43 @@ impl Default for Shared {
             dc_blocker: AtomicBool::new(false),
             command_error: AtomicBool::new(false),
             sample_rate: 48_000,
+            signal_values: std::array::from_fn(|_| AtomicU64::new(0)),
+            signal_versions: std::array::from_fn(|_| AtomicU64::new(0)),
+            signal_epoch: AtomicU64::new(0),
         }
     }
 }
 
 impl Shared {
+    fn publish_signals(&self, snapshot: crate::signals::SignalSnapshot) {
+        self.signal_epoch.fetch_add(1, Ordering::AcqRel);
+        for id in 0..crate::signals::MAX_SIGNALS {
+            self.signal_values[id].store(
+                snapshot.values[id].unwrap_or(0.0).to_bits(),
+                Ordering::Relaxed,
+            );
+            self.signal_versions[id].store(snapshot.versions[id], Ordering::Relaxed);
+        }
+        self.signal_epoch.fetch_add(1, Ordering::Release);
+    }
+    fn signal_snapshot(&self) -> Option<crate::signals::SignalSnapshot> {
+        let generation = self.generation.load(Ordering::Acquire);
+        if self.clock_generation.load(Ordering::Acquire) != generation {
+            return None;
+        }
+        let epoch = self.signal_epoch.load(Ordering::Acquire);
+        if !epoch.is_multiple_of(2) {
+            return None;
+        }
+        let versions = std::array::from_fn(|id| self.signal_versions[id].load(Ordering::Acquire));
+        let values = std::array::from_fn(|id| {
+            (versions[id] != 0)
+                .then(|| f64::from_bits(self.signal_values[id].load(Ordering::Acquire)))
+        });
+        (epoch == self.signal_epoch.load(Ordering::Acquire)
+            && generation == self.generation.load(Ordering::Acquire))
+        .then_some(crate::signals::SignalSnapshot { values, versions })
+    }
     fn clock(&self) -> ClockSnapshot {
         let mut clock = ClockSnapshot {
             volume: f64::from_bits(self.volume.load(Ordering::Acquire)),
@@ -235,12 +270,15 @@ impl AudioOutput {
     pub fn clock(&self) -> ClockSnapshot {
         self.shared.clock()
     }
+    pub fn signal_snapshot(&self) -> Option<crate::signals::SignalSnapshot> {
+        self.shared.signal_snapshot()
+    }
     pub fn errors(&self) -> impl Iterator<Item = String> + '_ {
         self.errors.try_iter().map(|error| error.to_string()).chain(
             self.shared
                 .command_error
                 .swap(false, Ordering::AcqRel)
-                .then(|| "Rejected cyclic audio effect routing".to_owned()),
+                .then(|| "Rejected native audio routing or signal controls".to_owned()),
         )
     }
 }
@@ -355,6 +393,12 @@ where
                         frame[0] = T::from_sample(left);
                         frame[1] = T::from_sample(right);
                     }
+                    if engine.take_signal_error() {
+                        shared.command_error.store(true, Ordering::Release);
+                        shared.generation.fetch_add(1, Ordering::AcqRel);
+                        engine.reset();
+                    }
+                    shared.publish_signals(engine.signal_snapshot());
                 }
                 shared
                     .position
@@ -753,5 +797,76 @@ mod tests {
         producer.push(next.clone()).unwrap();
         consume(&mut consumer, &mut engine, &shared, &mut generation);
         assert!((0..1000).any(|_| engine.next_sample().abs() > 0.001));
+    }
+    #[test]
+    fn t11_signal_publication_rejects_partial_and_stale_generations() {
+        let shared = Shared::default();
+        let mut engine = Engine::new(8000).unwrap();
+        for command in Runtime::new().unwrap().evaluate("gen(.5);").unwrap().audio {
+            engine.apply(command).unwrap();
+        }
+        engine.next_frame();
+        shared.publish_signals(engine.signal_snapshot());
+        assert_eq!(shared.signal_snapshot().unwrap().values[0], Some(0.5));
+        shared.signal_epoch.fetch_add(1, Ordering::AcqRel);
+        assert!(shared.signal_snapshot().is_none());
+        shared.signal_epoch.fetch_add(1, Ordering::Release);
+        shared.generation.store(1, Ordering::Release);
+        assert!(shared.signal_snapshot().is_none());
+    }
+
+    #[test]
+    fn t11_shared_graphs_connections_and_parameter_sequences_fit_the_small_audio_stack() {
+        let mut runtime = Runtime::new().unwrap();
+        let mut engine = Box::new(Engine::new(8000).unwrap());
+        for command in runtime
+            .evaluate("var s=Synth();s.note(0);var graphs=[];")
+            .unwrap()
+            .audio
+        {
+            engine.apply(command).unwrap();
+        }
+        let mut batches = Vec::new();
+        for _ in 0..2 {
+            let program = runtime
+                .evaluate(
+                    "for(var i=0;i<32;i++){var a=gen(beats(4));a.connect(s.gain);graphs.push(a);}",
+                )
+                .unwrap();
+            batches.push(Arc::new(CommandBatch::new(&program.audio).unwrap()));
+        }
+        for start in [0, 32] {
+            let program = runtime
+                .evaluate(&format!(
+                    "for(var i={start};i<{};i++)graphs[i].p0.seq([.5,1],1/16);",
+                    start + 32
+                ))
+                .unwrap();
+            batches.push(Arc::new(CommandBatch::new(&program.audio).unwrap()));
+        }
+        let (mut producer, mut consumer) = RingBuffer::new(8);
+        for batch in &batches {
+            producer.push(batch.clone()).unwrap();
+        }
+        std::thread::Builder::new()
+            .name("t11-shared-audio-capacity".into())
+            .stack_size(128 * 1024)
+            .spawn(move || {
+                let shared = Shared::default();
+                consume(&mut consumer, &mut engine, &shared, &mut 0);
+                assert!(!shared.command_error.load(Ordering::Acquire));
+                for _ in 0..1000 {
+                    assert!(engine.next_frame().iter().all(|sample| sample.is_finite()));
+                    shared.publish_signals(engine.signal_snapshot());
+                }
+                assert!(!engine.take_signal_error());
+                assert_eq!(engine.signal_snapshot().values.iter().flatten().count(), 64);
+                engine.reset();
+                assert!(engine.signal_snapshot().values.iter().all(Option::is_none));
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+        assert!(batches.iter().all(|batch| Arc::strong_count(batch) == 1));
     }
 }

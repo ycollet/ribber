@@ -8,6 +8,7 @@ var __ribberRoot = null;
 var __ribberPendingScene = null;
 var onframe = null;
 var __ribberSequences = [];
+var __ribberSignals = [];
 const _ = -987654321;
 var __ribberCompatibility="native";
 const __ribberTargets=new WeakMap();
@@ -32,7 +33,7 @@ function __ribberMethod(fn,name,maximum) {
 function __ribberGuard(object,name) {
   if(__ribberTargets.has(object))return object;
   if(__ribberPublicTargets.has(object))return __ribberPublicTargets.get(object);
-  const limits={note:1,notef:1,notec:1,chord:1,trigger:1,tidal:2,connect:2,disconnect:0,stop:0,dispose:0,
+  const limits={note:1,notef:1,notec:1,chord:1,trigger:1,tidal:2,connect:object.__gen?1:2,disconnect:object.__gen?1:0,stop:0,dispose:0,
     bus:0,render:0,translate:3,scale:1,rotate:4,color:3,material:1,lookAt:3,clear:0,
     pause:0,resume:0,start:1,btos:1,stob:1,mstos:1,btoms:1,toSamples:1,ms:1,samples:1,
     reverse:0,transpose:1,shuffle:0,spread:1};
@@ -106,24 +107,24 @@ function __ribberGeneratedExpression(value) {
   if(Array.isArray(value))return value.map(__ribberGeneratedExpression);
   return __ribberSignal("add",value,0);
 }
-function __ribberGenerated(value) {
+function __ribberGenerated(value,min=-1000000,max=1000000) {
   value=__ribberGeneratorValue(value);
   if(value && value.__sine) {
     const m=value.modulation;
     value=__ribberSignal("add",m.offset,__ribberSignal("mul",cycle(m.frequency),m.amplitude));
   }
-  if(value && value.__gen) return value.expression;
+  if(value && value.__gen) { value.__bind(min,max);return value.__shared(); }
   if(value && value.__signal) return value.expression;
   return null;
 }
-function __ribberGeneratedValues(values) {
+function __ribberGeneratedValues(values,min=-1000000,max=1000000) {
   values=__ribberGeneratorValue(values);
-  const signal=__ribberGenerated(values);
+  const signal=__ribberGenerated(values,min,max);
   if(signal)return {values:[0],signal,signals:[],signal_indices:[0]};
   const signals=[],signal_indices=[];
   values=__ribberArray(values,"sequence").map(value=>{
     value=__ribberGeneratorValue(value);
-    const generated=__ribberGenerated(value);
+    const generated=__ribberGenerated(value,min,max);
     signal_indices.push(generated ? signals.length : null);
     if(generated){signals.push(generated);return 0;}
     return value;
@@ -244,7 +245,8 @@ function __ribberDegree(n,limit=28) {
 }
 function __ribberControl(value, min, max) {
   if (value && value.__gen) {
-    return {kind:"signal", expression:value.expression};
+  value.__bind(min,max);
+  return {kind:"signal", expression:value.__shared()};
   }
   if (value && value.__lfo) {
     __ribberNumber(value.frequency, "LFO frequency", 0, 100);
@@ -256,8 +258,10 @@ function __ribberControl(value, min, max) {
 }
 function __ribberTimeControl(value,min,max) {
   if(value && value.__gen) {
+    const scale=60/Clock.bpm;
+    value.__bind(min/scale,max/scale);
     const scaled=__ribberSignal("mul",
-      {__signal:true,expression:value.expression},60/Clock.bpm);
+      {__signal:true,expression:value.__shared()},scale);
     return __ribberControl(gen(scaled),min,max);
   }
   if(value && value.__lfo) {
@@ -274,9 +278,12 @@ function __ribberProperty(object, name, initial, min, max, send, musicalTime=fal
   number.valueOf = () => current;
   number.toJSON = () => current;
   number.toString = () => String(current);
+  if(target && ["param","graphic"].includes(target.kind))
+    Object.defineProperty(number,"__modulationTarget",{value:{target,min,max,check:()=>object.__check && object.__check(),
+      scale:name==="pan" && object.__compatibility==="upstream"?2:1}});
   number.seq = (values, durations = null,sequenceId=0,startDelay=0,...extra) => {
     const schedule=__ribberSchedule(sequenceId,startDelay,extra);
-    const generated=__ribberGeneratedValues(values);
+    const generated=__ribberGeneratedValues(values,min,max);
     const {signal,signals,signal_indices}=generated;
     values=generated.values;
     const whole_notes=[];
@@ -421,20 +428,108 @@ function __ribberSignal(op, left, right) {
     if (value && (value.__signal || value.__gen)) return value.expression;
     return {op:"constant",value:__ribberNumber(Number(value),"signal constant",-1000000,1000000)};
   };
-  const expression = ["add","sub","mul","div"].includes(op)
+  const expression = ["add","sub","mul","div","min","max","greater"].includes(op)
     ? {op,left:node(left),right:node(right)} : {op,value:node(left)};
   return {__signal:true,expression,valueOf(){throw new TypeError("Use signal arithmetic inside gen(...)");}};
 }
 function gen(value) {
+  if(value && value.__gen)return value;
   const expression = value && (value.__signal || value.__gen) ? value.expression
     : {op:"constant",value:__ribberNumber(Number(value),"gen constant",-1000000,1000000)};
-  return {__gen:true,expression};
+  const tree=JSON.parse(JSON.stringify(expression)),nodes=[];
+  function visit(node) {
+    if(node.op==="constant" || node.op==="parameter") {
+      node.op="parameter";node.min=node.min===undefined?node.value:node.min;
+      node.max=node.max===undefined?node.value:node.max;
+      nodes.push(node);return;
+    }
+    for(const child of Object.values(node))if(child && typeof child==="object")visit(child);
+  }
+  visit(tree);
+  __ribberSignalBounds(JSON.stringify(tree),-1000000,1000000);
+  if(__ribberSignals.length===64)throw new RangeError("At most 64 shared signals; clear the session to reclaim them");
+  const id=__ribberSignals.length,bindings=[],routes=[];
+  let alive=true;
+  const signal={__gen:true,__id:id,__check(){if(!alive)throw new Error("This signal was cleared");},
+    __forget(target){for(let index=routes.length-1;index>=0;index--)
+      if(target===null ? routes[index].target.kind==="graphic" :
+        __ribberMatchesSequence(target,routes[index].target))routes.splice(index,1);},
+    __retire(){alive=false;},__shared(){return {op:"shared",id,expression:JSON.parse(JSON.stringify(signal.expression))};},
+    connect(parameter){
+      signal.__check();
+      const endpoint=parameter && parameter.__modulationTarget;
+      if(!endpoint)throw new TypeError("Signal connect expects an audio or graphics property");
+      endpoint.check();
+      if(endpoint.target.kind==="param" && (!["gain","pan","frequency"].includes(endpoint.target.parameter) ||
+          endpoint.target.effect && endpoint.target.parameter==="frequency"))
+        throw new TypeError("Audio signal connections support gain, pan, and synth frequency");
+      signal.__bind(-1000000,1000000);
+      if(!routes.some(route=>JSON.stringify(route.target)===JSON.stringify(endpoint.target))) {
+        __ribberCommands.push({op:"modulate",id,target:endpoint.target,scale:endpoint.scale,connect:true});
+        routes.push(endpoint);
+      }
+      return __ribberPublic(signal);
+    },
+    disconnect(parameter){
+      signal.__check();
+      const endpoint=parameter===undefined?null:parameter && parameter.__modulationTarget;
+      if(parameter!==undefined && !endpoint)throw new TypeError("Signal disconnect expects an audio or graphics property");
+      for(let index=routes.length-1;index>=0;index--)if(!endpoint || JSON.stringify(routes[index].target)===JSON.stringify(endpoint.target)) {
+        __ribberCommands.push({op:"modulate",id,target:routes[index].target,scale:routes[index].scale,connect:false});
+        routes.splice(index,1);
+      }
+      return __ribberPublic(signal);
+    },
+    __bind(min,max){
+      signal.__check();__ribberSignalBounds(JSON.stringify(signal.expression),min,max);
+      if(!bindings.some(bounds=>bounds[0]===min && bounds[1]===max))bindings.push([min,max]);
+    }};
+  Object.defineProperty(signal,"expression",{value:tree});
+  Object.defineProperty(signal,"__parameterCount",{value:nodes.length});
+  __ribberCommands.push({op:"signalcreate",id,expression:JSON.parse(JSON.stringify(tree))});
+  __ribberSignals.push(signal);
+  nodes.forEach((node,index)=>{
+    __ribberProperty(signal,"p"+index,node.value,-1000000,1000000,control=>{
+      signal.__check();
+      let low,high,current=node.value;
+      if(control.kind==="value"){low=high=current=control.value;}
+      else if(control.kind==="pattern"){
+        if(control.signal || control.signals.length)throw new TypeError("Signal parameters require numeric patterns");
+        const values=control.values.filter(value=>value!==null);
+        low=Math.min(current,...values);high=Math.max(current,...values);
+      } else if(control.kind==="fade"){low=Math.min(control.from,control.to);high=Math.max(control.from,control.to);current=control.from;}
+      else if(control.kind==="lfo"){low=control.modulation.offset-Math.abs(control.modulation.amplitude);high=control.modulation.offset+Math.abs(control.modulation.amplitude);}
+      else throw new TypeError("Signal parameters require numbers, numeric patterns, LFOs, or fades");
+      const previous={value:node.value,min:node.min,max:node.max};
+      node.value=current;node.min=Math.min(node.min,low);node.max=Math.max(node.max,high);
+      try {
+        __ribberSignalBounds(JSON.stringify(tree),-1000000,1000000);
+        for(const [min,max] of bindings)__ribberSignalBounds(JSON.stringify(tree),min,max);
+      } catch(error) {Object.assign(node,previous);throw error;}
+      __ribberCommands.push({op:"signalupdate",id,expression:JSON.parse(JSON.stringify(tree)),parameter:index,control});
+    },false,{kind:"signal",id,parameter:index});
+  });
+  return __ribberGuard(signal,"gen");
 }
 function cycle(frequency=1) { return __ribberSignal("cycle",frequency); }
-function beats(period=1) { return __ribberSignal("ramp",btof(period)); }
-function phasor(frequency=1,...extra) {
-  if(extra.length) throw new RangeError("phasor supports only one frequency argument");
-  return __ribberSignal("phasor",frequency);
+function beats(period=1) { return phasor(btof(period),0,{min:0,max:1}); }
+function phasor(frequency=1,reset=0,options={}) {
+  __ribberOptions(options,"phasor",["min","max"]);
+  const min=options.min===undefined?-1:__ribberNumber(options.min,"phasor min",-1000000,1000000);
+  const max=options.max===undefined?1:__ribberNumber(options.max,"phasor max",-1000000,1000000);
+  if(min>=max)throw new RangeError("phasor max must exceed min");
+  const node=value=>__ribberSignal("add",value,0).expression.left;
+  return {__signal:true,expression:{op:"oscillator",value:node(frequency),reset:node(reset),min,max}};
+}
+function accum(increment=1/48000,reset=0,options={}) {
+  __ribberOptions(options,"accum",[]);
+  const node=value=>__ribberSignal("add",value,0).expression.left;
+  return {__signal:true,expression:{op:"accum",value:node(increment),reset:node(reset)}};
+}
+function noise(){return {__signal:true,expression:{op:"noise"}};}
+function sah(value,trigger,threshold=0) {
+  const node=value=>__ribberSignal("add",value,0).expression.left;
+  return {__signal:true,expression:{op:"sah",value:node(value),trigger:node(trigger),threshold:node(threshold)}};
 }
 
 function __ribberHarmony(value) {
@@ -619,6 +714,25 @@ function __ribberFx(owners,owner) {
 }
 
 function lfo(frequency = 1, amplitude = 1, offset = 0, waveform = "sine") {
+  if(typeof frequency==="string") {
+    const type=frequency,f=arguments[1]===undefined?2:arguments[1],
+      a=arguments[2]===undefined?.5:arguments[2],b=arguments[3]===undefined?.5:arguments[3];
+    __ribberNumber(f,"LFO frequency",0,100);__ribberNumber(a,"LFO amplitude",-20000,20000);__ribberNumber(b,"LFO offset",-20000,20000);
+    if(!["sine","triangle","tri","saw","square","noise"].includes(type))throw new RangeError("Unsupported LFO waveform");
+    const oscillator={__signal:true,expression:{op:"wave",value:{op:"constant",value:f},waveform:type==="tri"?"triangle":type}};
+    let expression=__ribberSignal("add",b,__ribberSignal("mul",oscillator,a));
+    const shouldRound=arguments[4]===undefined?false:arguments[4];
+    if(typeof shouldRound!=="boolean")throw new TypeError("LFO rounding expects a boolean");
+    if(shouldRound)expression=__ribberSignal("round",expression);
+    const signal=gen(expression);
+    Object.defineProperties(__ribberTarget(signal),{
+      bias:{get:()=>signal.p0,set:value=>{signal.p0=value;}},
+      frequency:{get:()=>signal.p1,set:value=>{signal.p1=value;}},
+      gain:{get:()=>signal.p2,set:value=>{signal.p2=value;}},
+    });
+    return signal;
+  }
+  if(arguments.length>4)throw new TypeError("Numeric-first LFOs accept at most four arguments");
   __ribberNumber(frequency,"LFO frequency",0,100);
   __ribberNumber(amplitude,"LFO amplitude",-20000,20000);
   __ribberNumber(offset,"LFO offset",-20000,20000);
@@ -824,7 +938,7 @@ function __ribberSynth(preset={},options,convertTime=true,name="Synth",catalog=_
     check();
     const schedule=__ribberSchedule(sequenceId,startDelay,extra);
     let modulation=null;
-    const generated=__ribberGeneratedValues(values);
+    const generated=__ribberGeneratedValues(values,-limits.degree,limits.degree);
     const {signal,signals,signal_indices}=generated;
     values=generated.values.map(value=>value===null || value===_ ? null : degree(value));
     const rhythm=__ribberRhythm(durations);
@@ -842,7 +956,8 @@ function __ribberSynth(preset={},options,convertTime=true,name="Synth",catalog=_
     }
     entry.seq=function(values,durations=1/4,sequenceId=0,startDelay=0,...extra) {
       check();
-      const schedule=__ribberSchedule(sequenceId,startDelay,extra),generated=__ribberGeneratedValues(values);
+      const schedule=__ribberSchedule(sequenceId,startDelay,extra),
+        generated=__ribberGeneratedValues(values,frequency?20:-limits.degree,frequency?10000:limits.degree);
       const {signal,signals,signal_indices}=generated;
       values=generated.values.map((value,index)=>value===null||value===_?null:
         signal||signal_indices[index]!==null?frequency?20:0:validate(value));
@@ -876,7 +991,7 @@ function __ribberSynth(preset={},options,convertTime=true,name="Synth",catalog=_
     const signals=Array.isArray(values) && values.length &&
       values.some(value=>value && (value.__gen || value.__signal)) &&
       values.every(value=>typeof value==="number" || value && (value.__gen || value.__signal))
-      ? values.map(value=>__ribberGenerated(value) || {op:"constant",value:degree(value)}) : [];
+      ? values.map(value=>__ribberGenerated(value,-limits.degree,limits.degree) || {op:"constant",value:degree(value)}) : [];
     if(signals.length) values=[Array(signals.length).fill(0)];
     values=__ribberArray(values,"chord").map(notes=>{
       if(notes===null || notes===_)return [];
@@ -921,6 +1036,7 @@ function __ribberSynth(preset={},options,convertTime=true,name="Synth",catalog=_
     dispose() {
       check(); alive=false; __ribberSynths[id]=null;
       __ribberRetireSequences(target=>__ribberMatchesSequence({kind:"synth",id},target));
+      __ribberSignals.forEach(signal=>signal.__forget({kind:"synth",id}));
       __ribberCommands.push({op:"dispose",id});
       __ribberReleaseFxOwners([synth]);
       return synth;
@@ -1259,6 +1375,7 @@ function __ribberEffect(kind,options={},overrides) {
       }
       for(const collection of effect.__fxCollections)collection.__retire(effect);
       alive=false;__ribberEffects[id]=null;
+      __ribberSignals.forEach(signal=>signal.__forget({kind:"effect",id}));
       __ribberRetireSequences(target=>__ribberMatchesSequence({kind:"effect",id},target));
       for (const source of [...__ribberSynths,...__ribberEffects]) {
         if (!source) continue;
@@ -1450,6 +1567,7 @@ function __ribberCommitCamera(){__ribberCommands.push({op:"camera",camera:{...__
 var Graphics={camera:{pos:{},lookAt(x=0,y=0,z=0){__ribberCamera.target=[x,y,z].map(n=>__ribberNumber(n,"camera target",-20,20));__ribberCommitCamera();}}};
 Graphics.clear=()=>{
   __ribberFlushScene();__ribberRetireSequences(target=>target.kind==="graphic");
+  __ribberSignals.forEach(signal=>signal.__forget(null));
   __ribberRoot=null;__ribberCommands.push({op:"graphicclear"});
 };
 for(const [index,name] of ["x","y","z"].entries()){
@@ -1471,6 +1589,7 @@ var Gibber={
     __ribberRetireSequences(()=>true);
     __ribberSynths.forEach(synth=>{if(synth)synth.__retire();});
     __ribberEffects.forEach(effect=>{if(effect)effect.__retire();});
+    __ribberSignals.forEach(signal=>signal.__retire());__ribberSignals.length=0;
     __ribberSynths.fill(null);__ribberEffects.fill(null);
     __ribberRoot=null;onframe=null;
     __ribberCommands.push({op:"clear"});
@@ -1489,8 +1608,8 @@ Graphics=__ribberGuard(Graphics,"Graphics");
 Gibber=__ribberGuard(Gibber,"Gibber");
 for(const [name,maximum] of Object.entries({Synth:2,Monosynth:2,FM:2,PolySynth:2,PolyFM:2,PolyMono:2,
   Sine:1,Pluck:1,Conga:1,PolyConga:1,Kick:2,Snare:2,Hat:1,Drums:1,Sampler:2,
-  Delay:2,Reverb:2,Freeverb:2,Filter:1,Distortion:2,BitCrusher:1,Bus2:2,Pattern:1,Euclid:3,lfo:4,sine:3,gen:1,cycle:1,beats:1,
-  phasor:1,btof:1,btos:1,stob:1,mstos:1,btoms:1,ms:1,samples:1,time:1,Material:2,Sphere:1,Box:3,
+  Delay:2,Reverb:2,Freeverb:2,Filter:1,Distortion:2,BitCrusher:1,Bus2:2,Pattern:1,Euclid:3,lfo:5,sine:3,gen:1,cycle:1,beats:1,
+  phasor:3,accum:3,noise:0,sah:3,btof:1,btos:1,stob:1,mstos:1,btoms:1,ms:1,samples:1,time:1,Material:2,Sphere:1,Box:3,
   Torus:2,Union:2,Difference:2,Intersection:2,SmoothUnion:3})) {
   globalThis[name]=__ribberArity(globalThis[name],name,maximum);
 }

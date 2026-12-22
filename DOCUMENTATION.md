@@ -389,7 +389,7 @@ Signals run in Rust, without JavaScript in the audio callback.
 For example, `gen(phasor(btof(4)))` produces the upstream bipolar ramp over four quarter notes.
 `beats` starts at zero and wraps within `[0, 1)`.
 For example, `gen((1 - beats(4)) * 16)` produces the upstream descending arpeggio ramp.
-General signal-valued note sequences remain a separate compatibility task.
+Note sequences sample shared signals when each note triggers.
 `btof(4)` returns `0.5` Hz at 120 BPM; it does not produce a ramp.
 
 `beats` and `btof` capture the tempo when created, matching the pinned implementation.
@@ -449,6 +449,62 @@ For example, click **Reset**, then rerun `s=Synth();s.gain=gen(beats(4))`.
 `Gibber.clear()` clears signals without rewinding transport.
 Frame callbacks use transport seconds, unlike upstream's browser timestamp.
 For example, `onframe=t=>shape.rotate(t*30)` pauses with the transport.
+
+### Shared signals and additive modulation
+
+`gen` creates one bounded native graph.
+Audio evaluates each graph once per sample, before sequencers and property controls.
+Shared consumers use the same value, even when they start at different times.
+For example, `a=gen(.5+cycle(1)*.25);s.gain=a;b.size=a` shares one oscillator.
+
+`accum(increment, reset)` adds the increment for each audio sample and wraps within `[0,1)`.
+For example, `gen(accum(.00001))` creates a slow ramp.
+`phasor(frequency, reset, {min,max})` uses hertz and configurable bounds.
+For example, `gen(phasor(1,0,{min:0,max:1}))` creates a unipolar one-second ramp.
+Reset values at least one hold these ramps at their minimum.
+`noise()` produces deterministic unipolar random values.
+For example, `gen(noise()*6)` produces bounded random note degrees.
+`sah(value, trigger, threshold)` captures only when the trigger crosses above the threshold.
+For example, `gen(sah(noise()*10,noise(),.99))` holds random degrees between crossings.
+Arithmetic also supports `abs`, `floor`, `round`, `min`, `max`, and `gt`.
+For example, `gen(max(0,cycle(1)))` removes negative oscillator values.
+
+Captured numbers become mutable parameters in expression order.
+Oscillator reset inputs also occupy parameter slots.
+For example, `a=gen(7+accum(.00001)*7)` exposes bias `p0`, increment `p1`, reset `p2`, and amplitude `p3`.
+Parameters support numeric assignments, sequences, and fades without resetting graph phase.
+For example, `a.p0=0;a.p1=.00005;a.p3=14` changes the same running graph.
+Historical parameter ranges remain validated because stopped sequence handles can restart.
+Every consumer limits future updates; invalid changes report errors before native command submission.
+For example, `s.gain=gen(.5)` cannot later accept a parameter value of `2`.
+Native note degrees remain within `[-28,28]`.
+The final `arp.js` amplitude sequence reaches `32`; use upstream compatibility before creating its instrument.
+
+Waveform-first LFOs support sine, saw, square, triangle, and noise.
+For example, `a=lfo('sine',4,40,0)` creates vibrato with zero bias.
+Aliases `frequency`, `gain`, and `bias` expose its mutable parameters.
+For example, `a.frequency.seq([2,4,8],1)` changes speed without restarting phase.
+The optional fifth argument rounds output values.
+For example, `lfo('sine',2,4,4,true)` produces integer values.
+Numeric-first LFOs retain their existing behavior.
+Native noise LFOs hold deterministic random values at their frequency, unlike upstream's per-sample noise.
+For example, `lfo('noise',2,.25,.5)` changes its held value twice per second.
+
+Connections add modulation after the base sequence or property control.
+For example, `a.connect(s.frequency)` adds vibrato to each voice's note-derived frequency.
+Audio connections support synth frequency, synth gain and pan, and effect gain and pan.
+Graphics connections support existing geometry properties.
+For example, `gen(.25).connect(b.size)` adds to the box's sequenced size.
+Combined values saturate at native property bounds.
+Upstream pan connections scale deltas by two without adding a bias.
+`a.disconnect(parameter)` removes one connection; `a.disconnect()` removes all connections.
+
+Graphics uses the latest complete audio snapshot when graph versions match.
+For example, sharing `a` between `s.gain` and `b.size` preserves phase across both outputs.
+Without audio, graphics samples graphs at frame times using the transport clock and configured sample rate.
+Frame-only noise and sample-and-hold can differ because graphics skips intervening audio samples.
+Pause freezes graph phase; clear retires graph handles and rejects stale snapshots.
+For example, `Gibber.clear();a.p0=1` reports a cleared signal.
 
 ### Fades and effect controls
 
@@ -1047,12 +1103,14 @@ cargo test --test upstream --test features --locked -- --nocapture
 ```
 
 Whole-file checks use a fresh process for each file.
-The manifest also defines 46 isolated tutorial cases through inclusive, one-based line ranges.
+The manifest also defines 55 isolated tutorial cases through inclusive, one-based line ranges.
 For example, `graphics-sphere` selects line 26 from `graphics.intro.js`.
 Native checks cover audio, musical onsets, geometry sequences, frame callbacks, and the full acid harmony cycle.
 T07 adds unchanged FM, Conga, Pluck, Bleep, and Earshred tutorial selections with native audio checks.
 T08 adds unchanged PWM, ADSR, exponential envelope, filter multiplier, biquad, and three-oscillator Monosynth selections.
 T09 adds nine unchanged scale, tuning, Roman-suffix, and pitch-entry selections.
+T11 adds nine selections for mutable arpeggios, waveform-first LFOs, additive modulation, noise, and sample-and-hold.
+For example, `arpeggio-native-degree-limit` records the preserved 28-degree bound.
 The cases distinguish supported behavior, known gaps, and blocked sections.
 For example, `mutable-octave` confirms that assigning `-2` lowers the native pitch by two octaves.
 Known gaps must not count as supported features.
@@ -1104,6 +1162,10 @@ Local WAV reads are intentionally available.
 | Voices per synth | 8 |
 | Buses and effects, sharing one pool | 8 |
 | Pattern entries | 64 |
+| Shared signal graphs | 64 |
+| Nodes per signal, including generated outputs | 32 |
+| Signal parameter sequences | 64 |
+| Signal connections per output engine | 64 |
 | Emitted commands per evaluation | 64 |
 | Queued audio batches | 4 |
 | Retained sample buffers per session | 64 |

@@ -49,7 +49,7 @@ fn isolated_worker_preserves_globals_and_returns_validated_commands() {
     );
     assert!(matches!(commands[1],AudioCommand::Sequence{pattern,..} if pattern.signal.is_some()));
     assert!(
-        matches!(commands[2],AudioCommand::Param{control:Control::Pattern(pattern),..} if pattern.signal.is_some() && pattern.note_triggered)
+        matches!(commands[3],AudioCommand::Param{control:Control::Pattern(pattern),..} if pattern.signal.is_some() && pattern.note_triggered)
     );
     worker
         .submit("s.stop();s.note[1].start(ms(125));".into(), ".".into())

@@ -12,22 +12,105 @@ use boa_interner::{Interner, ToInternedString};
 use boa_parser::{Parser, Source};
 use serde::{Deserialize, Serialize};
 
-const MAX_NODES: usize = 32;
+pub const MAX_NODES: usize = 32;
+pub const MAX_SIGNALS: usize = 64;
+// Shared references do not consume the user's graph-node budget.
+const MAX_OPERATIONS: usize = MAX_NODES + 8;
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(tag = "op", rename_all = "lowercase", deny_unknown_fields)]
 pub enum RawSignal {
-    Constant { value: f64 },
-    Add { left: Box<Self>, right: Box<Self> },
-    Sub { left: Box<Self>, right: Box<Self> },
-    Mul { left: Box<Self>, right: Box<Self> },
-    Div { left: Box<Self>, right: Box<Self> },
-    Cycle { value: Box<Self> },
-    Ramp { value: Box<Self> },
-    Phasor { value: Box<Self> },
+    Constant {
+        value: f64,
+    },
+    Add {
+        left: Box<Self>,
+        right: Box<Self>,
+    },
+    Sub {
+        left: Box<Self>,
+        right: Box<Self>,
+    },
+    Mul {
+        left: Box<Self>,
+        right: Box<Self>,
+    },
+    Div {
+        left: Box<Self>,
+        right: Box<Self>,
+    },
+    Cycle {
+        value: Box<Self>,
+    },
+    Ramp {
+        value: Box<Self>,
+    },
+    Phasor {
+        value: Box<Self>,
+    },
+    Accum {
+        value: Box<Self>,
+        reset: Box<Self>,
+    },
+    Oscillator {
+        value: Box<Self>,
+        reset: Box<Self>,
+        min: f64,
+        max: f64,
+    },
+    Noise,
+    Sah {
+        value: Box<Self>,
+        trigger: Box<Self>,
+        threshold: Box<Self>,
+    },
+    Abs {
+        value: Box<Self>,
+    },
+    Floor {
+        value: Box<Self>,
+    },
+    Round {
+        value: Box<Self>,
+    },
+    Min {
+        left: Box<Self>,
+        right: Box<Self>,
+    },
+    Max {
+        left: Box<Self>,
+        right: Box<Self>,
+    },
+    Parameter {
+        value: f64,
+        min: f64,
+        max: f64,
+    },
+    Shared {
+        id: usize,
+        expression: Box<Self>,
+    },
+    Greater {
+        left: Box<Self>,
+        right: Box<Self>,
+    },
+    Wave {
+        value: Box<Self>,
+        waveform: SignalWave,
+    },
 }
 
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq)]
+#[serde(rename_all = "lowercase")]
+pub enum SignalWave {
+    Sine,
+    Saw,
+    Square,
+    Triangle,
+    Noise,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
 enum Operation {
     #[default]
     Add,
@@ -39,42 +122,89 @@ enum Operation {
     Ramp,
     Phasor,
     Output(usize),
+    Accum,
+    Oscillator {
+        min: f64,
+        max: f64,
+    },
+    Noise,
+    Sah,
+    Abs,
+    Floor,
+    Round,
+    Min,
+    Max,
+    Parameter {
+        index: usize,
+        value: f64,
+    },
+    Shared {
+        id: usize,
+        index: usize,
+    },
+    Greater,
+    Wave(SignalWave),
 }
 
 #[derive(Clone, Copy, Debug)]
 pub struct Signal {
-    operations: [Operation; MAX_NODES],
+    operations: [Operation; MAX_OPERATIONS],
     len: usize,
+    node_count: usize,
+    parameters: [(f64, f64); MAX_NODES],
+    parameter_count: usize,
+    pub bounds: (f64, f64),
+    pub limits: (f64, f64),
+    shared_starts: [u8; 8],
 }
 
 impl RawSignal {
     pub fn compile_many(values: &[Self], min: f64, max: f64) -> Result<Signal, String> {
+        if !min.is_finite() || !max.is_finite() || min > max {
+            return Err("Signal limits must be finite and ordered".into());
+        }
         if values.is_empty() || values.len() > 8 {
             return Err("Generated chords require one to eight values".into());
         }
         let mut signal = Signal {
-            operations: [Operation::default(); MAX_NODES],
+            operations: [Operation::default(); MAX_OPERATIONS],
             len: 0,
+            node_count: 0,
+            parameters: [(0.0, 0.0); MAX_NODES],
+            parameter_count: 0,
+            bounds: (min, max),
+            limits: (min, max),
+            shared_starts: [0; 8],
         };
         for (index, value) in values.iter().enumerate() {
             let (low, high) = value.append(&mut signal, 0)?;
             if low < min || high > max {
                 return Err("Generated chord degrees exceed their native range".into());
             }
-            if signal.len == MAX_NODES {
+            if signal.node_count == MAX_NODES {
                 return Err(
                     "Generated chords allow at most 32 signal nodes including outputs".into(),
                 );
             }
             signal.operations[signal.len] = Operation::Output(index);
             signal.len += 1;
+            signal.node_count += 1;
         }
         Ok(signal)
     }
     pub fn compile(&self, min: f64, max: f64) -> Result<Signal, String> {
+        if !min.is_finite() || !max.is_finite() || min > max {
+            return Err("Signal limits must be finite and ordered".into());
+        }
         let mut signal = Signal {
-            operations: [Operation::default(); MAX_NODES],
+            operations: [Operation::default(); MAX_OPERATIONS],
             len: 0,
+            node_count: 0,
+            parameters: [(0.0, 0.0); MAX_NODES],
+            parameter_count: 0,
+            bounds: (min, max),
+            limits: (min, max),
+            shared_starts: [0; 8],
         };
         let (low, high) = self.append(&mut signal, 0)?;
         if low < min || high > max {
@@ -82,11 +212,12 @@ impl RawSignal {
                 "Signal range [{low}, {high}] exceeds [{min}, {max}]"
             ));
         }
+        signal.bounds = (low, high);
         Ok(signal)
     }
 
     fn append(&self, signal: &mut Signal, depth: usize) -> Result<(f64, f64), String> {
-        if depth > 16 || signal.len == MAX_NODES {
+        if depth > 16 || signal.len == MAX_OPERATIONS {
             return Err("Signals allow at most 32 nodes and 16 nesting levels".into());
         }
         let (operation, bounds) = match self {
@@ -95,6 +226,118 @@ impl RawSignal {
                     return Err("Signal constants must be finite and within +/-1000000".into());
                 }
                 (Operation::Constant(*value), (*value, *value))
+            }
+            Self::Parameter { value, min, max } => {
+                if !value.is_finite()
+                    || !min.is_finite()
+                    || !max.is_finite()
+                    || min > max
+                    || *value < *min
+                    || *value > *max
+                    || min.abs().max(max.abs()) > 1_000_000.0
+                {
+                    return Err(
+                        "Signal parameter bounds must be finite and contain their value".into(),
+                    );
+                }
+                let index = signal.parameter_count;
+                signal.parameters[index] = (*min, *max);
+                signal.parameter_count += 1;
+                (
+                    Operation::Parameter {
+                        index,
+                        value: *value,
+                    },
+                    (*min, *max),
+                )
+            }
+            Self::Shared { id, expression } => {
+                if *id >= MAX_SIGNALS {
+                    return Err("Shared signal id is outside the native slots".into());
+                }
+                let start = signal.len;
+                let bounds = expression.append(signal, depth + 1)?;
+                let index = signal.operations[..signal.len]
+                    .iter()
+                    .filter(|operation| matches!(operation, Operation::Shared { .. }))
+                    .count();
+                if index >= 8 {
+                    return Err("Signals support at most eight shared inputs".into());
+                }
+                signal.shared_starts[index] = start as u8;
+                (Operation::Shared { id: *id, index }, bounds)
+            }
+            Self::Noise => (Operation::Noise, (0.0, 1.0)),
+            Self::Wave { value, waveform } => {
+                let bounds = value.append(signal, depth + 1)?;
+                if bounds.0 < 0.0 || bounds.1 > 100.0 {
+                    return Err("LFO frequency must remain between zero and 100 Hz".into());
+                }
+                (Operation::Wave(*waveform), (-1.0, 1.0))
+            }
+            Self::Accum { value, reset } | Self::Oscillator { value, reset, .. } => {
+                let increment = value.append(signal, depth + 1)?;
+                let reset = reset.append(signal, depth + 1)?;
+                if reset.0 < 0.0 || reset.1 > 1.0 {
+                    return Err("Accumulator reset must remain between zero and one".into());
+                }
+                if let Self::Oscillator { min, max, .. } = self {
+                    if !min.is_finite()
+                        || !max.is_finite()
+                        || min >= max
+                        || min.abs().max(max.abs()) > 1_000_000.0
+                    {
+                        return Err("Phasor requires finite increasing bounds".into());
+                    }
+                    if increment.0 < 0.0 || increment.1 > 500.0 {
+                        return Err("Ramp frequency must remain between 0 and 500 Hz".into());
+                    }
+                    (
+                        Operation::Oscillator {
+                            min: *min,
+                            max: *max,
+                        },
+                        (*min, *max),
+                    )
+                } else {
+                    if increment.0 < -1.0 || increment.1 > 1.0 {
+                        return Err(
+                            "Accumulator increment must remain between minus one and one".into(),
+                        );
+                    }
+                    (Operation::Accum, (0.0, 1.0))
+                }
+            }
+            Self::Sah {
+                value,
+                trigger,
+                threshold,
+            } => {
+                let bounds = value.append(signal, depth + 1)?;
+                trigger.append(signal, depth + 1)?;
+                threshold.append(signal, depth + 1)?;
+                (Operation::Sah, (bounds.0.min(0.0), bounds.1.max(0.0)))
+            }
+            Self::Abs { value } | Self::Floor { value } | Self::Round { value } => {
+                let bounds = value.append(signal, depth + 1)?;
+                match self {
+                    Self::Abs { .. } => (
+                        Operation::Abs,
+                        (
+                            if bounds.0 <= 0.0 && bounds.1 >= 0.0 {
+                                0.0
+                            } else {
+                                bounds.0.abs().min(bounds.1.abs())
+                            },
+                            bounds.0.abs().max(bounds.1.abs()),
+                        ),
+                    ),
+                    Self::Floor { .. } => (Operation::Floor, (bounds.0.floor(), bounds.1.floor())),
+                    _ => (
+                        Operation::Round,
+                        ((bounds.0 + 0.5).floor(), (bounds.1 + 0.5).floor()),
+                    ),
+                }
             }
             Self::Cycle { value } => {
                 let bounds = value.append(signal, depth + 1)?;
@@ -117,12 +360,18 @@ impl RawSignal {
             Self::Add { left, right }
             | Self::Sub { left, right }
             | Self::Mul { left, right }
-            | Self::Div { left, right } => {
+            | Self::Div { left, right }
+            | Self::Min { left, right }
+            | Self::Max { left, right }
+            | Self::Greater { left, right } => {
                 let a = left.append(signal, depth + 1)?;
                 let b = right.append(signal, depth + 1)?;
                 match self {
                     Self::Add { .. } => (Operation::Add, (a.0 + b.0, a.1 + b.1)),
                     Self::Sub { .. } => (Operation::Sub, (a.0 - b.1, a.1 - b.0)),
+                    Self::Min { .. } => (Operation::Min, (a.0.min(b.0), a.1.min(b.1))),
+                    Self::Max { .. } => (Operation::Max, (a.0.max(b.0), a.1.max(b.1))),
+                    Self::Greater { .. } => (Operation::Greater, (0.0, 1.0)),
                     Self::Mul { .. } | Self::Div { .. } => {
                         let (operation, b) = if matches!(self, Self::Div { .. }) {
                             if b.0 <= 0.0 && b.1 >= 0.0 {
@@ -145,26 +394,46 @@ impl RawSignal {
                 }
             }
         };
-        if !bounds.0.is_finite() || !bounds.1.is_finite() || signal.len == MAX_NODES {
+        let shared = matches!(operation, Operation::Shared { .. });
+        if !bounds.0.is_finite()
+            || !bounds.1.is_finite()
+            || signal.len == MAX_OPERATIONS
+            || !shared && signal.node_count == MAX_NODES
+        {
             return Err("Signal is too large or has non-finite bounds".into());
         }
         signal.operations[signal.len] = operation;
         signal.len += 1;
+        if !shared {
+            signal.node_count += 1;
+        }
         Ok(bounds)
     }
 }
 
 #[derive(Clone, Copy, Debug)]
 pub struct SignalState {
-    phases: [f64; MAX_NODES],
+    phases: [f64; MAX_OPERATIONS],
     seconds: f64,
+    started: f64,
+    sample_rate: f64,
+    held: [f64; MAX_OPERATIONS],
+    shared: [Option<f64>; 8],
+    initialized: [bool; MAX_OPERATIONS],
+    seed: u64,
 }
 
 impl SignalState {
     pub fn new(seconds: f64) -> Self {
         Self {
-            phases: [0.0; MAX_NODES],
+            phases: [0.0; MAX_OPERATIONS],
             seconds,
+            started: seconds,
+            sample_rate: 48_000.0,
+            held: [0.0; MAX_OPERATIONS],
+            shared: [None; 8],
+            initialized: [false; MAX_OPERATIONS],
+            seed: 0,
         }
     }
 
@@ -174,21 +443,126 @@ impl SignalState {
     pub fn values(&mut self, signal: Signal, seconds: f64) -> [f64; 8] {
         let dt = (seconds - self.seconds).max(0.0);
         self.seconds = seconds;
-        let mut stack = [0.0; MAX_NODES];
+        let mut stack = [0.0; MAX_OPERATIONS];
         let mut count = 0;
         let mut outputs = [0.0; 8];
         let mut multiple = false;
-        for (index, operation) in signal.operations[..signal.len].iter().enumerate() {
+        let shared = self.shared.iter().any(Option::is_some);
+        let mut index = 0;
+        while index < signal.len {
+            // Shared snapshots replace the fallback without advancing a second oscillator.
+            if shared
+                && let Some((end, value)) = signal.operations[index..signal.len]
+                    .iter()
+                    .enumerate()
+                    .rev()
+                    .find_map(|(offset, operation)| {
+                        if let Operation::Shared { index: input, .. } = operation
+                            && usize::from(signal.shared_starts[*input]) == index
+                        {
+                            self.shared[*input].map(|value| (index + offset, value))
+                        } else {
+                            None
+                        }
+                    })
+            {
+                stack[count] = value;
+                count += 1;
+                index = end + 1;
+                continue;
+            }
+            let operation = &signal.operations[index];
             match *operation {
                 Operation::Output(index) => {
                     outputs[index] = stack[count - 1];
                     count -= 1;
                     multiple = true;
                 }
-                Operation::Constant(value) => {
+                Operation::Constant(value) | Operation::Parameter { value, .. } => {
                     stack[count] = value;
                     count += 1;
                 }
+                Operation::Shared { index, .. } => {
+                    if let Some(value) = self.shared[index] {
+                        stack[count - 1] = value;
+                    }
+                }
+                Operation::Noise => {
+                    let tick =
+                        ((seconds - self.started).max(0.0) * self.sample_rate).round() as u64;
+                    stack[count] = random_sample(
+                        self.seed ^ tick ^ (index as u64).wrapping_mul(0x9e3779b97f4a7c15),
+                    );
+                    count += 1;
+                }
+                Operation::Wave(waveform) => {
+                    let frequency = stack[count - 1];
+                    self.phases[index] = (self.phases[index] + frequency * dt).fract();
+                    let phasor = (self.phases[index] * 2.0 + 1.0).rem_euclid(2.0) - 1.0;
+                    stack[count - 1] = match waveform {
+                        SignalWave::Sine => (self.phases[index] * std::f64::consts::TAU).sin(),
+                        SignalWave::Saw => phasor,
+                        SignalWave::Square => {
+                            if phasor > 0.0 {
+                                1.0
+                            } else {
+                                -1.0
+                            }
+                        }
+                        SignalWave::Triangle => 1.0 - 4.0 * (phasor.round() - phasor).abs(),
+                        SignalWave::Noise => {
+                            self.held[index] += frequency * dt;
+                            // Compensate clock rounding at sample boundaries.
+                            random_sample(
+                                self.seed
+                                    ^ (self.held[index] + 1e-10).floor() as u64
+                                    ^ index as u64,
+                            ) * 2.0
+                                - 1.0
+                        }
+                    };
+                }
+                Operation::Accum | Operation::Oscillator { .. } => {
+                    let reset = stack[count - 1];
+                    count -= 1;
+                    let increment = stack[count - 1];
+                    if !self.initialized[index] {
+                        if let Operation::Oscillator { min, max } = operation {
+                            self.phases[index] = (-min / (max - min)).clamp(0.0, 1.0);
+                        }
+                        self.initialized[index] = true;
+                    }
+                    if reset >= 1.0 {
+                        self.phases[index] = 0.0;
+                    } else {
+                        let amount = if matches!(operation, Operation::Accum) {
+                            increment * self.sample_rate * dt
+                        } else {
+                            increment * dt
+                        };
+                        self.phases[index] = (self.phases[index] + amount).rem_euclid(1.0);
+                    }
+                    stack[count - 1] = match operation {
+                        Operation::Oscillator { min, max } => {
+                            min + self.phases[index] * (max - min)
+                        }
+                        _ => self.phases[index],
+                    };
+                }
+                Operation::Sah => {
+                    let threshold = stack[count - 1];
+                    let trigger = stack[count - 2];
+                    count -= 2;
+                    let high = trigger > threshold;
+                    if high && !self.initialized[index] {
+                        self.held[index] = stack[count - 1];
+                    }
+                    self.initialized[index] = high;
+                    stack[count - 1] = self.held[index];
+                }
+                Operation::Abs => stack[count - 1] = stack[count - 1].abs(),
+                Operation::Floor => stack[count - 1] = stack[count - 1].floor(),
+                Operation::Round => stack[count - 1] = (stack[count - 1] + 0.5).floor(),
                 Operation::Cycle => {
                     self.phases[index] = (self.phases[index] + stack[count - 1] * dt).fract();
                     stack[count - 1] = (self.phases[index] * std::f64::consts::TAU).sin();
@@ -212,16 +586,430 @@ impl SignalState {
                         Operation::Sub => *left - right,
                         Operation::Mul => *left * right,
                         Operation::Div => *left / right,
+                        Operation::Min => left.min(right),
+                        Operation::Max => left.max(right),
+                        Operation::Greater => {
+                            if *left > right {
+                                1.0
+                            } else {
+                                0.0
+                            }
+                        }
                         _ => unreachable!(),
                     };
                 }
             }
+            index += 1;
         }
         if !multiple {
             outputs[0] = stack[0];
         }
         outputs
     }
+}
+
+#[derive(Clone, Copy)]
+pub struct SignalSnapshot {
+    pub values: [Option<f64>; MAX_SIGNALS],
+    pub versions: [u64; MAX_SIGNALS],
+}
+pub struct SignalTime {
+    pub position: f64,
+    pub seconds: f64,
+    pub quantize: f64,
+}
+
+#[derive(Clone)]
+struct RunningSignal {
+    signal: Option<Signal>,
+    state: SignalState,
+    controls: Box<[Option<crate::engine::Automation>; MAX_NODES]>,
+    version: u64,
+    bounds: (f64, f64),
+}
+
+#[derive(Clone)]
+struct SignalSequence {
+    id: usize,
+    parameter: u8,
+    clock: crate::sequencing::SequenceClock,
+    values: crate::sequencing::ValueSequence,
+}
+
+#[derive(Clone)]
+pub struct SignalBank {
+    slots: Box<[RunningSignal]>,
+    sequences: Box<[Option<SignalSequence>]>,
+    snapshot: SignalSnapshot,
+    next_version: u64,
+}
+
+impl Signal {
+    fn set_parameter(&mut self, parameter: usize, value: f64) -> Result<(), &'static str> {
+        if parameter >= self.parameter_count {
+            return Err("Signal parameter does not exist");
+        }
+        let (min, max) = self.parameters[parameter];
+        if !value.is_finite() || value < min || value > max {
+            return Err("Signal parameter exceeds its validated bounds");
+        }
+        for operation in &mut self.operations[..self.len] {
+            if let Operation::Parameter {
+                index,
+                value: current,
+            } = operation
+                && *index == parameter
+            {
+                *current = value;
+            }
+        }
+        Ok(())
+    }
+}
+
+impl SignalState {
+    pub fn resolve_shared(&mut self, signal: Signal, snapshot: SignalSnapshot) {
+        self.shared.fill(None);
+        for operation in &signal.operations[..signal.len] {
+            if let Operation::Shared { id, index } = operation {
+                self.shared[*index] = snapshot.values[*id];
+            }
+        }
+    }
+}
+
+impl SignalBank {
+    pub fn new(sample_rate: u32) -> Self {
+        let slots = (0..MAX_SIGNALS)
+            .map(|_| {
+                let mut state = SignalState::new(0.0);
+                state.sample_rate = f64::from(sample_rate);
+                RunningSignal {
+                    signal: None,
+                    state,
+                    version: 0,
+                    bounds: (-1000000.0, 1000000.0),
+                    controls: vec![None; MAX_NODES]
+                        .into_boxed_slice()
+                        .try_into()
+                        .expect("fixed signal control count"),
+                }
+            })
+            .collect::<Vec<_>>()
+            .into_boxed_slice();
+        Self {
+            next_version: 0,
+            slots,
+            sequences: (0..crate::sequencing::MAX_SEQUENCES)
+                .map(|_| None)
+                .collect::<Vec<_>>()
+                .into_boxed_slice(),
+            snapshot: SignalSnapshot {
+                values: [None; MAX_SIGNALS],
+                versions: [0; MAX_SIGNALS],
+            },
+        }
+    }
+    pub fn reset(&mut self) {
+        for slot in &mut self.slots {
+            slot.signal = None;
+            slot.controls.fill(None);
+            slot.version = 0;
+            slot.bounds = (-1000000.0, 1000000.0);
+        }
+        self.sequences.fill(None);
+        self.snapshot.values.fill(None);
+        self.snapshot.versions.fill(0);
+    }
+    pub fn create(&mut self, id: usize, signal: Signal, seconds: f64) -> Result<(), &'static str> {
+        for operation in &signal.operations[..signal.len] {
+            if let Operation::Shared { id: dependency, .. } = operation
+                && (*dependency >= id
+                    || self
+                        .slots
+                        .get(*dependency)
+                        .is_none_or(|slot| slot.signal.is_none()))
+            {
+                return Err("Signal dependencies must reference earlier live graphs");
+            }
+        }
+        let slot = self
+            .slots
+            .get_mut(id)
+            .ok_or("Shared signal id is outside the native slots")?;
+        if slot.signal.is_some() {
+            return Err("Shared signal already exists");
+        }
+        slot.signal = Some(signal);
+        let rate = slot.state.sample_rate;
+        slot.state = SignalState::new(seconds);
+        slot.state.sample_rate = rate;
+        slot.state.seed = (id as u64).wrapping_mul(0x9e3779b97f4a7c15);
+        self.next_version += 1;
+        slot.version = self.next_version;
+        Ok(())
+    }
+    pub fn bind(&mut self, id: usize, min: f64, max: f64) -> Result<(), &'static str> {
+        let slot = self
+            .slots
+            .get_mut(id)
+            .ok_or("Shared signal id is outside the native slots")?;
+        let signal = slot.signal.ok_or("Shared signal does not exist")?;
+        let bounds = (slot.bounds.0.max(min), slot.bounds.1.min(max));
+        if signal.bounds.0 < bounds.0 || signal.bounds.1 > bounds.1 {
+            return Err("Shared signal exceeds its consumer bounds");
+        }
+        slot.bounds = bounds;
+        Ok(())
+    }
+    pub fn bind_source(&mut self, signal: Signal, min: f64, max: f64) -> Result<(), &'static str> {
+        for (index, operation) in signal.operations[..signal.len].iter().enumerate() {
+            if let Operation::Shared { id, .. } = operation
+                && !signal.operations[index+1..signal.len].iter().any(|outer|
+                    matches!(outer,Operation::Shared { index: input, .. } if usize::from(signal.shared_starts[*input]) <= index)) {
+                self.bind(*id, min, max)?;
+            }
+        }
+        Ok(())
+    }
+    pub fn set_sample_rate(&mut self, rate: u32) {
+        for slot in &mut self.slots {
+            slot.state.sample_rate = f64::from(rate);
+        }
+    }
+    #[inline(never)]
+    pub fn update(
+        &mut self,
+        id: usize,
+        signal: Signal,
+        parameter: u8,
+        control: &crate::engine::Control,
+        time: SignalTime,
+    ) -> Result<(), &'static str> {
+        let SignalTime {
+            position,
+            seconds,
+            quantize,
+        } = time;
+        let slot = self
+            .slots
+            .get_mut(id)
+            .ok_or("Shared signal id is outside the native slots")?;
+        let previous = slot.signal.ok_or("Shared signal does not exist")?;
+        if previous.len != signal.len
+            || previous.parameter_count != signal.parameter_count
+            || usize::from(parameter) >= signal.parameter_count
+            || previous.operations[..previous.len]
+                .iter()
+                .zip(&signal.operations[..signal.len])
+                .any(|(left, right)| !matches!((left,right),
+                    (Operation::Parameter { index: a, .. },Operation::Parameter { index: b, .. }) if a == b)
+                    && left != right)
+        {
+            return Err("Signal updates must preserve their graph structure");
+        }
+        if signal.bounds.0 < slot.bounds.0 || signal.bounds.1 > slot.bounds.1 {
+            return Err("Shared signal update exceeds its consumer bounds");
+        }
+        let parameter_bounds = signal.parameters[usize::from(parameter)];
+        let (low, high) = match control {
+            crate::engine::Control::Value(value) => (*value, *value),
+            crate::engine::Control::Fade { from, to, .. } => (from.min(*to), from.max(*to)),
+            crate::engine::Control::Lfo(value) => (
+                value.offset - value.amplitude.abs(),
+                value.offset + value.amplitude.abs(),
+            ),
+            crate::engine::Control::Signal(value) => value.bounds,
+            crate::engine::Control::Pattern(pattern) => {
+                pattern.schedule.validate()?;
+                if pattern.signal.is_some() {
+                    return Err("Signal parameters require numeric patterns");
+                }
+                pattern.values[..pattern.value_count]
+                    .iter()
+                    .enumerate()
+                    .filter(|(index, _)| !pattern.rests[*index])
+                    .fold(None, |bounds: Option<(f64, f64)>, (_, value)| {
+                        Some(bounds.map_or((*value, *value), |(min, max)| {
+                            (min.min(*value), max.max(*value))
+                        }))
+                    })
+                    .unwrap_or(parameter_bounds)
+            }
+        };
+        if !low.is_finite()
+            || !high.is_finite()
+            || low < parameter_bounds.0
+            || high > parameter_bounds.1
+        {
+            return Err("Signal parameter control exceeds its validated bounds");
+        }
+        if let crate::engine::Control::Pattern(pattern) = control
+            && !self.sequences.iter().any(|entry| {
+                entry.as_ref().is_none_or(|entry| {
+                    entry.id == id
+                        && entry.parameter == parameter
+                        && entry.clock.number == pattern.schedule.number
+                })
+            })
+        {
+            return Err("At most 64 signal parameter sequences are supported");
+        }
+        let mut automation = if matches!(control, crate::engine::Control::Pattern(_)) {
+            None
+        } else {
+            Some(crate::engine::Automation::new_ref(control, position)?)
+        };
+        if let Some(automation) = &mut automation {
+            automation.start_at(seconds);
+        }
+        if !matches!(control, crate::engine::Control::Pattern(_)) {
+            for sequence in self.sequences.iter_mut().flatten() {
+                if sequence.id == id && sequence.parameter == parameter {
+                    sequence.clock.running = false;
+                }
+            }
+        }
+        slot.signal = Some(signal);
+        self.next_version += 1;
+        slot.version = self.next_version;
+        if let crate::engine::Control::Pattern(pattern) = control {
+            let entry = SignalSequence {
+                id,
+                parameter,
+                clock: crate::sequencing::SequenceClock::new(
+                    pattern.schedule,
+                    position,
+                    seconds,
+                    quantize,
+                ),
+                values: crate::sequencing::ValueSequence::new(*pattern),
+            };
+            if let Some(existing) = self.sequences.iter_mut().find(|entry| {
+                entry.as_ref().is_some_and(|entry| {
+                    entry.id == id
+                        && entry.parameter == parameter
+                        && entry.clock.number == pattern.schedule.number
+                })
+            }) {
+                *existing = Some(entry);
+            } else if let Some(existing) = self.sequences.iter_mut().find(|entry| entry.is_none()) {
+                *existing = Some(entry);
+            } else {
+                return Err("At most 64 signal parameter sequences are supported");
+            }
+        } else {
+            slot.controls[usize::from(parameter)] = automation;
+        }
+        Ok(())
+    }
+    pub fn control(
+        &mut self,
+        target: crate::sequencing::SequenceTarget,
+        number: Option<u8>,
+        action: crate::sequencing::SequenceAction,
+        delay: f64,
+        time: SignalTime,
+    ) -> Result<(), &'static str> {
+        let SignalTime {
+            position,
+            seconds,
+            quantize,
+        } = time;
+        target.validate()?;
+        crate::sequencing::Schedule {
+            number: number.unwrap_or(0),
+            delay,
+        }
+        .validate()?;
+        let mut found = false;
+        for entry in self.sequences.iter_mut() {
+            if let Some(sequence) = entry
+                && target.matches(crate::sequencing::SequenceTarget::Signal {
+                    id: sequence.id,
+                    parameter: sequence.parameter,
+                })
+                && number.is_none_or(|number| number == sequence.clock.number)
+            {
+                found = true;
+                match action {
+                    crate::sequencing::SequenceAction::Stop => sequence.clock.running = false,
+                    crate::sequencing::SequenceAction::Start => {
+                        sequence.clock.start(delay, position, seconds, quantize)
+                    }
+                    crate::sequencing::SequenceAction::Clear => *entry = None,
+                }
+            }
+        }
+        if !found && number.is_some() {
+            return Err("Signal parameter sequence does not exist");
+        }
+        Ok(())
+    }
+    pub fn tick(
+        &mut self,
+        position: f64,
+        seconds: f64,
+        bpm: f64,
+        quantize: f64,
+    ) -> Result<(), &'static str> {
+        for sequence in self.sequences.iter_mut().flatten() {
+            if let Some(value) =
+                sequence
+                    .values
+                    .tick(&mut sequence.clock, position, seconds, bpm, quantize)
+            {
+                self.slots[sequence.id].controls[usize::from(sequence.parameter)] =
+                    Some(crate::engine::Automation::constant(value));
+            }
+        }
+        for (id, slot) in self.slots.iter_mut().enumerate() {
+            if let Some(signal) = &mut slot.signal {
+                for (parameter, control) in slot.controls.iter_mut().enumerate() {
+                    if let Some(control) = control {
+                        signal.set_parameter(
+                            parameter,
+                            control.value_with_tempo(position, seconds, bpm),
+                        )?;
+                    }
+                }
+                slot.state.resolve_shared(*signal, self.snapshot);
+                let value = slot.state.value(*signal, seconds);
+                if !value.is_finite()
+                    || value < slot.bounds.0 - 1e-9
+                    || value > slot.bounds.1 + 1e-9
+                {
+                    return Err("Shared signal output exceeds its consumer bounds");
+                }
+                self.snapshot.values[id] = Some(value);
+                self.snapshot.versions[id] = slot.version;
+            }
+        }
+        Ok(())
+    }
+    pub fn snapshot(&self) -> SignalSnapshot {
+        self.snapshot
+    }
+    pub fn use_snapshot(&mut self, snapshot: SignalSnapshot) {
+        for (id, slot) in self.slots.iter().enumerate() {
+            if slot.signal.is_some() && slot.version == snapshot.versions[id] {
+                self.snapshot.values[id] = snapshot.values[id];
+            }
+        }
+    }
+}
+
+impl Default for SignalBank {
+    fn default() -> Self {
+        Self::new(48_000)
+    }
+}
+
+pub fn random_sample(mut value: u64) -> f64 {
+    value = value.wrapping_add(0x9e3779b97f4a7c15);
+    value = (value ^ (value >> 30)).wrapping_mul(0xbf58476d1ce4e5b9);
+    value = (value ^ (value >> 27)).wrapping_mul(0x94d049bb133111eb);
+    ((value ^ (value >> 31)) >> 11) as f64 / (1_u64 << 53) as f64
 }
 
 fn numeric_expression(
@@ -288,6 +1076,26 @@ fn expression(source: &Expression, interner: &Interner, depth: usize) -> Result<
             let name = call.function().to_interned_string(interner);
             if name=="gen" && call.args().len()==1 {
                 return child(&call.args()[0]);
+            }
+            if name == "noise" && call.args().is_empty() {
+                return Ok("noise()".into());
+            }
+            if matches!(name.as_str(), "accum" | "phasor") && (1..=3).contains(&call.args().len()) {
+                let value = child(&call.args()[0])?;
+                let reset = if call.args().len() >= 2 { child(&call.args()[1])? } else { "0".into() };
+                let options = if call.args().len() == 3 { call.args()[2].to_interned_string(interner) } else { "{}".into() };
+                return Ok(format!("{name}({value},{reset},{options})"));
+            }
+            if name == "sah" && (2..=3).contains(&call.args().len()) {
+                let threshold = if call.args().len() == 3 { child(&call.args()[2])? } else { "0".into() };
+                return Ok(format!("sah({},{},{threshold})", child(&call.args()[0])?, child(&call.args()[1])?));
+            }
+            if matches!(name.as_str(), "abs" | "floor" | "round") && call.args().len() == 1 {
+                return Ok(format!("__ribberSignal('{name}',{})", child(&call.args()[0])?));
+            }
+            if matches!(name.as_str(), "min" | "max" | "add" | "sub" | "mul" | "div" | "gt") && call.args().len() == 2 {
+                let op = if name == "gt" { "greater" } else { &name };
+                return Ok(format!("__ribberSignal('{op}',{},{})", child(&call.args()[0])?, child(&call.args()[1])?));
             }
             if !matches!(name.as_str(), "cycle" | "beats" | "phasor" | "btof") || call.args().len() != 1 {
                 return Err("gen supports cycle(frequency), beats(period), phasor(frequency), and btof(period) calls".into());
@@ -497,21 +1305,63 @@ mod tests {
     use crate::scripting::Runtime;
 
     #[test]
+    fn t11_accumulator_reset_wrap_and_phasor_options_follow_sample_time() {
+        let raw: RawSignal = serde_json::from_str(r#"{"op":"accum","value":{"op":"parameter","value":0.25,"min":0.25,"max":0.25},"reset":{"op":"parameter","value":0,"min":0,"max":1}}"#).unwrap();
+        let mut signal = raw.compile(0.0, 1.0).unwrap();
+        let mut state = SignalState::new(0.0);
+        state.sample_rate = 8000.0;
+        for (index, expected) in [0.0, 0.25, 0.5, 0.75, 0.0].into_iter().enumerate() {
+            assert_eq!(state.value(signal, index as f64 / 8000.0), expected);
+        }
+        signal.set_parameter(1, 1.0).unwrap();
+        assert_eq!(state.value(signal, 5.0 / 8000.0), 0.0);
+        signal.set_parameter(1, 0.0).unwrap();
+        assert!((state.value(signal, 6.0 / 8000.0) - 0.25).abs() < 1e-12);
+        let raw: RawSignal = serde_json::from_str(r#"{"op":"oscillator","value":{"op":"constant","value":1},"reset":{"op":"parameter","value":0,"min":0,"max":1},"min":-2,"max":2}"#).unwrap();
+        let mut signal = raw.compile(-2.0, 2.0).unwrap();
+        let mut state = SignalState::new(0.0);
+        assert_eq!(state.value(signal, 0.0), 0.0);
+        assert_eq!(state.value(signal, 0.25), 1.0);
+        signal.set_parameter(0, 1.0).unwrap();
+        assert_eq!(state.value(signal, 0.5), -2.0);
+    }
+
+    #[test]
+    fn t11_sample_and_hold_captures_only_rising_edges_and_rounding_matches_javascript() {
+        let raw: RawSignal = serde_json::from_str(r#"{"op":"sah","value":{"op":"parameter","value":2,"min":0,"max":10},"trigger":{"op":"parameter","value":0,"min":0,"max":1},"threshold":{"op":"constant","value":0.5}}"#).unwrap();
+        let mut signal = raw.compile(0.0, 10.0).unwrap();
+        let mut state = SignalState::new(0.0);
+        assert_eq!(state.value(signal, 0.0), 0.0);
+        signal.set_parameter(1, 1.0).unwrap();
+        assert_eq!(state.value(signal, 0.1), 2.0);
+        signal.set_parameter(0, 7.0).unwrap();
+        assert_eq!(state.value(signal, 0.2), 2.0);
+        signal.set_parameter(1, 0.0).unwrap();
+        assert_eq!(state.value(signal, 0.3), 2.0);
+        signal.set_parameter(1, 1.0).unwrap();
+        assert_eq!(state.value(signal, 0.4), 7.0);
+        let raw: RawSignal =
+            serde_json::from_str(r#"{"op":"round","value":{"op":"constant","value":-0.5}}"#)
+                .unwrap();
+        assert_eq!(state.value(raw.compile(0.0, 0.0).unwrap(), 0.5), 0.0);
+    }
+
+    #[test]
     fn ramps_and_frequency_conversion_match_pinned_upstream_time_traces() {
         use crate::scripting::{RawControl, ScriptCommand};
         for bpm in [60.0, 120.0] {
             let mut runtime = Runtime::new().unwrap();
             let (commands, _) = runtime
                 .evaluate_raw(&format!(
-                    "Clock.bpm={bpm};var s=Synth();s.pan=gen((1-beats(2*2))*16);\
-                 s.pan=gen(phasor(btof(4)));s.pan=gen(cycle(btof(4)));"
+                    "Clock.bpm={bpm};var s=Synth();s.note.seq(gen((1-beats(2*2))*16));\
+                 s.note.seq(gen(phasor(btof(4))));s.note.seq(gen(cycle(btof(4))));"
                 ))
                 .unwrap();
             let signals: Vec<_> = commands
                 .into_iter()
                 .filter_map(|command| {
-                    if let ScriptCommand::Param {
-                        control: RawControl::Signal { expression },
+                    if let ScriptCommand::Sequence {
+                        signal: Some(expression),
                         ..
                     } = command
                     {
@@ -546,7 +1396,10 @@ mod tests {
             let ScriptCommand::Param {
                 control: RawControl::Signal { expression },
                 ..
-            } = commands.into_iter().next().unwrap()
+            } = commands
+                .into_iter()
+                .find(|command| matches!(command, ScriptCommand::Param { .. }))
+                .unwrap()
             else {
                 panic!("Expected a native signal");
             };

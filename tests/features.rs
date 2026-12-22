@@ -174,7 +174,7 @@ fn scene_coalescing_preserves_root_changes_clear_and_property_controls() {
     use ribber::geometry::{GraphicsCommand, World};
     let mut runtime = Runtime::new().unwrap();
     let program = runtime.evaluate("var s=Sphere().render();s.translate(1,0,0);var b=Box().render();b.translate(2,0,0);Gibber.clear();var t=Torus().render();t.translate(3,0,0);t.position.x.seq([4,5],1/4);").unwrap();
-    assert_eq!(program.graphics.len(), 5);
+    assert_eq!(program.graphics.len(), 6);
     assert!(matches!(program.graphics[2], GraphicsCommand::Clear));
     let positions: Vec<_> = program
         .graphics

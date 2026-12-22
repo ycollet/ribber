@@ -350,17 +350,23 @@ See [fades and effect controls](DOCUMENTATION.md#fades-and-effect-controls) for 
 
 ### T11: Expand bounded signal graphs and modulation routing
 
-- [ ] Add `accum`, `phasor`, `noise`, `sah`, and required arithmetic graph operations.
-- [ ] Add mutable/sequenced signal parameters such as `.p0`, `.p1`, and `.p3`.
-- [ ] Accept upstream's waveform-first LFO signature and its noise waveform.
-- [ ] Support `.connect(parameter)` for additive modulation of sequenced base values.
-- [ ] Support shared signals across audio and graphics with explicit sampling rules.
+- [x] Add `accum`, `phasor`, `noise`, `sah`, and required arithmetic graph operations.
+- [x] Add mutable/sequenced signal parameters such as `.p0`, `.p1`, and `.p3`.
+- [x] Accept upstream's waveform-first LFO signature and its noise waveform.
+- [x] Support `.connect(parameter)` for additive modulation of sequenced base values.
+- [x] Support shared signals across audio and graphics with explicit sampling rules.
 
 **Example:** `lfo('sine', 4, 40, 0).connect(syn.frequency)`.
 **Acceptance:** graph bounds remain enforceable after parameter changes.
 Tempo changes, random state, and shared graph phase have deterministic tests.
 **Evidence:** [arp.js], [modulation.js], [random.js], [texture.js].
 **Dependencies:** T02, T06.
+
+Native graphs preserve phase and reject parameter updates outside consumer bounds.
+Audio snapshots share values with graphics; graphics-only sessions use frame sampling.
+Noise LFOs use deterministic, frequency-driven sample holding.
+The manifest records unchanged tutorial selections and the remaining native arpeggio degree limit.
+See [shared signals and additive modulation](DOCUMENTATION.md#shared-signals-and-additive-modulation).
 
 ### T12: Add random value and pattern generators
 

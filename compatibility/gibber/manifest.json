@@ -5,7 +5,7 @@
   "license": { "path": "LICENSE", "git_blob": "7f50309b9081ba624268d4306f4800e2bbd06318" },
   "examples": [
     { "path": "playground/examples/acid.js", "git_blob": "4b33995872d7bbdf475679a57a0fb41bfebf998c", "kind": "script", "validation": { "outcome": "pass" } },
-    { "path": "playground/examples/arp.js", "git_blob": "c8bd3d124f0f0891a2ec48b968b40376b7f5e56e", "kind": "tutorial", "validation": { "outcome": "unsupported", "diagnostic": "gen supports cycle(frequency), beats(period), phasor(frequency), and btof(period) calls" } },
+    { "path": "playground/examples/arp.js", "git_blob": "c8bd3d124f0f0891a2ec48b968b40376b7f5e56e", "kind": "tutorial", "validation": { "outcome": "unsupported", "diagnostic": "Signal range [0, 32] exceeds [-28, 28]", "source_line": 98 } },
     { "path": "playground/examples/console.js", "git_blob": "4a50d469bed5ba0e500fa0ad406b965e91cdb1c6", "kind": "tutorial", "validation": { "outcome": "unsupported", "diagnostic": "not a callable function", "source_line": 41 } },
     { "path": "playground/examples/creating.objects.js", "git_blob": "fa064b34a0f45f1f79d02522fa96dafe9fd1ca27", "kind": "tutorial", "validation": { "outcome": "pass" } },
     { "path": "playground/examples/effects.js", "git_blob": "9133853d4b3b2a9e195712f2857d5e07f9ffa021", "kind": "tutorial", "validation": { "outcome": "unsupported", "diagnostic": "At most 8 active buses and effects", "source_line": 107 } },
@@ -20,7 +20,7 @@
     { "path": "playground/examples/make.js", "git_blob": "167bdf202520e78389f29cc4bf1ea649dca393de", "kind": "tutorial", "validation": { "outcome": "unsupported", "diagnostic": "Make is not defined" } },
     { "path": "playground/examples/mapping.js", "git_blob": "12989bcfb3ec3c5426ecb65bc6dc2e6aa1f864fb", "kind": "tutorial", "validation": { "outcome": "unsupported", "diagnostic": "property must be a finite number in [0.05, 2]" } },
     { "path": "playground/examples/meld.js", "git_blob": "ec14c3dd4f17656179c94de26e5725128a5bb7ef", "kind": "script", "validation": { "outcome": "unsupported", "diagnostic": "Torus82 is not defined" } },
-    { "path": "playground/examples/modulation.js", "git_blob": "295882d09309ba02058cb95a892ebae5d61cc365", "kind": "tutorial", "validation": { "outcome": "unsupported", "diagnostic": "LFO frequency must be a finite number in [0, 100]" } },
+    { "path": "playground/examples/modulation.js", "git_blob": "295882d09309ba02058cb95a892ebae5d61cc365", "kind": "tutorial", "validation": { "outcome": "pass" } },
     { "path": "playground/examples/monosynth.js", "git_blob": "8040368d609306b1c492d00703ac1e69cdfb4342", "kind": "tutorial", "validation": { "outcome": "unsupported", "diagnostic": "Rndi is not defined", "source_line": 88 } },
     { "path": "playground/examples/multithreaded.js", "git_blob": "7ee373dc01c9e2443264e34130b785ab4294ef5e", "kind": "tutorial", "validation": { "outcome": "unsupported", "diagnostic": "run is not defined" } },
     { "path": "playground/examples/newintro.js", "git_blob": "f91241efbb435fc1b6e87697cac57fac936c9b0e", "kind": "script", "validation": { "outcome": "unsupported", "diagnostic": "cannot convert 'null' or 'undefined' to object", "source_line": 25 } },
@@ -29,7 +29,7 @@
     { "path": "playground/examples/patternfilters.js", "git_blob": "81b5a98a5ae3c539eb29cb41416cbe5a143c357b", "kind": "tutorial", "validation": { "outcome": "unsupported", "diagnostic": "not a callable function", "source_line": 23 } },
     { "path": "playground/examples/picksomesamples.js", "git_blob": "0cb6a49753ff2871b0a7489224badc57edbe96c1", "kind": "script", "validation": { "outcome": "unsupported", "diagnostic": "Clave is not defined", "source_line": 23 } },
     { "path": "playground/examples/polyphony.js", "git_blob": "1ddb03f7cb9359fbfcdaa7d2d8aa5e3cadb5e228", "kind": "tutorial", "validation": { "outcome": "unsupported", "diagnostic": "Hex is not defined", "source_line": 24 } },
-    { "path": "playground/examples/random.js", "git_blob": "14eb8a77458115f4796b34bb729ce596c4e685b5", "kind": "tutorial", "validation": { "outcome": "unsupported", "diagnostic": "gen supports cycle(frequency), beats(period), phasor(frequency), and btof(period) calls" } },
+    { "path": "playground/examples/random.js", "git_blob": "14eb8a77458115f4796b34bb729ce596c4e685b5", "kind": "tutorial", "validation": { "outcome": "unsupported", "diagnostic": "not a callable function", "source_line": 16 } },
     { "path": "playground/examples/sampler.js", "git_blob": "b139ad6234b189eef12d338a4162e2ea38062b8a", "kind": "tutorial", "validation": { "outcome": "unsupported", "diagnostic": "not a callable function", "source_line": 51 } },
     { "path": "playground/examples/scales.tunings.js", "git_blob": "1922217a65f812f5f7e761745cea791138001935", "kind": "tutorial", "validation": { "outcome": "pass" } },
     { "path": "playground/examples/sequencing.js", "git_blob": "f54997636096e113a149d32a073f70239f77b181", "kind": "tutorial", "validation": { "outcome": "unsupported", "diagnostic": "Julia is not defined", "source_line": 63 } },
@@ -43,6 +43,8 @@
     { "path": "playground/examples/tidal.js", "git_blob": "073ec99b170c6750a7bbf47933110b86ee4f9b3e", "kind": "tutorial", "validation": { "outcome": "unsupported", "diagnostic": "not a callable function", "source_line": 82 } }
   ],
   "annotations": [
+    { "path": "playground/examples/arp.js", "kind": "semantic_gap", "tasks": ["T11"], "detail": "Mutable graphs work. Native note degrees remain bounded to 28. The final amplitude sequence reaches 32." },
+    { "path": "playground/examples/modulation.js", "kind": "semantic_gap", "tasks": ["T11"], "detail": "Shared native graphs and additive connections work. Native noise LFOs hold deterministic values at their frequency." },
     { "path": "playground/examples/effects.js", "kind": "tutorial_state", "tasks": ["T10", "T30"], "detail": "T10 implements fades and BitCrusher. Run tutorial sections independently to stay within the eight-effect limit." },
     { "path": "playground/examples/acid.js", "kind": "tutorial_state", "tasks": ["T02"], "detail": "T02 corrects beats to a captured-tempo ramp and covers the original nested hat modulation. Sound generators remain native approximations." },
     { "path": "playground/examples/arp.js", "kind": "tutorial_state", "tasks": ["T30"], "detail": "Run the evolving arpeggio definitions separately, not as one accumulated resource allocation." },
@@ -66,6 +68,15 @@
     { "path": "playground/examples/multithreaded.js", "kind": "unsupported_integration", "tasks": ["T26"], "detail": "AudioWorkletProcessor, window, alert, and arbitrary audio-thread callbacks need native alternatives." }
   ],
   "cases": [
+    { "id": "accumulator-arpeggio", "path": "playground/examples/arp.js", "ranges": [[23,24],[35,36]], "coverage": "supported", "validation": { "outcome": "pass" }, "oracle": { "kind": "audio" } },
+    { "id": "mutable-arpeggio-parameters", "path": "playground/examples/arp.js", "ranges": [[50,53],[61,63]], "coverage": "supported", "validation": { "outcome": "pass" }, "oracle": { "kind": "audio" } },
+    { "id": "sequenced-arpeggio-frequency", "path": "playground/examples/arp.js", "ranges": [[93,97]], "coverage": "supported", "validation": { "outcome": "pass" }, "oracle": { "kind": "audio" } },
+    { "id": "arpeggio-native-degree-limit", "path": "playground/examples/arp.js", "ranges": [[93,98]], "coverage": "blocked", "validation": { "outcome": "unsupported", "diagnostic": "Signal range [0, 32] exceeds [-28, 28]" } },
+    { "id": "waveform-first-graphics-lfo", "path": "playground/examples/modulation.js", "ranges": [[29,30]], "coverage": "supported", "validation": { "outcome": "pass" }, "oracle": { "kind": "graphics_signal", "samples": [[0,1],[0.5,1.5],[1,1]] } },
+    { "id": "additive-frequency-modulation", "path": "playground/examples/modulation.js", "ranges": [[67,81]], "coverage": "supported", "validation": { "outcome": "pass" }, "oracle": { "kind": "audio" } },
+    { "id": "custom-additive-modulation", "path": "playground/examples/modulation.js", "ranges": [[88,93]], "coverage": "supported", "validation": { "outcome": "pass" }, "oracle": { "kind": "audio" } },
+    { "id": "native-noise-note-pattern", "path": "playground/examples/random.js", "ranges": [[89,90]], "coverage": "supported", "validation": { "outcome": "pass" }, "oracle": { "kind": "audio" } },
+    { "id": "native-sample-and-hold", "path": "playground/examples/random.js", "ranges": [[95,96]], "coverage": "supported", "validation": { "outcome": "pass" }, "oracle": { "kind": "audio" } },
     { "id": "bus-gain-fade-and-bitcrusher", "path": "playground/examples/effects.js", "ranges": [[97,110]], "coverage": "supported", "validation": { "outcome": "pass" }, "oracle": { "kind": "audio" } },
     { "id": "gain-fade-null-endpoint", "path": "playground/examples/sounddesign_envelopes.js", "ranges": [[140,141]], "coverage": "supported", "validation": { "outcome": "pass" }, "oracle": { "kind": "audio" } },
     { "id": "loudness-fade-null-endpoint", "path": "playground/examples/sounddesign_envelopes.js", "ranges": [[144,145]], "coverage": "supported", "validation": { "outcome": "pass" }, "oracle": { "kind": "audio" } },

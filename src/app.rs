@@ -226,16 +226,26 @@ impl App {
         let program = completion.program;
         let clock = self.clock();
         let mut staged = self.world.clone();
+        staged.set_sample_rate(clock.sample_rate);
+        staged.set_signal_snapshot(self.audio.as_ref().and_then(AudioOutput::signal_snapshot));
         let result = (|| {
             for command in program.graphics {
                 staged.apply_at(command, clock.position, clock.seconds)?;
             }
             staged.tick_with_tempo(clock.position, clock.seconds, clock.bpm)?;
             if self.audio.is_none()
-                && program
-                    .audio
-                    .iter()
-                    .any(|command| !matches!(command, crate::engine::AudioCommand::Clear))
+                && program.audio.iter().any(|command| {
+                    !matches!(
+                        command,
+                        crate::engine::AudioCommand::Clear
+                            | crate::engine::AudioCommand::SignalCreate { .. }
+                            | crate::engine::AudioCommand::SignalUpdate { .. }
+                            | crate::engine::AudioCommand::SequenceControl {
+                                target: crate::sequencing::SequenceTarget::Signal { .. },
+                                ..
+                            }
+                    )
+                })
             {
                 return Err("Audio unavailable; Retry audio before running audio commands".into());
             }
@@ -252,6 +262,8 @@ impl App {
             return;
         }
         self.world = staged;
+        self.world
+            .set_signal_snapshot(self.audio.as_ref().and_then(AudioOutput::signal_snapshot));
         self.has_onframe = program.has_onframe;
         for (error, message) in program.logs {
             self.log(error, message);
@@ -488,6 +500,8 @@ impl eframe::App for App {
         }
         let clock = self.clock();
         self.volume = clock.volume;
+        self.world
+            .set_signal_snapshot(self.audio.as_ref().and_then(AudioOutput::signal_snapshot));
         if let Err(error) = self
             .world
             .tick_with_tempo(clock.position, clock.seconds, clock.bpm)

@@ -68,6 +68,10 @@ pub enum SequenceTarget {
     Shape {
         id: u32,
     },
+    Signal {
+        id: usize,
+        parameter: u8,
+    },
 }
 
 impl SequenceTarget {
@@ -86,6 +90,12 @@ impl SequenceTarget {
 
     pub fn validate(self) -> Result<(), &'static str> {
         match self {
+            Self::Signal { id, parameter }
+                if id >= crate::signals::MAX_SIGNALS
+                    || usize::from(parameter) >= crate::signals::MAX_NODES =>
+            {
+                Err("Sequence signal target is outside the native slots")
+            }
             Self::Note { id }
             | Self::Notef { id }
             | Self::Notec { id }
@@ -191,6 +201,13 @@ pub struct ValueSequence {
 }
 
 impl ValueSequence {
+    pub fn resolve_shared(&mut self, snapshot: crate::signals::SignalSnapshot, seconds: f64) {
+        if let Some(signal) = self.pattern.signal {
+            self.signal_state
+                .get_or_insert_with(|| SignalState::new(seconds))
+                .resolve_shared(signal, snapshot);
+        }
+    }
     pub fn new(pattern: ValuePattern) -> Self {
         Self {
             pattern,

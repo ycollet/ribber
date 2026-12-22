@@ -128,6 +128,9 @@ struct Case {
 #[derive(Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 enum Oracle {
+    GraphicsSignal {
+        samples: Vec<[f64; 2]>,
+    },
     Audio {
         #[serde(default)]
         duration_seconds: Option<f64>,
@@ -329,6 +332,17 @@ fn world(program: Program) -> World {
 
 fn assert_oracle(case: &Case, oracle: &Oracle, mut runtime: Runtime, program: Program) {
     match oracle {
+        Oracle::GraphicsSignal { samples } => {
+            let mut world = world(program);
+            for [seconds, expected] in samples {
+                world.tick(*seconds / 2.0, *seconds).unwrap();
+                assert!(
+                    (f64::from(world.scene.radius) - expected).abs() < 1e-6,
+                    "{} at {seconds}",
+                    case.id
+                );
+            }
+        }
         Oracle::Audio { duration_seconds } => {
             let duration = duration_seconds.unwrap_or(2.0);
             assert!(duration.is_finite() && (0.125..=120.0).contains(&duration));
