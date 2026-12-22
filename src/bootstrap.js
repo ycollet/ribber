@@ -35,7 +35,7 @@ function __ribberGuard(object,name) {
   const limits={note:1,chord:1,trigger:1,tidal:2,connect:2,disconnect:0,stop:0,dispose:0,
     bus:0,render:0,translate:3,scale:1,rotate:4,color:3,material:1,lookAt:3,clear:0,
     pause:0,resume:0,start:1,btos:1,stob:1,mstos:1,btoms:1,toSamples:1,ms:1,samples:1,
-    reverse:0,transpose:1,shuffle:0};
+    reverse:0,transpose:1,shuffle:0,spread:1};
   for(const key of Object.keys(object)) {
     const descriptor=Object.getOwnPropertyDescriptor(object,key);
     if(typeof descriptor.value==="function" && !key.startsWith("__"))
@@ -655,68 +655,146 @@ var __ribberPresets = {
   "cry": {waveform:"sine",gain:0.12,decay:0.1,sustain:0.4,release:0.25},
   "short": {attack:0.002,release:0.05},
   "acidBass2": {waveform:"saw",attack:0.002,decay:0.15,release:0.1,cutoff:0.5,q:0.5,filter:true},
-  "rhodes": {instrument:"rhodes",waveform:"sine",attack:0.005,decay:1.5,release:0.4,gain:0.15}
+  "rhodes": {instrument:"rhodes",waveform:"sine",attack:0.005,decay:1.5,release:0.4,gain:0.15},
+  "bleep": {waveform:"sine",attack:.0078125,decay:.0625,release:.05},
+  "bleep.echo": {waveform:"sine",attack:.0078125,decay:.0625,release:.05,gain:.25},
+  "blank": {waveform:"sine",filter:false},
+  "bass.hollow": {waveform:"saw",octave:-1,attack:.002,decay:.5,release:.1,
+    cutoff:.65,q:.2,saturation:20,glide:100,filter:true},
+  "pwm.squeak": {waveform:"pwm",pulsewidth:.15,shape:"exponential",attack:.001,decay:.125,release:.05,
+    cutoff:.65,q:.8,saturation:5,glide:100,filter:true}
+};
+const __ribberMonoPresets=Object.assign({},__ribberPresets,{
+  shinybass:{waveform:"saw",octave:-1,attack:.002,decay:.2,release:.08,cutoff:.8,q:.125,filter:true},
+  bass:{waveform:"square",octave:-1,attack:.001,decay:.5,release:.1,cutoff:.35,q:.15,filter:true},
+  easyfx:{waveform:"saw",attack:.005,decay:.3,release:.2,cutoff:.55,q:.3,filter:true},
+  "bass.stab":{waveform:"saw",detune2:1.5,detune3:.5,octave:-1,attack:.002,decay:.2,release:.05,cutoff:.5,q:.35,filter:true,gain:.3},
+  lead:{waveform:"saw",attack:.005,decay:.2,sustain:.5,release:.2,cutoff:.7,q:.25,filter:true},
+  pluckEcho:{waveform:"saw",attack:.0001,decay:.125,release:.06,cutoff:.3,q:.5,filter:true}
+});
+const __ribberFmPresets={
+  gong:{cmRatio:1.4,index:.95,attack:.0078125,decay:4,release:.4},
+  perc:{cmRatio:4/3,index:.5,attack:.0005,decay:.25,release:.08,spread:.99},
+  deepbass:{cmRatio:1,index:3,feedback:.005,octave:-1,attack:.0078125,decay:1,release:.1},
+  bass:{cmRatio:1,index:3,octave:0,attack:.0078125,decay:.125,release:.08},
+  "bass.electro":{cmRatio:1,index:3,octave:0,attack:.0078125,decay:.125,release:.08,
+    saturation:20,cutoff:.6835,q:.25,filter:true}
+};
+const __ribberDrumPresets={
+  kick:{deep:{decay:.12,release:.45},long:{decay:.3,release:.65},tight:{decay:.035,release:.075}},
+  snare:{snappy:{decay:.125,release:.12,gain:.25}},
+  hat:{}
+};
+const __ribberPresetEffects={
+  rhodes:[{kind:"delay",options:{time:ms(120),feedback:.25,mix:.18}}],
+  "bleep.echo":[{kind:"delay",options:{time:1/12,feedback:.5,mix:.35}}],
+  pluckEcho:[{kind:"delay",options:{time:1/6,feedback:.65,mix:.35}}],
+  easyfx:[{kind:"delay",options:{time:1/6,feedback:.45,mix:.2}},
+    {kind:"reverb",options:{feedback:.65,mix:.2}}]
 };
 function Synth(preset = {}, options) {
   return __ribberSynth(preset,options);
 }
-function __ribberSynth(preset={},options,convertTime=true,name="Synth") {
+function __ribberSynth(preset={},options,convertTime=true,name="Synth",catalog=__ribberPresets,defaults={}) {
   const compatibility=__ribberCompatibility,limits=__ribberLimits(compatibility);
   let nativePreset={};
   if (typeof preset === "string") {
-    if (!Object.prototype.hasOwnProperty.call(__ribberPresets,preset)) throw new RangeError("Unsupported synth preset: "+preset);
-    nativePreset=__ribberPresets[preset];
+    if (!Object.prototype.hasOwnProperty.call(catalog,preset)) throw new RangeError("Unsupported "+(name==="Synth"?"synth":name)+" preset: "+preset);
+    nativePreset=catalog[preset];
     options=options===undefined ? {} : options;
   } else {
     if (options !== undefined) throw new TypeError("Second options argument is only supported with a preset name");
     options=preset;
   }
-  __ribberOptions(options,"Synth",["waveform","instrument","gain","pan","attack","decay","sustain","sustainLevel",
-    "release","hold","voices","saturation","glide","cutoff","q","Q","filter","octave","filterModel","filterMode","frequency"]);
+  const fm=defaults.instrument==="fm";
+  const mono=defaults.instrument==="mono";
+  const oscillators=(defaults.instrument===undefined || mono) && name!=="Sampler" && !["Kick","Snare","Hat"].includes(name);
+  const pluck=defaults.instrument==="pluck";
+  __ribberOptions(options,name,["waveform","instrument","gain","pan","attack","decay","sustain","sustainLevel",
+    "release","hold","voices","maxVoices","spread","saturation","glide","cutoff","q","Q","filter","octave",
+    "filterModel","filterMode","frequency","sustainTime","useADSR","shape","filterMult","loudness",
+    ...(oscillators?["pulsewidth","antialias"]:[]),...(mono?["detune2","detune3"]:[]),
+    ...(pluck?["blend"]:[]),...(fm?["cmRatio","index","feedback"]:[])]);
+  if(options.voices!==undefined && options.maxVoices!==undefined)throw new TypeError("Use voices or maxVoices, not both");
+  if(defaults.instrument!==undefined && options.instrument!==undefined)throw new TypeError(name+" has a fixed instrument");
+  if(defaults.instrument===undefined && options.instrument!==undefined &&
+      !["synth","rhodes","kick","snare","hat"].includes(options.instrument))throw new TypeError("Use the named native instrument constructor");
   if(options.Q!==undefined && options.q!==undefined)throw new TypeError("Use Q or q, not both");
-  if(options.sustain!==undefined && options.sustainLevel!==undefined)throw new TypeError("Use sustainLevel or native sustain, not both");
-  if(compatibility==="upstream" && options.sustain!==undefined)
-    throw new TypeError("Upstream sustain duration is unsupported; use sustainLevel and native hold");
+  const sustainDuration=compatibility==="upstream" || options.useADSR===true;
+  if(!sustainDuration && options.sustain!==undefined && options.sustainLevel!==undefined)
+    throw new TypeError("Use sustainLevel or native sustain, not both");
+  if(sustainDuration && options.sustain!==undefined && options.sustainTime!==undefined)
+    throw new TypeError("Use sustain or sustainTime, not both");
   if(options.filter!==undefined && options.filterModel!==undefined)throw new TypeError("Use filter or filterModel, not both");
   const config=Object.assign({
     waveform:"sine",instrument:"synth",gain:0.15,pan:0,attack:0.01,decay:0,sustain:0,release:0.15,hold:0.2,voices:1,
-    saturation:0,glide:0,cutoff:1,q:0,filter:false,octave:0,filter_mode:0,filter_locked:false
-  },nativePreset,options);
+    saturation:0,glide:0,cutoff:1,q:0,filter:false,octave:0,filter_mode:0,filter_locked:false,
+    cmRatio:2,index:2,feedback:0,spread:0,pulsewidth:.5,antialias:true,detune2:0,detune3:0,
+    blend:0,sustainTime:.2,useADSR:false,shape:"linear",filter_model:3,filterMult:0,loudness:1
+  },defaults,nativePreset,options);
+  if(options.maxVoices!==undefined)config.voices=options.maxVoices;
+  delete config.maxVoices;
+  config.cm_ratio=config.cmRatio;delete config.cmRatio;
   config.compatibility=compatibility;
+  if(sustainDuration && options.sustain!==undefined) {
+    config.sustainTime=options.sustain;
+    config.sustain=nativePreset.sustain===undefined?defaults.sustain===undefined?0:defaults.sustain:nativePreset.sustain;
+  }
+  if(config.useADSR && options.sustainLevel===undefined && nativePreset.sustain===undefined && defaults.sustain===undefined)
+    config.sustain=.6;
   if(options.sustainLevel!==undefined)config.sustain=options.sustainLevel;
   delete config.sustainLevel;
-  const pitched=["synth","rhodes"].includes(config.instrument);
-  if(!["synth","rhodes","kick","snare","hat"].includes(config.instrument))throw new TypeError("Unsupported native instrument");
+  const pitched=["synth","mono","sine","rhodes","fm","pluck","conga"].includes(config.instrument);
+  if(!["synth","mono","sine","rhodes","fm","pluck","conga","kick","snare","hat"].includes(config.instrument))throw new TypeError("Unsupported native instrument");
   if(!pitched && ["frequency","octave","glide","waveform"].some(key=>Object.prototype.hasOwnProperty.call(options,key)))
     throw new TypeError("Native drums have fixed pitch and waveform");
   if(config.instrument==="rhodes" && options.waveform!==undefined)throw new TypeError("Rhodes has a fixed waveform; use Synth");
+  if(!["synth","mono"].includes(config.instrument) && ["pulsewidth","antialias","detune2","detune3"].some(key=>options[key]!==undefined))
+    throw new TypeError(name+" has a fixed oscillator");
+  if(["sine","fm","pluck","conga"].includes(config.instrument) && options.waveform!==undefined)
+    throw new TypeError(name+" has a fixed oscillator; use Synth for waveform controls");
   const filterModel=value=>{
-    if(value!==0 && value!==3)throw new RangeError("filterModel supports 0 (disabled) or 3 (native state-variable filter); other models remain unsupported");
+    if(!Number.isInteger(value)||value<0||value>4)throw new RangeError("filterModel must be an integer from 0 to 4");
   };
-  if(options.filterModel!==undefined){filterModel(options.filterModel);config.filter=options.filterModel===3;config.filter_locked=true;}
-  else if(options.filter===undefined && ["cutoff","q","Q","filterMode"].some(key=>Object.prototype.hasOwnProperty.call(options,key)))config.filter=true;
+  if(options.filterModel!==undefined){filterModel(options.filterModel);config.filter=options.filterModel!==0;config.filter_model=options.filterModel;config.filter_locked=true;}
+  else if(options.filter!==undefined)config.filter_locked=true;
+  else if(options.filter===undefined && ["cutoff","q","Q","filterMode","filterMult"].some(key=>Object.prototype.hasOwnProperty.call(options,key)))config.filter=true;
   if(options.filterMode!==undefined)config.filter_mode=options.filterMode;
   delete config.filterModel;delete config.filterMode;
   if(compatibility==="upstream") {
     const pan=options.pan===undefined ? .5 : __ribberNumber(options.pan,"pan",0,1);
     config.pan=pan*2-1;
   }
-  const musicalTime=convertTime && ["synth","rhodes"].includes(config.instrument);
+  const musicalTime=convertTime && pitched;
   for(const property of ["attack","decay","release"]) {
     if(musicalTime && Object.prototype.hasOwnProperty.call(options,property)) {
       config[property]=__ribberSeconds(options[property],property,property==="decay" ? 0 : 1/384000,120);
     }
   }
+  if(options.sustainTime!==undefined || sustainDuration && options.sustain!==undefined)
+    config.sustainTime=musicalTime?__ribberSeconds(config.sustainTime,"sustain time",0,120)
+      :__ribberNumber(config.sustainTime,"sustain time",0,120);
+  config.sustain_time=config.sustainTime;delete config.sustainTime;
+  config.use_adsr=config.useADSR;delete config.useADSR;
+  config.filter_mult=config.filterMult;delete config.filterMult;
   if (Object.prototype.hasOwnProperty.call(config,"Q")) {config.q=config.Q;delete config.Q;}
-  if (!["sine","saw","square","triangle"].includes(config.waveform)) throw new RangeError("Unsupported waveform");
+  if (!["sine","saw","square","triangle","pwm"].includes(config.waveform)) throw new RangeError("Unsupported waveform");
   if (!Number.isInteger(config.voices) || config.voices<1 || config.voices>8) throw new RangeError("voices must be from 1 to 8");
   for(const [key,min,max] of [["gain",0,1],["pan",-1,1],["attack",1/384000,120],["decay",0,120],
     ["sustain",0,1],["release",1/384000,120],["hold",0,10],["saturation",0,limits.saturation],
-    ["glide",0,1000],["cutoff",0,1],["q",0,1],["octave",-8,8],["filter_mode",0,3]])
+    ["glide",0,1000],["cutoff",0,1],["q",0,1],["octave",-8,8],["filter_mode",0,3],
+    ["cm_ratio",.1,20],["index",0,20],["feedback",0,.95],["spread",0,1],["pulsewidth",.01,.99],
+    ["detune2",-.99,4],["detune3",-.99,4],["blend",0,1],["sustain_time",0,120],["filter_mult",0,16],["loudness",0,16]])
     __ribberNumber(config[key],key,min,max);
   if(!Number.isInteger(config.octave)||!Number.isInteger(config.filter_mode))throw new TypeError("octave and filterMode must be integers");
   if(typeof config.filter!=="boolean")throw new TypeError("filter must be a boolean");
+  if(typeof config.antialias!=="boolean" || typeof config.use_adsr!=="boolean")throw new TypeError("antialias and useADSR must be booleans");
+  if(!["linear","exponential"].includes(config.shape))throw new TypeError("shape supports linear or exponential");
   if(config.frequency!==undefined)__ribberNumber(config.frequency,"frequency",20,10000);
+  const presetEffects=typeof preset==="string"?__ribberPresetEffects[preset]||[]:[];
+  if(__ribberEffects.filter(effect=>effect===null).length<presetEffects.length)
+    throw new RangeError("Not enough native effect slots for "+name+" preset: "+preset);
+  __ribberCheckCommands(1+3*presetEffects.length+(config.instrument==="sine"?1:0));
   const id=__ribberSynths.findIndex(value=>value===null);
   if (id<0) throw new RangeError("At most 16 active synths; call synth.dispose() to reclaim one");
   let alive=true;
@@ -777,6 +855,11 @@ function __ribberSynth(preset={},options,convertTime=true,name="Synth") {
     __id:id,__compatibility:compatibility,__alive:()=>alive,
     note,
     chord,
+    spread(amount=1){
+      check();__ribberNumber(amount,"spread",0,1);
+      __ribberCommands.push({op:"synthsetting",id,setting:{parameter:"spread",value:amount}});
+      return synth;
+    },
     __check:check,__routes:[{destination:Out,gain:1}],__connected:false,
     connect(destination=Out,gain=1) {
       check();
@@ -804,52 +887,71 @@ function __ribberSynth(preset={},options,convertTime=true,name="Synth") {
     },
     __retire() { alive=false; },
   };
-  let filterEnabled=config.filter,filterExplicit=config.filter_locked;
+  let filterEnabled=config.filter,filterExplicit=config.filter_locked,selectedModel=config.filter_model,useADSR=config.use_adsr;
   for (const [property,min,max] of [
     ["gain",0,1],["pan",-1,1],["frequency",20,10000],["decay",0,120],
     ["attack",1/384000,120],["release",1/384000,120],
     ["glide",0,1000],["cutoff",0,1],["Q",0,1],["saturation",0,limits.saturation],
-    ["sustain",0,1],["hold",0,10]
+    ["sustain",0,1],["hold",0,10],["loudness",0,16],["filterMult",0,16],["sustainTime",0,120],
+    ...(oscillators && ["synth","mono"].includes(config.instrument)?[["pulsewidth",.01,.99]]:[]),
+    ...(config.instrument==="mono"?[["detune2",-.99,4],["detune3",-.99,4]]:[]),
+    ...(fm?[["cmRatio",.1,20],["index",0,20],["feedback",0,.95]]:[]),
+    ...(pluck?[["blend",0,1]]:[])
   ]) {
     if(!pitched && ["frequency","glide"].includes(property))continue;
     const pan=property==="pan" && compatibility==="upstream";
-    const publicName=property==="sustain" && compatibility==="upstream" ? "sustainLevel" : property;
+    const publicName=property==="sustain"?"sustainLevel":property;
+    const nativeName={filterMult:"filtermult",sustainTime:"sustaintime",cmRatio:"cmratio"}[property]||property;
+    const configName={filterMult:"filter_mult",sustainTime:"sustain_time",cmRatio:"cm_ratio"}[property]||property;
     __ribberProperty(synth,publicName,property==="frequency" ? config.frequency===undefined?130.8128:config.frequency
-      : pan ? (config.pan+1)/2 : config[property==="Q" ? "q" : property],pan?0:min,max,control=>{
+      : pan ? (config.pan+1)/2 : config[property==="Q" ? "q" : configName],pan?0:min,max,control=>{
       check();
-      if(["cutoff","Q"].includes(property) && !filterExplicit)filterEnabled=true;
-      __ribberCommands.push({op:"param",id,effect:false,parameter:property==="Q" ? "q" : property,control,compatibility});
-    },musicalTime && ["attack","decay","release"].includes(property),
-      {kind:"param",id,effect:false,parameter:property==="Q" ? "q" : property},false,pan?__ribberPan:value=>value);
+      if(["cutoff","Q","filterMult"].includes(property) && !filterExplicit)filterEnabled=true;
+      __ribberCommands.push({op:"param",id,effect:false,parameter:property==="Q" ? "q" : nativeName,control,compatibility});
+    },musicalTime && ["attack","decay","release","sustainTime"].includes(property),
+      {kind:"param",id,effect:false,parameter:property==="Q" ? "q" : nativeName},false,pan?__ribberPan:value=>value);
   }
-  if(compatibility==="native")Object.defineProperty(synth,"sustainLevel",{get:()=>synth.sustain,set:value=>{synth.sustain=value;}});
+  Object.defineProperty(synth,"sustain",{get:()=>compatibility==="upstream"||useADSR?synth.sustainTime:synth.sustainLevel,
+    set:value=>{if(compatibility==="upstream"||useADSR)synth.sustainTime=value;else synth.sustainLevel=value;}});
   const sendSetting=(parameter,value)=>__ribberCommands.push({op:"synthsetting",id,setting:{parameter,value}});
   if(pitched)__ribberSetting(synth,"octave",config.octave,value=>{
     __ribberNumber(value,"octave",-8,8);if(!Number.isInteger(value))throw new TypeError("octave must be an integer");
   },value=>sendSetting("octave",value));
-  if(config.instrument==="synth" && name!=="Sampler")__ribberSetting(synth,"waveform",config.waveform,value=>{
-    if(!["sine","saw","square","triangle"].includes(value))throw new TypeError("Unsupported waveform");
+  if(["synth","mono"].includes(config.instrument) && name!=="Sampler")__ribberSetting(synth,"waveform",config.waveform,value=>{
+    if(!["sine","saw","square","triangle","pwm"].includes(value))throw new TypeError("Unsupported waveform");
   },value=>sendSetting("waveform",value));
+  if(oscillators && ["synth","mono"].includes(config.instrument))__ribberSetting(synth,"antialias",config.antialias,value=>{
+    if(typeof value!=="boolean")throw new TypeError("antialias must be a boolean");
+  },value=>sendSetting("antialias",value));
+  __ribberSetting(synth,"useADSR",useADSR,value=>{
+    if(typeof value!=="boolean")throw new TypeError("useADSR must be a boolean");
+  },value=>{sendSetting("useadsr",value);useADSR=value;});
+  __ribberSetting(synth,"shape",config.shape,value=>{
+    if(!["linear","exponential"].includes(value))throw new TypeError("shape supports linear or exponential");
+  },value=>sendSetting("shape",value));
   Object.defineProperty(synth,"filter",{enumerable:true,get:()=>filterEnabled,set:value=>{
     if(typeof value!=="boolean")throw new TypeError("filter must be a boolean");
     check();sendSetting("filter",value);filterEnabled=value;filterExplicit=true;
+    if(value && selectedModel===0)selectedModel=3;
   }});
-  Object.defineProperty(synth,"filterModel",{enumerable:true,get:()=>filterEnabled?3:0,set:value=>{
-    filterModel(value);synth.filter=value===3;
+  Object.defineProperty(synth,"filterModel",{enumerable:true,get:()=>filterEnabled?selectedModel:0,set:value=>{
+    filterModel(value);check();sendSetting("filtermodel",value);selectedModel=value;filterEnabled=value!==0;filterExplicit=true;
   }});
   __ribberSetting(synth,"filterMode",config.filter_mode,value=>{
     if(!Number.isInteger(value)||value<0||value>3)throw new RangeError("filterMode supports 0 (lowpass), 1 (highpass), 2 (bandpass), or 3 (notch)");
   },value=>sendSetting("filtermode",value));
-  Object.defineProperty(synth,"loudness",{get:()=>synth.gain,set:value=>{synth.gain=value;}});
+  Object.defineProperty(synth,"maxVoices",{value:config.voices,enumerable:true});
   for(const [property,parameter,initial,max] of [
-    ["loudnessV","gainv",1,2],["cutoffV","cutoffv",1,1],["QV","qv",0,1]
+    ["loudnessV","loudnessv",1,16],["cutoffV","cutoffv",1,1],["QV","qv",0,1]
   ]) __ribberProperty(synth,property,initial,0,max,control=>{
-    check();__ribberCommands.push({op:"param",id,effect:false,parameter,control});
+    check();if(["cutoffv","qv"].includes(parameter) && !filterExplicit)filterEnabled=true;
+    __ribberCommands.push({op:"param",id,effect:false,parameter,control});
   },false,{kind:"param",id,effect:false,parameter});
   synth=__ribberGuard(synth,name);
   __ribberSynths[id]=synth;
   __ribberTarget(synth).fx=__ribberFx([synth],synth);
-  if (preset==="rhodes") synth.fx.add(Delay({time:ms(120),feedback:0.25,mix:0.18}));
+  if(presetEffects.length)synth.fx.add(...presetEffects.map(effect=>__ribberEffect(effect.kind,effect.options)));
+  if(config.instrument==="sine")synth.note(0);
   return synth;
 }
 for (let voices=1;voices<=8;voices++) {
@@ -863,9 +965,41 @@ for (let voices=1;voices<=8;voices++) {
     return Synth(Object.assign({},preset,{voices}));
   };
 }
-function Monosynth(preset={},options) { return Synth(preset,options); }
-function __ribberDrum(instrument,options) {
-  const synth=Synth(Object.assign({instrument,attack:0.001,decay:0.02,release:instrument==="kick"?0.2:0.08,gain:0.2},options || {}));
+function Monosynth(preset={},options) {
+  return __ribberSynth(preset,options,true,"Monosynth",__ribberMonoPresets,{instrument:"mono"});
+}
+function FM(preset={},options) {
+  return __ribberSynth(preset,options,true,"FM",__ribberFmPresets,{instrument:"fm",attack:.002,decay:.3});
+}
+function Sine(options={}) {
+  return __ribberSynth(options,undefined,true,"Sine",{},
+    {instrument:"sine",attack:.001,sustain:1,hold:10,release:.05});
+}
+function Pluck(options={}) {
+  return __ribberSynth(options,undefined,true,"Pluck",{},{instrument:"pluck",attack:.001,decay:.5,release:.1});
+}
+function Conga(options={}) {
+  return __ribberTrigger(__ribberSynth(options,undefined,true,"Conga",{},
+    {instrument:"conga",attack:.001,decay:.15,release:.1,gain:.2}));
+}
+function __ribberPoly(constructor,preset,options,voices=4) {
+  if(typeof preset==="string") {
+    options=options===undefined?{}:options;__ribberObject(options,"Poly instrument");
+    if(options.voices===undefined && options.maxVoices===undefined)options=Object.assign({},options,{voices});
+    return constructor(preset,options);
+  }
+  if(options!==undefined)throw new TypeError("Second options argument requires a preset name");
+  __ribberObject(preset,"Poly instrument");
+  return constructor(preset.voices===undefined && preset.maxVoices===undefined?Object.assign({},preset,{voices}):preset);
+}
+function PolySynth(preset={},options){return __ribberPoly(Synth,preset,options);}
+function PolyFM(preset={},options){return __ribberPoly(FM,preset,options);}
+function PolyMono(preset={},options){return __ribberPoly(Monosynth,preset,options);}
+function PolyConga(options={}){return __ribberPoly(Conga,options);}
+function __ribberDrum(instrument,preset={},options) {
+  const name={kick:"Kick",snare:"Snare",hat:"Hat"}[instrument];
+  const synth=__ribberSynth(preset,options,false,name,__ribberDrumPresets[instrument],
+    {instrument,attack:.001,decay:.02,release:instrument==="kick"?.2:.08,gain:.2});
   return __ribberTrigger(synth);
 }
 function __ribberTrigger(synth) {
@@ -897,8 +1031,8 @@ function __ribberTrigger(synth) {
   __ribberTarget(synth).trigger=__ribberMethod(trigger,"trigger",1);
   return synth;
 }
-function Kick(options={}) { return __ribberDrum("kick",options); }
-function Snare(options={}) { return __ribberDrum("snare",options); }
+function Kick(preset={},options) { return __ribberDrum("kick",preset,options); }
+function Snare(preset={},options) { return __ribberDrum("snare",preset,options); }
 function Hat(options={}) { return __ribberDrum("hat",options); }
 function Drums(options={}) {
   __ribberObject(options,"Drums");
@@ -937,12 +1071,14 @@ function Drums(options={}) {
 }
 function Sampler(path,options={}) {
   __ribberOptions(options,"Sampler",["gain","pan","attack","decay","sustain","sustainLevel","hold","release","voices",
-    "saturation","glide","cutoff","Q","q","filter","filterModel","filterMode","octave","frequency"]);
+    "saturation","glide","cutoff","Q","q","filter","filterModel","filterMode","octave","frequency",
+    "sustainTime","useADSR","shape","filterMult","loudness"]);
   const paths=Array.isArray(path)?path:[path];
   if(!paths.length || paths.length>8 || paths.some(path=>typeof path!=="string" || !path.length || path.length>4096))
     throw new TypeError("Sampler expects one to eight local WAV paths");
   const sampleOptions=Object.assign({attack:0.001,decay:0,sustainLevel:1,hold:10,release:0.02},options);
-  if(options.sustain!==undefined)delete sampleOptions.sustainLevel;
+  if(options.sustain!==undefined && __ribberCompatibility==="native" && options.useADSR!==true)
+    delete sampleOptions.sustainLevel;
   const synth=__ribberSynth(sampleOptions,undefined,false,"Sampler");
   paths.forEach((path,index)=>__ribberCommands.push({op:"sampleslot",id:synth.__id,index,path}));
   Object.defineProperty(__ribberTarget(synth),"length",{value:paths.length});
@@ -952,10 +1088,11 @@ function Sampler(path,options={}) {
   return __ribberTrigger(synth);
 }
 
-function __ribberEffect(kind,options={}) {
+function __ribberEffect(kind,options={},overrides) {
   const compatibility=__ribberCompatibility;
   if (typeof options==="string") {
-    if (options==="space" && kind==="reverb") options={feedback:0.85,mix:0.75};
+    if (options==="earshred" && kind==="distortion") options={pregain:100,drive:5,postgain:.06,mix:1};
+    else if (options==="space" && kind==="reverb") options={feedback:0.85,mix:0.75};
     else if (options==="short" && kind==="delay") options={time:ms(125),feedback:0.3,mix:0.35};
     else if (kind==="delay" && /^\d+\/\d+$/.test(options)) {
       const [numerator,denominator]=options.split("/").map(Number);
@@ -963,6 +1100,12 @@ function __ribberEffect(kind,options={}) {
       options={time:fraction};
     }
     else throw new RangeError("Unsupported effect preset");
+    if(overrides!==undefined) {
+      __ribberObject(overrides,"Effect preset");
+      options=Object.assign({},options,overrides);
+    }
+  } else if(overrides!==undefined) {
+    throw new TypeError("Second options argument requires an effect preset name");
   }
   const allowed={bus:["gain","pan","input","inputs"],delay:["gain","pan","input","time","feedback","mix"],
     reverb:["gain","pan","input","feedback","mix"],filter:["gain","pan","input","cutoff","mix"],
@@ -1090,10 +1233,11 @@ function __ribberEffect(kind,options={}) {
   sources.forEach(source=>source.connect(effect));
   return effect;
 }
-function Delay(options={}) {return __ribberEffect("delay",options);}
-function Reverb(options={}) {return __ribberEffect("reverb",options);}
+function Delay(preset={},options) {return __ribberEffect("delay",preset,options);}
+function Reverb(preset={},options) {return __ribberEffect("reverb",preset,options);}
+function Freeverb(preset={},options) {return __ribberEffect("reverb",preset,options);}
 function Filter(options={}) {return __ribberEffect("filter",options);}
-function Distortion(options={}) {return __ribberEffect("distortion",options);}
+function Distortion(preset={},options) {return __ribberEffect("distortion",preset,options);}
 function Bus2(preset={},options,...extra) {
   if(extra.length)throw new TypeError("Bus2 expects options or a preset and options");
   let name=null;
@@ -1273,10 +1417,107 @@ Graphics.camera.pos=__ribberGuard(Graphics.camera.pos,"camera position");
 Graphics.camera=__ribberGuard(Graphics.camera,"camera");
 Graphics=__ribberGuard(Graphics,"Graphics");
 Gibber=__ribberGuard(Gibber,"Gibber");
-for(const [name,maximum] of Object.entries({Synth:2,Monosynth:2,Kick:1,Snare:1,Hat:1,Drums:1,Sampler:2,
-  Delay:1,Reverb:1,Filter:1,Distortion:1,Bus2:2,Pattern:1,Euclid:3,lfo:4,sine:3,gen:1,cycle:1,beats:1,
+for(const [name,maximum] of Object.entries({Synth:2,Monosynth:2,FM:2,PolySynth:2,PolyFM:2,PolyMono:2,
+  Sine:1,Pluck:1,Conga:1,PolyConga:1,Kick:2,Snare:2,Hat:1,Drums:1,Sampler:2,
+  Delay:2,Reverb:2,Freeverb:2,Filter:1,Distortion:2,Bus2:2,Pattern:1,Euclid:3,lfo:4,sine:3,gen:1,cycle:1,beats:1,
   phasor:1,btof:1,btos:1,stob:1,mstos:1,btoms:1,ms:1,samples:1,time:1,Material:2,Sphere:1,Box:3,
   Torus:2,Union:2,Difference:2,Intersection:2,SmoothUnion:3})) {
   globalThis[name]=__ribberArity(globalThis[name],name,maximum);
 }
-for(let voices=1;voices<=8;voices++)Synth[voices]=__ribberArity(Synth[voices],"Synth["+voices+"]",2);
+for(const name of ["Synth","Monosynth","FM","PolySynth","PolyFM","PolyMono","Sine","Pluck","Conga","PolyConga"]) {
+  const constructor=globalThis[name],named=!["Sine","Pluck","Conga","PolyConga"].includes(name);
+  for(let voices=1;voices<=8;voices++)constructor[voices]=__ribberArity((preset={},options)=>{
+    if(typeof preset==="string" && named) {
+      options=options===undefined?{}:options;__ribberObject(options,name);
+      if(options.maxVoices!==undefined && options.maxVoices!==voices)
+        throw new TypeError("Voice shorthand conflicts with maxVoices");
+      const settings=Object.assign({},options,{voices});delete settings.maxVoices;
+      return constructor(preset,settings);
+    }
+    if(options!==undefined)throw new TypeError("Second options argument requires a preset name");
+    __ribberObject(preset,name);
+    if(preset.maxVoices!==undefined && preset.maxVoices!==voices)
+      throw new TypeError("Voice shorthand conflicts with maxVoices");
+    const settings=Object.assign({},preset,{voices});delete settings.maxVoices;
+    return constructor(settings);
+  },name+"["+voices+"]",named?2:1);
+}
+const __ribberFrozenValues=new WeakMap();
+function __ribberFreeze(value) {
+  if(value && typeof value==="object") {
+    if(__ribberFrozenValues.has(value))return __ribberFrozenValues.get(value);
+    for(const [key,child] of Object.entries(value))value[key]=__ribberFreeze(child);
+    Object.freeze(value);
+    const fail=()=>{throw new TypeError("Preset metadata is read-only");};
+    const frozen=new Proxy(value,{set:fail,defineProperty:fail,deleteProperty:fail});
+    __ribberFrozenValues.set(value,frozen);__ribberFrozenValues.set(frozen,frozen);
+    return frozen;
+  }
+  return value;
+}
+function __ribberCatalog(name,settings,controls,effects=__ribberPresetEffects) {
+  const constructor=globalThis[name],presets={};
+  for(const [preset,values] of Object.entries(settings)) {
+    const owned=effects[preset]||[];
+    presets[preset]=__ribberFreeze({
+      family:name,name:preset,approximation:true,
+      settings:Object.assign({},values),controls:{
+        constructor:controls.constructor.filter(key=>values.instrument!=="rhodes" || !["waveform","pulsewidth","antialias","detune2","detune3"].includes(key)),
+        mutable:[...controls.mutable.filter(key=>values.instrument!=="rhodes" || !["waveform","pulsewidth","antialias","detune2","detune3"].includes(key)),
+          ...(name==="Bus2" && owned.some(effect=>effect.kind==="delay")?["time","feedback"]:[])]},
+      effects:owned.map(effect=>({kind:effect.kind,options:Object.assign({},effect.options)})),
+      ownership:owned.length?"owned; shared effects survive disposal":"none"
+    });
+    Object.defineProperty(constructor,preset,{get:()=>constructor(preset),
+      set:()=>{throw new TypeError("Preset accessors are read-only");}});
+  }
+  const metadata=__ribberFreeze(presets);
+  const readonly=()=>{throw new TypeError("Preset catalogs are read-only");};
+  Object.defineProperty(constructor,"presets",{get:()=>metadata,set:readonly});
+  const list=__ribberArity(()=>{
+    const names=Object.keys(presets).sort();console.log(names);return names;
+  },name+".list",0);
+  Object.defineProperty(constructor,"list",{get:()=>list,set:readonly});
+}
+const __ribberPitchedControls={
+  constructor:["gain","pan","attack","decay","sustainLevel","hold","release","voices","maxVoices",
+    "frequency","octave","spread","cutoff","Q","filter","filterModel","filterMode","saturation","glide",
+    "sustainTime","sustain","useADSR","shape","filterMult","loudness"],
+  mutable:["gain","pan","attack","decay","sustainLevel","hold","release","frequency","octave",
+    "spread","cutoff","Q","filter","filterModel","filterMode","saturation","glide",
+    "sustainTime","sustain","useADSR","shape","filterMult","loudness"]
+};
+for(const name of ["Synth","PolySynth","Monosynth","PolyMono"])__ribberCatalog(name,
+  name.includes("Mono")?__ribberMonoPresets:__ribberPresets,
+  {constructor:[...__ribberPitchedControls.constructor,"waveform","pulsewidth","antialias",...(name.includes("Mono")?["detune2","detune3"]:[])],
+    mutable:[...__ribberPitchedControls.mutable,"waveform","pulsewidth","antialias",...(name.includes("Mono")?["detune2","detune3"]:[])]});
+for(const name of ["FM","PolyFM"])__ribberCatalog(name,__ribberFmPresets,
+  {constructor:[...__ribberPitchedControls.constructor,"cmRatio","index","feedback"],mutable:[...__ribberPitchedControls.mutable,"cmRatio","index","feedback"]});
+for(const name of ["Sine","Pluck","Conga","PolyConga"])__ribberCatalog(name,{},
+  {constructor:[...__ribberPitchedControls.constructor,...(name==="Pluck"?["blend"]:[])],
+    mutable:[...__ribberPitchedControls.mutable,...(name==="Pluck"?["blend"]:[])]});
+for(const [name,instrument] of [["Kick","kick"],["Snare","snare"],["Hat","hat"]])
+  __ribberCatalog(name,__ribberDrumPresets[instrument],
+    {constructor:["gain","pan","attack","decay","sustainLevel","hold","release","voices","maxVoices"],
+     mutable:["gain","pan","attack","decay","sustainLevel","hold","release"]});
+const __ribberEffectControls={constructor:["gain","pan","input","mix","feedback"],mutable:["gain","pan","mix","feedback"]};
+for(const name of ["Reverb","Freeverb"])__ribberCatalog(name,{space:{feedback:.85,mix:.75}},__ribberEffectControls,{});
+__ribberCatalog("Distortion",{earshred:{pregain:100,drive:5,postgain:.06,mix:1}},
+  {constructor:["gain","pan","input","mix","drive","pregain","postgain"],mutable:["gain","pan","mix"]},{});
+__ribberCatalog("Delay",{short:{time:ms(125),feedback:.3,mix:.35}},
+  {constructor:[...__ribberEffectControls.constructor,"time"],mutable:[...__ribberEffectControls.mutable,"time"]},{});
+const __ribberBusPresets={spaceverb:{}},__ribberBusEffects={spaceverb:[{kind:"reverb",options:{feedback:.85,mix:.75}}]};
+for(const fraction of [3,5,6,8,9]) {
+  const preset="delay.1/"+fraction;
+  __ribberBusPresets[preset]={};
+  __ribberBusEffects[preset]=[{kind:"delay",options:{time:1/fraction,feedback:.35,mix:fraction===6?.5:1}}];
+}
+for(const fraction of [3,6]) {
+  const delay="delay.1/"+fraction+".fb",echo="echoverb.1/"+fraction;
+  __ribberBusPresets[delay]={};__ribberBusPresets[echo]={};
+  __ribberBusEffects[delay]=[{kind:"delay",options:{time:1/fraction,feedback:.825,mix:1}}];
+  __ribberBusEffects[echo]=[{kind:"delay",options:{time:1/fraction,feedback:.35,mix:.5}},
+    {kind:"reverb",options:{feedback:.85,mix:.75}}];
+}
+__ribberCatalog("Bus2",__ribberBusPresets,
+  {constructor:["gain","pan","input","inputs"],mutable:["gain","pan"]},__ribberBusEffects);

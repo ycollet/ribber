@@ -114,16 +114,17 @@ For example, `melody.pan = lfo(0.2, 0.8, 0)` moves the sound between channels.
 
 | Area | Supported API |
 | --- | --- |
-| Synths | `Synth(options)`, `Synth("preset", options)`, `Synth[1]` through `Synth[8]`, `Monosynth` |
+| Synths | `Synth`, `Monosynth`, `FM`, `PolySynth`, `PolyFM`, `PolyMono`; [constructor families and presets](#constructor-families-and-presets) |
+| Additional families | Continuous `Sine`, additive `Pluck`, membrane-style `Conga`, and `PolyConga` |
 | Oscillators | `sine`, `saw`, `square`, `triangle` |
-| Constructor options | `gain`, `pan`, `attack`, `decay`, `sustainLevel`, native `sustain`, `release`, `hold`, `voices`, `waveform`, `octave`, `frequency`, `saturation`, `glide`, `cutoff`, `Q`, `filter`, `filterModel`, `filterMode` |
-| Approximate presets | `sine`, `square.perc`, `bassPad`, `cry`, `short`, `acidBass2`, `rhodes` |
+| Constructor options | Gain, pitch, voices, stereo spread, oscillators, envelopes, and filters; see [synthesis controls](#synthesis-controls) |
+| Approximate presets | Inspect `Synth.list()`, `FM.list()`, and `FM.presets.perc`; catalogs contain only implemented presets |
 | Playing | `.note(degree)`, `.chord(degrees)`, `.note.seq(values, durations)`, `.chord.seq(chords, durations)`, `.note.tidal(text, duration)` |
-| Controls | Mutable/sequenced/modulated `gain`, `pan`, `frequency`, `attack`, `decay`, `sustainLevel`, `hold`, `release`, `glide`, `cutoff`, `Q`, `saturation`; `loudness` and `loudnessV` alias gain |
-| Discrete synth settings | Mutable `octave`, `waveform`, `filter`, `filterModel`, `filterMode`; instrument restrictions apply |
-| Drums | `Kick()`, `Snare()`, `Hat()`; `.trigger(value)` and `.trigger.seq(values, durations)`; `Drums().tidal(text)` |
+| Controls | Mutable/sequenced/modulated gain, pitch, envelopes, filters, loudness, FM depth/feedback, pulse width, detuning, and Pluck blend |
+| Discrete synth settings | Mutable `octave`, `waveform`, `antialias`, `useADSR`, `shape`, `filter`, `filterModel`, `filterMode`; instrument restrictions apply |
+| Drums | `Kick("deep")`, `Kick("long")`, `Kick("tight")`, `Snare("snappy")`, `Hat()`; `.trigger` and `.trigger.seq`; `Drums().tidal(text)` |
 | Samples | `Sampler("local.wav", options)`, with the same trigger interface |
-| Effects | `Delay`, `Reverb`, `Filter`, `Distortion`; `.bus()`, multiple sends, variadic `.fx.add(effect1, effect2)` |
+| Effects | `Delay`, `Reverb`, native `Freeverb`, `Filter`, `Distortion("earshred")`; `.bus()`, multiple sends, variadic `.fx.add(effect1, effect2)` |
 | Stereo buses | `Bus2(options)`, named presets, `gain`, `pan`, and effect collections |
 | Effect controls | `gain`, `pan`, `mix`; filter `cutoff`; delay/reverb `feedback`; delay `time`; `.seq`, modulation, and `.fade` |
 | Theory | `Theory.root`: note name or MIDI root; `Theory.mode`: minor, major, dorian, pentatonic, chromatic, aeolian, ionian; `Theory.degree.seq(values, durations)` |
@@ -322,12 +323,12 @@ For example, `synth.gain.seq([.1,.2], 1/4)` runs on quarter-note boundaries.
 Use `loudnessV`, `cutoffV`, and `QV` for controls captured by each allocated voice.
 For example, `synth.cutoffV.seq(gen(.5+cycle(6)*.45))` chooses a filter setting for every new note.
 Already-playing voices retain their previous settings.
-`loudnessV` multiplies voice strength from `0` to `2`.
+`loudnessV` multiplies voice envelope and timbre strength from `0` to `16`.
 For example, `synth.loudnessV.seq([.25,1.25])` alternates quieter and stronger notes.
 `cutoffV` and `QV` use normalized values from `0` to `1`.
 Their native per-voice filter runs before the existing shared synth filter.
 For example, `synth.QV=.5` sets resonance for future voices without changing older voices.
-Envelope attack, decay, sustain level, and release also stay captured for each note.
+Envelope durations, sustain level, ADSR selection, and shape also stay captured for each note.
 
 Timed harmony and property events run before note events.
 Each simultaneous note then samples note-triggered properties in sequence registration order.
@@ -400,14 +401,16 @@ Unsupported operations, unsafe division, and out-of-range signals produce errors
 | Synth time-valued `gen`/LFO controls | Quarter-note values at assignment tempo, matching upstream's transform | `s.decay=gen(1)` means 0.5 seconds |
 | Native drum and sampler envelopes | Seconds; approximate upstream sound | `Hat({decay:.125})` uses a 0.125-second native decay |
 | Native `hold` | Seconds | `Synth({sustain:.5,hold:1}).note(0)` holds a note for one second |
-| `sustainLevel`, native `sustain` alias | Level, not upstream's sustain duration | `Synth({sustainLevel:.5})` uses a half-strength sustain level |
+| `sustainLevel` | Level from `0` to `1` | `Synth({sustainLevel:.5})` uses a half-strength sustain level |
+| Pitched `sustainTime` | Whole-note fractions, or explicit `ms`/`samples` | `Synth({useADSR:true,sustainTime:1/8})` sustains for 0.25 seconds |
+| `sustain` | Native level alias unless ADSR is enabled; upstream duration alias | `Synth({useADSR:true,sustain:1/8})` sustains for 0.25 seconds |
 | Native `glide` | Milliseconds, unlike upstream's sample-count control | `s.glide=100` selects 100 ms smoothing |
 | Delay `time` | Whole-note fractions, or explicit `ms`/`samples` | `Delay({time:1/8})` delays sound by 0.25 seconds |
 | Property `.fade(from,to,duration)` | Whole-note fractions, or explicit `ms`/`samples` | `s.gain.fade(0,.2,4)` takes eight seconds |
 
 Native preset defaults retain their existing second-based envelope values.
 For example, `Synth('acidBass2')` keeps its native 0.15-second default decay.
-Envelope shapes remain native approximations; upstream ADSR controls remain separate work.
+Linear and exponential envelopes remain native approximations of upstream behavior.
 Time-valued signals use the native sample rate instead of upstream's hard-coded 44100-sample conversion.
 Upstream hats and snares use exponential decays; kicks use a filter control instead of a duration.
 Ribber does not reproduce those drum envelopes exactly.
@@ -535,6 +538,159 @@ Recording evaluates the script once.
 It does not execute `onframe` or record graphics.
 Validation checks the supported script/command representation, not compatibility with the complete upstream runtime.
 
+## Constructor families and presets
+
+All families use native Rust sound generation.
+They do not load upstream JavaScript libraries.
+Polyphonic families default to four voices.
+Other families default to one voice.
+Each instrument supports at most eight voices.
+
+```javascript
+var pad = PolySynth({maxVoices: 4});
+pad.chord([0, 2, 3, 5]);
+var percussion = FM[3]("perc").spread(.975);
+percussion.note.seq([0, 2, 4], 1/8);
+```
+
+`Synth`, `Monosynth`, `FM`, `PolySynth`, `PolyFM`, and `PolyMono` accept named presets with optional overrides.
+For example, `FM("gong", {gain: .1})` changes the preset's output gain.
+`Sine`, `Pluck`, `Conga`, and `PolyConga` accept options objects.
+All these families support voice-count shorthand from `[1]` through `[8]`.
+For example, `Conga[4]().chord([0, 2, 4, 7])` plays four membrane-style voices.
+Use `voices` or `maxVoices`, not both.
+Voice-count shorthand overrides `voices` and rejects a conflicting `maxVoices`.
+`maxVoices` becomes read-only after construction.
+Per-voice object arrays and larger voice pools remain separate work.
+
+`spread(amount)` distributes voices across stereo channels.
+The range is `0` to `1`.
+Zero keeps voices centered.
+One places the first and last voices at opposite sides.
+For example, `PolyFM("gong").spread(.75)` produces a narrower stereo group.
+Single-voice instruments remain centered.
+The instrument's `pan` still controls its final channel balance.
+
+### Native sound models
+
+| Family | Native model | Example |
+| --- | --- | --- |
+| `Sine` | Continuous sine oscillator | `Sine({frequency: 220, gain: .1})` |
+| `FM`, `PolyFM` | Two sine oscillators with a decaying modulation index | `FM({cmRatio: 1.4, index: 3})` |
+| `Pluck` | Eight damped harmonics, not a physical string simulation | `Pluck({decay: .1}).note(0)` |
+| `Conga`, `PolyConga` | Two decaying membrane modes with a short noise transient | `Conga().note(2)` |
+| `Monosynth`, `PolyMono` | Three averaged oscillators with independent detuning | `Monosynth({detune2:-.5,detune3:1}).note(0)` |
+
+Frequency modulation (FM) changes a carrier oscillator through another oscillator.
+`cmRatio` controls the modulator-to-carrier frequency ratio.
+`index` controls modulation depth.
+`feedback` feeds the previous modulator sample back into that oscillator.
+These FM controls accept constructor values, assignments, sequences, generated signals, and fades.
+Their ranges are `.1..20`, `0..20`, and `0..0.95`, respectively.
+For example, `FM({cmRatio: 2, index: 3, feedback: .2})` selects a brighter native sound.
+For example, `FM().index.seq([1,8],1/8)` alternates modulation depth.
+Envelope strength scales FM index and feedback independently of final gain.
+
+`Sine` starts sounding during construction and continues until stopped or disposed.
+For example, save `var tone = Sine({frequency: 220})`, then call `tone.stop()`.
+Other families start through `.note`, `.chord`, or sequences.
+`Conga` also supports `.trigger`.
+For example, `Conga().trigger.seq(1, 1/4)` repeats its default pitch.
+Use `Sine` for audible oscillation and lowercase `sine` for generated sequence values.
+For example, `FM().note.seq(sine(1, 7, 0), 1/8)` uses the sequence helper.
+
+PolyConga now uses the bounded native Conga model.
+PolyComplex remains unsupported because it requires a distinct complex oscillator.
+See [synthesis controls](#synthesis-controls) for oscillator, envelope, and filter settings.
+Sine, FM, Pluck, and Conga reject unsupported waveform options.
+For example, `Pluck({waveform: "saw"})` fails instead of changing an unrelated oscillator.
+
+### Inspecting preset catalogs
+
+`.list()` prints and returns the implemented preset names.
+`.presets` exposes read-only metadata.
+Each entry contains settings, constructor controls, mutable controls, owned effects, and an approximation marker.
+Settings list preset values, not every constructor default.
+
+```javascript
+Synth.list();
+FM.list();
+console.log(FM.presets.perc);
+console.log(Synth.presets["bleep.echo"].effects);
+```
+
+Metadata assignments produce explicit errors.
+For example, `FM.presets.perc.settings.index = 8` cannot modify future instruments.
+Use constructor overrides instead.
+For example, `FM("perc", {index: 8})` creates the intended variation.
+Preset accessors create a fresh object on every read.
+For example, `Reverb.space` and `Reverb.space` allocate two separate effects.
+`Synth.bleep`, `FM.gong`, and `Bus2.spaceverb` follow the same rule.
+Names containing dots require brackets, such as `Synth["bleep.echo"]`.
+
+### Added native presets
+
+The settings below describe native approximations, not upstream digital signal processing equivalence.
+Preset envelope defaults use seconds.
+Explicit instrument envelope overrides retain the documented musical units.
+Bass presets use octave offsets suited to Ribber's retained C3 root.
+
+| Family / preset | Main native settings | Owned effects |
+| --- | --- | --- |
+| Synth `bleep` | Sine; attack `.0078125`, decay `.0625` | None |
+| Synth `bleep.echo` | Bleep envelope; gain `.25` | Delay `1/12`, feedback `.5`, mix `.35` |
+| Synth `blank` | Sine; disabled filter; existing native envelope | None |
+| Synth `bass.hollow` | Saw; octave `-1`, cutoff `.65`, resonance `.2`, saturation `20` | None |
+| Synth `pwm.squeak` | PWM, width `.15`, exponential envelope; cutoff `.65`, resonance `.8`, saturation `5` | None |
+| Monosynth `shinybass` | Saw; octave `-1`, cutoff `.8`, decay `.2` | None |
+| Monosynth `bass` | Square; octave `-1`, cutoff `.35`, decay `.5` | None |
+| Monosynth `easyfx` | Saw; cutoff `.55`, decay `.3` | Delay `1/6` and reverb |
+| Monosynth `bass.stab` | Saw; detuning `1.5` and `.5`, octave `-1`, cutoff `.5`, gain `.3` | None |
+| Monosynth `lead` | Saw; cutoff `.7`, sustain level `.5` | None |
+| Monosynth `pluckEcho` | Saw; attack `.0001`, decay `.125`, cutoff `.3` | Delay `1/6`, feedback `.65`, mix `.35` |
+| FM `gong` | Ratio `1.4`, index `.95`, decay `4` | None |
+| FM `perc` | Ratio `4/3`, index `.5`, decay `.25`, spread `.99` | None |
+| FM `deepbass` | Ratio `1`, index `3`, feedback `.005`, octave `-1`, decay `1` | None |
+| FM `bass` | Ratio `1`, index `3`, decay `.125` | None |
+| FM `bass.electro` | Bass settings; cutoff `.6835`, resonance `.25`, saturation `20` | None |
+| Kick `deep` | Decay `.12`, release `.45` | None |
+| Kick `long` | Decay `.3`, release `.65` | None |
+| Kick `tight` | Decay `.035`, release `.075` | None |
+| Snare `snappy` | Decay `.125`, release `.12`, gain `.25` | None |
+| Distortion `earshred` | Pregain `100`, drive `5`, postgain `.06`, mix `1` | None |
+| Bus2 `spaceverb` | Existing native stereo bus | Space reverb |
+| Reverb / Freeverb `space` | Feedback `.85`, mix `.75` | None |
+
+`pwm.squeak` uses native pulse-width modulation with an exponential envelope.
+Native bass filters use the supported state-variable model, not upstream filter models.
+Kick presets change native envelopes rather than reproducing upstream pitch and tone controls.
+Pregain scales the effect's input.
+Postgain scales its output.
+Earshred combines bounded pregain and drive to reach an effective input multiplier of `500`.
+It uses native hyperbolic-tangent distortion rather than upstream waveshaping curves.
+Hyperbolic tangent limits waveform amplitude smoothly.
+Freeverb currently uses Ribber's native reverb approximation.
+For example, `Freeverb("space", {mix: .4})` selects a quieter reverb blend.
+Existing Synth presets remain available.
+Monosynth retains the existing Synth preset catalog alongside its new names.
+Polyphonic aliases share their base family's catalogs.
+
+### Preset effect ownership and limits
+
+Instrument preset effects join the existing managed `.fx` chain.
+Disposing an instrument reclaims its unshared preset effects.
+Manually connected sources and shared owners keep those effects alive.
+For example, `var lead = Monosynth("pluckEcho")` owns one delay.
+Calling `lead.dispose()` reclaims that delay unless another source still uses it.
+
+Preset constructors check effect capacity and command space before reserving instrument slots.
+For example, `Monosynth("easyfx")` requires two free effect slots.
+Instruments retain sixteen slots, with eight voices each.
+Buses and effects share eight slots.
+Each evaluation still allows at most 64 commands.
+Unknown preset names produce errors instead of selecting default sounds.
+For example, `FM("missing")` fails explicitly.
+
 ## Compatibility settings
 
 `Gibber.compatibility` defaults to `"native"`.
@@ -559,7 +715,7 @@ var nativeBass = Synth({pan: -1});
 | Note degrees | `-28..28` | `-128..128` |
 | Trigger strength | `0..1` | `0..16` |
 | Saturation | `0..100` | `0..1000` |
-| `sustain` | Native level alias | Unsupported upstream duration; use `sustainLevel` and `hold` |
+| `sustain` | Level alias unless `useADSR` is true; then duration | Sustain duration; enable `useADSR` for a sustain stage |
 
 Pan getters retain the selected convention.
 For example, upstream `bass.pan = .25` sends native pan `-.5`.
@@ -574,13 +730,13 @@ Larger constructor families and polyphony remain separate tasks.
 Constructor options and mutable properties use separate supported-field checks.
 Unknown options fail before reserving native slots.
 Unsupported assignments and excess method arguments produce errors.
-For example, `Synth({detune2: .1})`, `bass.filterMult = 2`, and `bass.note(0, 1)` fail explicitly.
+For example, `Synth({detune2: .1})`, `bass.filterMult = 17`, and `bass.note(0, 1)` fail explicitly.
 Native methods and sequence metadata cannot be replaced through public assignments.
 For example, `bass.note = () => {}` fails instead of disabling native playback silently.
 Fades accept a legacy fourth argument only when it equals zero.
 
 `octave` accepts integers from `-8` through `8` and transposes newly played notes.
-`waveform` accepts `"sine"`, `"saw"`, `"square"`, or `"triangle"`.
+`waveform` accepts `"sine"`, `"saw"`, `"square"`, `"triangle"`, or `"pwm"`.
 For example, `bass.waveform = "square"` changes the native oscillator.
 Native drums reject pitch and waveform options because their sounds use fixed oscillators.
 Rhodes and Sampler also reject unsupported waveform options.
@@ -589,18 +745,87 @@ For example, `Kick({frequency: 440})` fails instead of ignoring the requested pi
 `filterModel = 0` disables filtering, even after cutoff or resonance assignments.
 `filterModel = 3` selects Ribber's native state-variable filter.
 This filter maintains lowpass and bandpass state to derive its output.
-Other upstream filter models remain unsupported.
+Models `1`, `2`, and `4` provide distinct native approximations.
 `filterMode` selects `0` lowpass, `1` highpass, `2` bandpass, or `3` notch.
 For example, `Synth({filterModel: 3, filterMode: 1, cutoff: .2})` selects native highpass filtering.
-These modes do not reproduce upstream Moog, TB303, or biquad filters.
+These modes do not reproduce upstream filters exactly.
 
 `sustainLevel` controls envelope level in both compatibility modes.
-`hold` controls direct-note gate length in seconds.
+Without ADSR, `hold` controls direct-note gate length in seconds.
 Timed note sequences use their scheduled gate lengths instead.
 For example, `Synth({sustainLevel: .5, hold: 1}).note(0)` holds a half-strength sustain level for one second.
 Both controls support per-note sequences, modulation, and fades.
 For example, `bass.sustainLevel.seq([.2, .8])` snapshots a different level for each played note.
-Upstream sustain-duration and arbitrary envelope-shape controls remain unsupported.
+Enable `useADSR` for finite sustain duration.
+Use `shape: "linear"` or `shape: "exponential"` for native envelope interpolation.
+
+### Synthesis controls
+
+These controls extend native models, not the exact upstream synthesis code.
+ADSR means attack, decay, sustain, and release.
+PWM means pulse-width modulation.
+
+| Control | Native behavior and range | Example |
+| --- | --- | --- |
+| `waveform`, `pulsewidth` | Synth and Monosynth support PWM; width ranges from `.01` to `.99` | `Synth({waveform:"pwm",pulsewidth:.2}).note(0)` |
+| `antialias` | Boolean edge correction for saw, square, and PWM oscillators | `Synth({waveform:"saw",antialias:false}).note(14)` |
+| `detune2`, `detune3` | Monosynth frequency multipliers use `1 + detune`; range `-.99..4` | `Monosynth({detune2:-.5,detune3:1}).note(0)` |
+| FM `cmRatio`, `index`, `feedback` | Ratio `.1..20`, depth `0..20`, feedback `0..0.95` | `FM().feedback.seq([0,.6],1/8)` |
+| Pluck `blend` | Harmonic weighting changes from softer to brighter; range `0..1` | `Pluck({blend:.8}).note(0)` |
+| `useADSR` | Boolean finite envelope selection; default false | `Synth({useADSR:true,sustain:1/8}).note(0)` |
+| `sustainTime`, `sustainLevel` | Duration `0..120` seconds after conversion; level `0..1` | `Synth({useADSR:true,sustainTime:ms(50),sustainLevel:.5}).note(0)` |
+| `shape` | Linear or exponential attack, decay, and release | `Synth({shape:"exponential"}).note(0)` |
+| `filterMult` | Envelope-driven cutoff multiplier; range `0..16`, default `0` | `Synth({cutoff:.2,filterMult:2}).note(0)` |
+| `loudness`, `loudnessV` | Envelope and timbre strength; range `0..16`, default `1` | `FM({gain:.1,loudness:2}).note(0)` |
+
+Monosynth averages three oscillators to retain native gain when detuning equals zero.
+For example, `detune2: -.5` halves the second oscillator's frequency.
+Pulse width, detuning, FM controls, blend, durations, filter multiplier, and loudness support sequences, generated signals, and fades.
+For example, `bass.pulsewidth = gen(.25 + cycle(.25) * .24)` moves the PWM duty cycle.
+Waveform, antialias, ADSR selection, and shape use discrete assignments instead.
+For example, `bass.shape = "exponential"` affects subsequent notes.
+
+ADSR releases after attack, decay, and sustain duration, regardless of the scheduled note gate.
+Each note captures its durations, sustain level, shape, and ADSR selection.
+For example, changing `bass.sustainTime` does not shorten notes already playing.
+Explicit ADSR constructors default to sustain level `.6` unless options or presets supply another level.
+Changing `useADSR` later preserves the current sustain level.
+For example, `bass.useADSR = true` retains an existing `bass.sustainLevel`.
+Pitched envelope duration overrides use musical fractions or explicit `ms` and `samples`.
+Native drum duration overrides use seconds.
+For example, `Kick({useADSR:true,sustainTime:.1})` sustains for 100 milliseconds.
+Native `sustain` aliases level without ADSR and duration with ADSR.
+Upstream-mode `sustain` always aliases duration.
+For example, `Synth({useADSR:true,sustain:1/8,sustainLevel:.5})` supports both duration and level.
+Avoid ambiguous pairs: native level `sustain` with `sustainLevel`, or duration `sustain` with `sustainTime`.
+
+| Filter model | Native approximation | Example |
+| --- | --- | --- |
+| `0` | Explicit bypass; parameter automation cannot enable filtering | `bass.filterModel = 0` |
+| `1` | Four-stage nonlinear ladder | `Synth({filterModel:1,cutoff:.3}).note(0)` |
+| `2` | Three-stage nonlinear filter with different drive | `Synth({filterModel:2,cutoff:.3}).note(0)` |
+| `3` | Existing state-variable filter | `Synth({filterModel:3,filterMode:1,cutoff:.3}).note(0)` |
+| `4` | Coefficient-based biquad with bounded internal state | `Synth({filterModel:4,filterMode:2,cutoff:.3}).note(0)` |
+
+All native models support lowpass, highpass, bandpass, and notch modes.
+Model changes clear filter state.
+For example, `bass.filterModel = 4` starts the new filter without stale ladder state.
+Explicit `filter: false` also preserves bypass during parameter automation.
+For example, `Synth({filter:false,cutoff:.2})` remains unfiltered.
+Cutoff uses native logarithmic mapping from 20 to 20000 Hz, limited below the sample rate's halfway point.
+`filterMult` multiplies normalized cutoff by `1 + filterMult * envelopeStrength`, then clamps it to `0..1`.
+For example, cutoff `.2`, multiplier `2`, and envelope strength `1` produce normalized cutoff `.6`.
+Envelope-driven filtering uses separate state for each voice.
+
+Loudness scales output before filtering and saturation, and scales FM index and feedback.
+It also scales envelope-driven cutoff when `filterMult` is positive.
+Gain scales the final instrument output without changing these stages.
+For example, compare `FM({gain:.1,loudness:2})` with `FM({gain:.2,loudness:1})`.
+The models retain native envelope curves, harmonic Pluck synthesis, and approximate filters.
+They do not reproduce upstream Moog or TB303 circuitry.
+For example, model `2` selects the documented native approximation, not upstream TB303 synthesis code.
+Extended controls use a fixed heap-backed pool created before audio rendering.
+Rendering, automation, and resets do not allocate additional control storage.
 
 ### Retained defaults
 
@@ -624,7 +849,7 @@ Presets retain their existing native approximations.
 Upstream stores its envelope durations in samples at 44100 Hz.
 Ribber does not silently switch root, envelopes, waveform, or filtering when compatibility changes.
 For example, select `Theory.root = "A4"` and `Synth({waveform: "saw", gain: .5})` explicitly.
-Upstream's default filter model remains unsupported, so this example does not reproduce its complete sound.
+Select `filterModel: 1` explicitly for a native ladder approximation, not an exact upstream sound.
 
 ## Upstream example coverage
 
@@ -640,9 +865,11 @@ cargo test --test upstream --test features --locked -- --nocapture
 ```
 
 Whole-file checks use a fresh process for each file.
-The manifest also defines 22 isolated tutorial cases through inclusive, one-based line ranges.
+The manifest also defines 33 isolated tutorial cases through inclusive, one-based line ranges.
 For example, `graphics-sphere` selects line 26 from `graphics.intro.js`.
 Native checks cover audio, musical onsets, geometry sequences, frame callbacks, and the full acid harmony cycle.
+T07 adds unchanged FM, Conga, Pluck, Bleep, and Earshred tutorial selections with native audio checks.
+T08 adds unchanged PWM, ADSR, exponential envelope, filter multiplier, biquad, and three-oscillator Monosynth selections.
 The cases distinguish supported behavior, known gaps, and blocked sections.
 For example, `mutable-octave` confirms that assigning `-2` lowers the native pitch by two octaves.
 Known gaps must not count as supported features.

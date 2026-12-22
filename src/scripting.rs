@@ -589,6 +589,21 @@ impl Program {
                     id(slot, MAX_SYNTHS, "Synth")?;
                     range(config.gain, 0.0, 1.0, "Gain")?;
                     range(config.pan, -1.0, 1.0, "Pan")?;
+                    range(config.cm_ratio, 0.1, 20.0, "FM ratio")?;
+                    range(config.index, 0.0, 20.0, "FM index")?;
+                    range(config.feedback, 0.0, 0.95, "FM feedback")?;
+                    range(config.spread, 0.0, 1.0, "Voice spread")?;
+                    range(config.pulsewidth, 0.01, 0.99, "Pulse width")?;
+                    range(config.detune2, -0.99, 4.0, "Second oscillator detune")?;
+                    range(config.detune3, -0.99, 4.0, "Third oscillator detune")?;
+                    range(config.blend, 0.0, 1.0, "Pluck blend")?;
+                    range(config.sustain_time, 0.0, 120.0, "Sustain time")?;
+                    range(f64::from(config.filter_model), 0.0, 4.0, "Filter model")?;
+                    range(config.filter_mult, 0.0, 16.0, "Filter envelope multiplier")?;
+                    range(config.loudness, 0.0, 16.0, "Loudness")?;
+                    if config.filter && config.filter_model == 0 {
+                        return Err("Filter model 0 must disable filtering".into());
+                    }
                     if let Some(frequency) = config.frequency {
                         range(frequency, 20.0, 10000.0, "Frequency")?;
                     }
@@ -621,6 +636,10 @@ impl Program {
                         }
                         SynthSetting::FilterMode(value) => {
                             range(f64::from(value), 0.0, 3.0, "Filter mode")?
+                        }
+                        SynthSetting::Spread(value) => range(value, 0.0, 1.0, "Voice spread")?,
+                        SynthSetting::FilterModel(value) => {
+                            range(f64::from(value), 0.0, 4.0, "Filter model")?
                         }
                         _ => {}
                     }
@@ -1194,14 +1213,113 @@ mod tests {
     use super::*;
 
     #[test]
+    fn preset_catalogs_are_inspectable_and_static_accessors_create_fresh_objects() {
+        let mut runtime = Runtime::new().unwrap();
+        let program = runtime
+            .evaluate(
+                "console.log([Synth.list().includes('bleep'),FM.list().includes('gong'),\
+             Object.isFrozen(FM.presets.perc.settings),Synth.presets['bleep.echo'].effects.length,\
+             Monosynth.presets.easyfx.effects.length]);",
+            )
+            .unwrap();
+        assert_eq!(program.logs.last().unwrap().1, "[true,true,true,1,2]");
+        let program = runtime
+            .evaluate(
+                "var a=Reverb.space,b=Reverb.space;console.log(a!==b);a.dispose();b.dispose();",
+            )
+            .unwrap();
+        assert_eq!(program.logs[0].1, "true");
+        assert_eq!(
+            program
+                .audio
+                .iter()
+                .filter(|command| matches!(command, AudioCommand::Effect { .. }))
+                .count(),
+            2
+        );
+        assert!(
+            runtime
+                .evaluate("FM.presets.perc.settings.index=8;")
+                .is_err()
+        );
+        assert!(runtime.evaluate("FM.presets={};").is_err());
+        assert!(runtime.evaluate("FM.list=()=>[];").is_err());
+        for source in [
+            "FM('missing');",
+            "Monosynth('missing');",
+            "Kick('missing');",
+            "Distortion('missing');",
+            "FM({index:21});",
+            "FM({cmRatio:0});",
+            "FM({feedback:1});",
+            "Synth({maxVoices:9});",
+            "PolyFM({voices:2,maxVoices:2});",
+            "FM[3]('perc',{maxVoices:4});",
+            "Pluck({waveform:'saw'});",
+            "Conga({waveform:'square'});",
+            "Sine({waveform:'square'});",
+            "FM().spread(1.01);",
+            "FM().index=21;",
+            "FM.list(1);",
+            "PolyComplex();",
+        ] {
+            assert!(
+                Runtime::new().unwrap().evaluate(source).is_err(),
+                "{source}"
+            );
+        }
+        let program = runtime
+            .evaluate("PolySynth({maxVoices:4}).chord([0,2,3,5]);PolyFM();PolyMono();PolyConga();")
+            .unwrap();
+        assert!(
+            program
+                .audio
+                .iter()
+                .filter(
+                    |command| matches!(command,AudioCommand::Create{config,..} if config.voices==4)
+                )
+                .count()
+                == 4
+        );
+    }
+    #[test]
+    fn failing_preset_effect_preflight_does_not_consume_native_slots() {
+        let mut runtime = Runtime::new().unwrap();
+        runtime.evaluate("for(var i=0;i<8;i++)Delay();").unwrap();
+        for source in [
+            "Synth('bleep.echo');",
+            "Monosynth('easyfx');",
+            "Monosynth('pluckEcho');",
+        ] {
+            assert!(
+                runtime
+                    .evaluate(source)
+                    .err()
+                    .expect("preset must reject exhausted effects")
+                    .contains("effect slots"),
+                "{source}"
+            );
+        }
+        runtime.evaluate("for(var i=0;i<16;i++)Synth();").unwrap();
+        let mut runtime = Runtime::new().unwrap();
+        assert!(
+            runtime
+                .evaluate("for(var i=0;i<61;i++)Clock.bpm=120;Synth('bleep.echo');")
+                .is_err()
+        );
+        runtime
+            .evaluate("for(var i=0;i<16;i++)Synth();for(var i=0;i<8;i++)Delay();")
+            .unwrap();
+    }
+    #[test]
     fn unsupported_assignments_and_extra_arguments_are_explicit_errors() {
         for source in [
-            "Synth().filterMult=2;",
-            "Synth().shape='exponential';",
+            "Synth().filterMult=17;",
+            "Synth().shape='invalid';",
             "Synth().unknown=1;",
-            "Synth().filterModel=2;",
+            "Synth().filterModel=5;",
             "Synth().filterMode=4;",
-            "Synth().waveform='pwm';",
+            "Synth().waveform='invalid';",
             "Reverb().roomSize=.9;",
             "Delay().cutoff=100;",
             "Graphics.animate=true;",
@@ -1242,9 +1360,9 @@ mod tests {
             "Synth({unknown:1});",
             "Synth({gain:Infinity});",
             "Reverb({time:1});",
-            "Synth({waveform:'pwm'});",
+            "Synth({waveform:'invalid'});",
             "Synth({Q:.5,q:.5});",
-            "Synth({filterModel:1});",
+            "Synth({filterModel:5});",
             "Synth({octave:.5});",
             "Kick({frequency:440});",
             "Synth('rhodes',{waveform:'saw'});",
@@ -1253,6 +1371,54 @@ mod tests {
         }
         runtime.evaluate("for(var i=0;i<16;i++)Synth();").unwrap();
         runtime.evaluate("for(var i=0;i<8;i++)Delay();").unwrap();
+    }
+    #[test]
+    fn expanded_synthesis_controls_validate_types_bounds_and_sustain_aliases() {
+        let program = Runtime::new()
+            .unwrap()
+            .evaluate(
+                "var s=Synth({sustain:.3});console.log(Number(s.sustain));s.useADSR=true;\
+             s.sustain=ms(50);console.log([Number(s.sustain),Number(s.sustainLevel)]);\
+             s.filterModel=0;s.cutoff=.2;console.log([s.filter,s.filterModel]);\
+             s.filter=true;console.log([s.filter,s.filterModel]);\
+             var u=Synth({useADSR:true,sustain:1/8,sustainLevel:.5});\
+             console.log([Number(u.sustain),Number(u.sustainLevel)]);",
+            )
+            .unwrap();
+        assert_eq!(
+            program
+                .logs
+                .iter()
+                .map(|log| log.1.as_str())
+                .collect::<Vec<_>>(),
+            ["0.3", "[0.05,0.3]", "[false,0]", "[true,3]", "[0.25,0.5]"]
+        );
+        for source in [
+            "Synth({pulsewidth:0});",
+            "Synth().pulsewidth=1;",
+            "Synth({antialias:1});",
+            "Monosynth({detune2:-1});",
+            "Monosynth().detune3=4.1;",
+            "Synth({detune2:.1});",
+            "FM().feedback=1;",
+            "FM({cmRatio:0});",
+            "Pluck().blend=1.1;",
+            "Synth({useADSR:1});",
+            "Synth({shape:'logarithmic'});",
+            "Synth().sustainTime=-1;",
+            "Synth({sustain:.2,sustainLevel:.5});",
+            "Synth({useADSR:true,sustain:.2,sustainTime:.3});",
+            "Synth().loudness=17;",
+            "Synth().loudnessV=17;",
+            "Synth().filterMult=-1;",
+            "Synth().filterModel=4.5;",
+            "Synth({filterModel:0,filter:true});",
+        ] {
+            assert!(
+                Runtime::new().unwrap().evaluate(source).is_err(),
+                "{source}"
+            );
+        }
     }
     #[test]
     fn compatibility_is_explicit_and_captured_by_each_instrument() {
@@ -1285,7 +1451,7 @@ mod tests {
             "Gibber.compatibility='upstream';Kick().trigger(17);",
             "Gibber.compatibility='upstream';Synth().saturation=1001;",
             "Gibber.compatibility='upstream';Synth({pan:-.1});",
-            "Gibber.compatibility='upstream';Synth({sustain:1});",
+            "Gibber.compatibility='upstream';Synth({sustain:121});",
         ] {
             assert!(
                 Runtime::new().unwrap().evaluate(source).is_err(),

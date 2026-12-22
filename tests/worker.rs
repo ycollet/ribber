@@ -1,5 +1,5 @@
 use ribber::{
-    engine::{AudioCommand, Compatibility, Control, Engine, SynthSetting},
+    engine::{AudioCommand, Compatibility, Control, Engine, Instrument, SynthSetting},
     sequencing::{SequenceAction, SequenceTarget},
     worker::{ClockSnapshot, Completion, Worker},
 };
@@ -92,6 +92,45 @@ fn isolated_worker_converts_samples_using_the_audio_clock_snapshot() {
     assert!(matches!(program.audio[0],AudioCommand::Create {config,..} if config.decay==0.25));
 }
 #[test]
+fn isolated_worker_serializes_extended_synthesis_settings_and_controls() {
+    let mut worker = ready();
+    worker
+        .submit(
+            "var s=Monosynth({waveform:'pwm',useADSR:true,shape:'exponential',\
+         sustain:ms(50),sustainLevel:.5,detune2:-.5,detune3:1,filterModel:2,filterMult:2});\
+         s.pulsewidth=gen(.5+cycle(1)*.4);s.antialias=false;s.filterModel=4;\
+         s.loudnessV.seq([.5,2]);s.note.seq([0,2],1/8);\
+         var f=FM();f.index.seq([1,8],1/8);f.feedback=gen(.5);f.note(0);\
+         Pluck({blend:.8}).note(0);"
+                .into(),
+            ".".into(),
+        )
+        .unwrap();
+    let program = finish(&mut worker).unwrap().program;
+    assert!(matches!(program.audio[0], AudioCommand::Create {config,..}
+        if matches!(config.instrument,Instrument::Mono) && config.use_adsr &&
+        config.sustain_time==0.05 && config.filter_model==2 && config.detune2 == -0.5));
+    assert!(program.audio.iter().any(|command| matches!(
+        command,
+        AudioCommand::SynthSetting {
+            setting: SynthSetting::FilterModel(4),
+            ..
+        }
+    )));
+    let mut engine = Engine::new(8000).unwrap();
+    for command in program.audio {
+        engine.apply(command).unwrap();
+    }
+    let mut peak = 0.0_f32;
+    for _ in 0..4000 {
+        for sample in engine.next_frame() {
+            assert!(sample.is_finite() && sample.abs() <= 1.0);
+            peak = peak.max(sample.abs());
+        }
+    }
+    assert!(peak > 0.001);
+}
+#[test]
 fn isolated_worker_returns_renderable_bus_chains_and_bus_controls() {
     let mut worker = ready();
     worker
@@ -170,7 +209,7 @@ fn isolated_worker_preserves_compatibility_and_native_settings_across_submission
         ("Synth().note(32);", "28"),
         ("Kick().trigger(2);", "1"),
         ("s.pan=-.1;", "0"),
-        ("s.filterMult=2;", "Unsupported Synth property"),
+        ("s.filterMult=17;", "[0, 16]"),
         ("s.note(0,1);", "accepts at most 1"),
     ] {
         worker.submit(source.into(), ".".into()).unwrap();
@@ -178,6 +217,58 @@ fn isolated_worker_preserves_compatibility_and_native_settings_across_submission
             .err()
             .expect("unsupported native input must fail");
         assert!(error.contains(expected), "{source}: {error}");
+    }
+}
+#[test]
+fn isolated_worker_returns_native_families_spread_and_owned_preset_effects() {
+    let mut worker = ready();
+    worker
+        .submit(
+            "var fm=FM[3]('perc').spread(.975).fx.add(Reverb.space);fm.chord([0,2,4]);\
+         Pluck().note(0);Conga().note(2);var oscillator=Sine({gain:.01});"
+                .into(),
+            ".".into(),
+        )
+        .unwrap();
+    let program = finish(&mut worker).unwrap().program;
+    assert!(
+        program
+            .audio
+            .iter()
+            .any(|command| matches!(command,AudioCommand::Create{config,..}
+        if matches!(config.instrument,Instrument::Fm)&&config.voices==3&&config.index==0.5))
+    );
+    for instrument in [Instrument::Pluck, Instrument::Conga, Instrument::Sine] {
+        assert!(
+            program
+                .audio
+                .iter()
+                .any(|command| matches!(command,AudioCommand::Create{config,..}
+            if std::mem::discriminant(&config.instrument)==std::mem::discriminant(&instrument)))
+        );
+    }
+    let mut engine = Engine::new(8000).unwrap();
+    for command in program.audio {
+        engine.apply(command).unwrap();
+    }
+    let mut difference = 0.0_f32;
+    for _ in 0..2000 {
+        let [left, right] = engine.next_frame();
+        assert!(left.is_finite() && right.is_finite() && left.abs() <= 1.0 && right.abs() <= 1.0);
+        difference = difference.max((left - right).abs());
+    }
+    assert!(difference > 0.001);
+    worker
+        .submit(
+            "fm.dispose();oscillator.stop();Gibber.clear();".into(),
+            ".".into(),
+        )
+        .unwrap();
+    for command in finish(&mut worker).unwrap().program.audio {
+        engine.apply(command).unwrap();
+    }
+    for _ in 0..1000 {
+        assert_eq!(engine.next_frame(), [0.0; 2]);
     }
 }
 #[test]

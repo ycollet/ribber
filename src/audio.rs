@@ -489,6 +489,48 @@ mod tests {
             .unwrap();
         assert_eq!(Arc::strong_count(&batch), 1);
     }
+    #[test]
+    fn extended_synthesis_controls_fit_the_small_audio_stack_at_instrument_capacity() {
+        let mut runtime = Runtime::new().unwrap();
+        let (mut producer, mut consumer) = RingBuffer::new(8);
+        let mut batches = Vec::new();
+        for _ in 0..4 {
+            let program = runtime.evaluate(
+                "var m=Monosynth[8]({waveform:'pwm',useADSR:true,shape:'exponential',cutoff:.2});\
+                 m.pulsewidth=gen(.5+cycle(1)*.4);m.detune2=-.5;m.detune3=1;\
+                 m.sustainTime=ms(50);m.filterMult=2;m.loudness=2;m.loudnessV.seq([.5,1]);m.chord([0,2,4,7,9,11,14,16]);\
+                 var f=FM[8]();f.index=gen(4+cycle(1)*3);f.feedback=.5;f.cmRatio=3;f.note(0);\
+                 var p=Pluck[8]();p.blend=gen(.5+cycle(1)*.5);p.note(0);\
+                 Synth[8]({antialias:false,filterModel:4,filterMode:2,cutoff:.5,Q:1,decay:1}).note(0);"
+            ).unwrap();
+            let batch = Arc::new(CommandBatch::new(&program.audio).unwrap());
+            producer.push(batch.clone()).unwrap();
+            batches.push(batch);
+        }
+        let mut engine = Box::new(Engine::new(8000).unwrap());
+        std::thread::Builder::new()
+            .name("audio-extended-controls".into())
+            .stack_size(128 * 1024)
+            .spawn(move || {
+                let shared = Shared::default();
+                consume(&mut consumer, &mut engine, &shared, &mut 0);
+                assert!(!shared.command_error.load(Ordering::Acquire));
+                let mut peak = 0.0_f32;
+                for _ in 0..2000 {
+                    for sample in engine.next_frame() {
+                        assert!(sample.is_finite() && sample.abs() <= 1.0);
+                        peak = peak.max(sample.abs());
+                    }
+                }
+                assert!(peak > 0.001);
+                engine.reset();
+                assert_eq!(engine.next_frame(), [0.0; 2]);
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+        assert!(batches.iter().all(|batch| Arc::strong_count(batch) == 1));
+    }
 
     #[test]
     fn urgent_stop_bypasses_full_queue_and_discards_stale_batches() {

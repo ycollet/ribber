@@ -210,7 +210,7 @@ Sustain level and direct-note hold support per-note control snapshots.
 Objects capture their compatibility mode when created.
 Native mode and native defaults remain unchanged.
 The default audit documents root, oscillator, filter, envelope, and voice differences.
-Unsupported filter models and envelope shapes remain explicit T08 work.
+T08 extends the remaining filter models and envelope shapes.
 Larger constructor families and storage limits remain T07 and T14 work.
 See [compatibility settings](DOCUMENTATION.md#compatibility-settings) for supported controls, defaults, and limits.
 **Examples:** `s.octave = -2` transposes new notes by two octaves.
@@ -226,19 +226,36 @@ Wider limits must preserve finite output, bounded storage, and existing native-m
 
 ### T07: Add constructor families and missing preset catalogs
 
-- [ ] Add the used `Sine`, `FM`, `PolyFM`, `PolySynth`, `PolyMono`, `Pluck`, and `Conga` families.
-- [ ] Review documented families such as `PolyConga` and `PolyComplex` before advertising them.
-- [ ] Add constructor voice-count shorthand and static preset accessors such as `Reverb.space`.
-- [ ] Add `Synth.list()`, `FM.list()`, and inspectable preset metadata.
-- [ ] Implement native approximations for the missing named presets below.
+- [x] Add the used `Sine`, `FM`, `PolyFM`, `PolySynth`, `PolyMono`, `Pluck`, and `Conga` families.
+- [x] Review documented families such as `PolyConga` and `PolyComplex` before advertising them.
+- [x] Add constructor voice-count shorthand and static preset accessors such as `Reverb.space`.
+- [x] Add `Synth.list()`, `FM.list()`, and inspectable preset metadata.
+- [x] Implement native approximations for the missing named presets below.
 
-| Family | Missing presets used in examples |
+| Family | Presets covered by this task |
 | --- | --- |
 | Synth | `bleep`, `bleep.echo`, `blank`, `bass.hollow`, `pwm.squeak` |
 | Monosynth | `shinybass`, `bass`, `easyfx`, `bass.stab`, `lead`, `pluckEcho` |
 | FM | `gong`, `perc`, `deepbass`, `bass`, `bass.electro` |
 | Drums | Kick `deep`, `long`, `tight`; Snare `snappy` |
 | Effects/buses | Distortion `earshred`; Bus2 `spaceverb`; `Freeverb` |
+
+**Completion:** native Sine, FM, Pluck, and Conga now provide distinct sound models.
+Polyphonic families default to four voices and retain the eight-voice native limit.
+PolyConga uses the native membrane model.
+PolyComplex remains unadvertised because its complex oscillator requires separate work.
+Constructor shorthand, `maxVoices`, and stereo `spread` work through the native protocol.
+Named accessors create fresh instruments or effects.
+Preset lists and read-only metadata expose supported controls and effect ownership.
+Every advertised catalog preset has a focused native audio regression.
+Owned preset effects survive sharing and reclaim their slots after their last owner disappears.
+Preset constructors reject insufficient effect or command capacity before reserving instrument slots.
+Five unchanged tutorial selections now cover FM, Conga, Pluck, Bleep, and Earshred audio.
+Original whole-file blockers remain explicit and their source bytes remain unchanged.
+Native models, drum envelopes, distortion, and Freeverb retain documented approximations.
+T08 expands Monosynth, PWM, envelopes, filters, and mutable FM controls.
+Larger voice pools and per-voice object arrays remain T14 work.
+See [constructor families and presets](DOCUMENTATION.md#constructor-families-and-presets) for controls, ownership, and limits.
 
 **Example:** `FM[3]('perc').spread(.975)`.
 Existing `acidBass2`, `rhodes`, `bassPad`, `cry`, and `square.perc` are not new tasks.
@@ -249,16 +266,27 @@ Do not replace missing presets with silent defaults.
 
 ### T08: Expand oscillator, envelope, and filter controls
 
-- [ ] Add mutable waveform, pulse-width modulation, `pulsewidth`, and the `antialias` option.
-- [ ] Implement Monosynth's three oscillators and `detune2`/`detune3`.
-- [ ] Add FM feedback/index controls and Pluck's `blend`.
-- [ ] Add mutable attack, release, sustain time/level, `useADSR`, and envelope `shape`.
-- [ ] Add filter model/mode selection, bypass, and envelope-driven `filterMult`.
-- [ ] Separate loudness-driven envelope/timbre changes from final output gain.
+- [x] Add mutable waveform, pulse-width modulation, `pulsewidth`, and the `antialias` option.
+- [x] Implement Monosynth's three oscillators and `detune2`/`detune3`.
+- [x] Add FM feedback/index controls and Pluck's `blend`.
+- [x] Add mutable attack, release, sustain time/level, `useADSR`, and envelope `shape`.
+- [x] Add filter model/mode selection, bypass, and envelope-driven `filterMult`.
+- [x] Separate loudness-driven envelope/timbre changes from final output gain.
 
 **Example:** `Synth({useADSR:true, shape:'exponential'})`.
-The existing native envelope and resonant low-pass filter provide only partial coverage.
-`loudness` currently aliases gain, unlike upstream's timbral behavior.
+**Completion:** PWM, optional edge correction, and three-oscillator Monosynth now run through the native protocol.
+FM ratio, index, feedback, and Pluck blend support assignments, sequences, generated signals, and fades.
+Finite ADSR and linear/exponential envelopes capture settings for each note.
+Sustain aliases follow captured compatibility mode and explicit ADSR selection.
+Four distinct native filter models support modes, explicit bypass, and envelope-driven cutoff.
+Loudness scales envelope and timbre stages independently of final gain.
+Extended automation uses fixed heap-backed storage without expanding inline callback state.
+Native default envelopes, gain, filtering, and storage limits remain unchanged.
+Six unchanged tutorial selections cover oscillator, envelope, filter, and Monosynth behavior.
+Creating objects and oscillator tutorials now validate as whole files.
+Remaining whole-file blockers stay explicit without changing upstream source bytes.
+Filters, envelope curves, and Pluck remain documented native approximations.
+See [synthesis controls](DOCUMENTATION.md#synthesis-controls) for ranges, aliases, and approximations.
 **Acceptance:** controls alter the intended synthesis stage and remain stable at supported extremes.
 **Evidence:** [sounddesign_oscillators.js], [sounddesign_envelopes.js], [sounddesign_filters.js], [monosynth.js].
 **Dependencies:** T02, T06.
