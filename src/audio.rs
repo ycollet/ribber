@@ -259,7 +259,7 @@ fn consume(
             continue;
         }
         for command in batch.commands() {
-            if engine.apply(command.clone()).is_err() {
+            if engine.apply_ref(command).is_err() {
                 shared.command_error.store(true, Ordering::Release);
                 shared.generation.fetch_add(1, Ordering::AcqRel);
                 engine.reset();
@@ -483,6 +483,47 @@ mod tests {
                     }
                 }
                 assert!(peak > 0.001);
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+        assert_eq!(Arc::strong_count(&batch), 1);
+    }
+    #[test]
+    fn maximum_patterns_and_stop_fit_the_small_audio_stack() {
+        let program = Runtime::new()
+            .unwrap()
+            .evaluate(
+                "var s=Synth[8]({decay:1});s.note.seq(Array(64).fill(0),1/32);\
+             s.chord.seq(Array(64).fill([0,2,4,7,9,11,14,16]),1/32);\
+             s.gain.seq(Array(64).fill(.1),1/32);\
+             Theory.degree.seq(Array(64).fill('I'),1/32);\
+             s.fx.add(Distortion(),Delay({time:ms(1),mix:.25}));",
+            )
+            .unwrap();
+        let batch = Arc::new(CommandBatch::new(&program.audio).unwrap());
+        let (mut producer, mut consumer) = RingBuffer::new(4);
+        producer.push(batch.clone()).unwrap();
+        let mut engine = Box::new(Engine::new(8000).unwrap());
+        let stop = Box::new(AudioCommand::Stop { id: 0 });
+        std::thread::Builder::new()
+            .name("audio-maximum-patterns".into())
+            .stack_size(128 * 1024)
+            .spawn(move || {
+                let shared = Shared::default();
+                consume(&mut consumer, &mut engine, &shared, &mut 0);
+                assert!(!shared.command_error.load(Ordering::Acquire));
+                let mut peak = 0.0_f32;
+                for _ in 0..2000 {
+                    for sample in engine.next_frame() {
+                        assert!(sample.is_finite() && sample.abs() <= 1.0);
+                        peak = peak.max(sample.abs());
+                    }
+                }
+                assert!(peak > 0.001);
+                engine.apply_ref(&stop).unwrap();
+                engine.reset();
+                assert_eq!(engine.next_frame(), [0.0; 2]);
             })
             .unwrap()
             .join()

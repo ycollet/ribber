@@ -36,6 +36,31 @@ jobs:
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           }
       - uses: Swatinem/rust-cache@v2
+      - name: Verify DirectX interface compatibility
+        if: runner.os == 'Windows'
+        shell: python
+        run: |
+          import json
+          import subprocess
+
+          metadata = json.loads(subprocess.check_output(
+              ["cargo", "metadata", "--locked", "--format-version", "1"], text=True))
+          packages = {package["id"]: package for package in metadata["packages"]}
+          nodes = {node["id"]: node for node in metadata["resolve"]["nodes"]}
+
+          def dependencies(node, name):
+              return {dependency["pkg"] for dependency in node["deps"]
+                      if packages[dependency["pkg"]]["name"] == name}
+
+          for node in nodes.values():
+              if packages[node["id"]]["name"] != "wgpu-hal":
+                  continue
+              interfaces = dependencies(node, "windows")
+              for allocator in dependencies(node, "gpu-allocator"):
+                  if not interfaces or interfaces != dependencies(nodes[allocator], "windows"):
+                      raise RuntimeError(
+                          "wgpu-hal and gpu-allocator must share the same windows crate. "
+                          "Update the incompatible windows entry in Cargo.lock.")
       - run: cargo fmt --all -- --check
       - run: cargo test --all-targets --locked -- --test-threads=1
       - run: cargo clippy --all-targets --all-features --locked --quiet -- -D warnings

@@ -1754,8 +1754,168 @@ impl Engine {
         }
         self.sequence_count = count;
     }
+    // Keep large pattern temporaries out of the common callback dispatch frame.
+    #[inline(never)]
+    fn add_note_sequence(
+        &mut self,
+        pattern: &Sequence,
+        target: SequenceTarget,
+        schedule: Schedule,
+    ) -> Result<(), &'static str> {
+        self.add_sequence(
+            target,
+            schedule,
+            SequenceBody::Notes(RunningSequence {
+                pattern: *pattern,
+                note_index: 0,
+                duration_index: 0,
+                started_seconds: self.seconds,
+                signal_state: SignalState::new(self.seconds),
+                current: [0.0; MAX_VOICES],
+            }),
+        )
+    }
+
+    #[inline(never)]
+    fn add_chord_sequence(
+        &mut self,
+        id: usize,
+        pattern: &ChordPattern,
+        schedule: Schedule,
+    ) -> Result<(), &'static str> {
+        self.add_sequence(
+            SequenceTarget::Chord { id },
+            schedule,
+            SequenceBody::Chords(RunningChords {
+                pattern: *pattern,
+                index: 0,
+                rhythm: 0,
+                signal_state: SignalState::new(self.seconds),
+                current: [0.0; MAX_VOICES],
+            }),
+        )
+    }
+
+    #[inline(never)]
+    fn add_harmony_sequence(
+        &mut self,
+        pattern: &HarmonyPattern,
+        schedule: Schedule,
+    ) -> Result<(), &'static str> {
+        self.add_sequence(
+            SequenceTarget::Harmony,
+            schedule,
+            SequenceBody::Harmony(RunningHarmony {
+                pattern: *pattern,
+                index: 0,
+                rhythm: 0,
+            }),
+        )
+    }
+
+    #[inline(never)]
+    fn apply_parameter(
+        &mut self,
+        id: usize,
+        effect: bool,
+        parameter: Parameter,
+        control: &Control,
+    ) -> Result<(), &'static str> {
+        if let Control::Pattern(pattern) = control {
+            self.add_sequence(
+                SequenceTarget::Param {
+                    id,
+                    effect,
+                    parameter,
+                },
+                pattern.schedule,
+                SequenceBody::Values(ValueSequence::new(*pattern)),
+            )?;
+            return Ok(());
+        }
+        let index = parameter.index(effect);
+        if effect {
+            self.effects[id].controls[index] = Some(Automation::new(*control, self.whole_notes)?);
+        } else {
+            if matches!(
+                parameter,
+                Parameter::Cutoff
+                    | Parameter::Q
+                    | Parameter::FilterMult
+                    | Parameter::CutoffV
+                    | Parameter::QV
+            ) && !self.synths[id].config.filter_locked
+            {
+                self.synths[id].config.filter = true;
+            }
+            let target = if index < 16 {
+                &mut self.synths[id].controls[index]
+            } else {
+                &mut self.extra_controls[id][index - 16]
+            };
+            *target = Some(Automation::new(*control, self.whole_notes)?);
+        }
+        Ok(())
+    }
+
+    fn control_sequences(
+        &mut self,
+        target: SequenceTarget,
+        number: Option<u8>,
+        action: SequenceAction,
+        delay: f64,
+    ) -> Result<(), &'static str> {
+        target.validate()?;
+        Schedule {
+            number: number.unwrap_or(0),
+            delay,
+        }
+        .validate()?;
+        let mut found = false;
+        for entry in self.sequences.iter_mut() {
+            if let Some(sequence) = entry
+                && target.matches(sequence.target)
+                && number.is_none_or(|number| sequence.clock.number == number)
+            {
+                found = true;
+                match action {
+                    SequenceAction::Stop => sequence.clock.running = false,
+                    SequenceAction::Start => {
+                        sequence
+                            .clock
+                            .start(delay, self.whole_notes, self.seconds, self.quantize)
+                    }
+                    SequenceAction::Clear => *entry = None,
+                }
+            }
+        }
+        if !found && number.is_some() {
+            return Err("Sequence does not exist");
+        }
+        if matches!(action, SequenceAction::Clear) {
+            self.prune_sequence_order();
+        }
+        if let SequenceTarget::Synth { id } = target
+            && matches!(action, SequenceAction::Stop | SequenceAction::Clear)
+        {
+            self.synths[id].pending = None;
+            if number.is_none() && matches!(self.synths[id].config.instrument, Instrument::Sine) {
+                for voice in &mut self.synths[id].voices {
+                    if voice.active {
+                        voice.stop();
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
     pub fn apply(&mut self, command: AudioCommand) -> Result<(), &'static str> {
-        match command {
+        self.apply_ref(&command)
+    }
+
+    pub fn apply_ref(&mut self, command: &AudioCommand) -> Result<(), &'static str> {
+        match *command {
             AudioCommand::Clear => self.emergency_stop(),
             AudioCommand::Tempo(bpm) => self.bpm = bpm,
             AudioCommand::Root(root) => self.root = root,
@@ -1817,12 +1977,18 @@ impl Engine {
                     _ => return Err("Synth setting is outside its native range"),
                 }
             }
-            AudioCommand::Sample { id, data } => self.synths[id].samples[0] = Some(data),
-            AudioCommand::SampleSlot { id, index, data } => {
+            AudioCommand::Sample { id, ref data } => {
+                self.synths[id].samples[0] = Some(data.clone())
+            }
+            AudioCommand::SampleSlot {
+                id,
+                index,
+                ref data,
+            } => {
                 if id >= MAX_SYNTHS || index >= 8 {
                     return Err("Sample slot is outside the native bank");
                 }
-                self.synths[id].samples[index] = Some(data);
+                self.synths[id].samples[index] = Some(data.clone());
             }
             AudioCommand::Note { id, degree } => {
                 let mut degrees = [0.0; MAX_VOICES];
@@ -1866,58 +2032,32 @@ impl Engine {
             }
             AudioCommand::ChordSequence {
                 id,
-                pattern,
+                ref pattern,
                 schedule,
             } => {
-                self.add_sequence(
-                    SequenceTarget::Chord { id },
-                    schedule,
-                    SequenceBody::Chords(RunningChords {
-                        pattern,
-                        index: 0,
-                        rhythm: 0,
-                        signal_state: SignalState::new(self.seconds),
-                        current: [0.0; MAX_VOICES],
-                    }),
-                )?;
+                self.add_chord_sequence(id, pattern, schedule)?;
             }
-            AudioCommand::Harmony { pattern, schedule } => {
-                self.add_sequence(
-                    SequenceTarget::Harmony,
-                    schedule,
-                    SequenceBody::Harmony(RunningHarmony {
-                        pattern,
-                        index: 0,
-                        rhythm: 0,
-                    }),
-                )?;
+            AudioCommand::Harmony {
+                ref pattern,
+                schedule,
+            } => {
+                self.add_harmony_sequence(pattern, schedule)?;
             }
             AudioCommand::Sequence {
                 id: _,
-                pattern,
+                ref pattern,
                 target,
                 schedule,
             } => {
-                self.add_sequence(
-                    target,
-                    schedule,
-                    SequenceBody::Notes(RunningSequence {
-                        pattern,
-                        note_index: 0,
-                        duration_index: 0,
-                        started_seconds: self.seconds,
-                        signal_state: SignalState::new(self.seconds),
-                        current: [0.0; MAX_VOICES],
-                    }),
-                )?;
+                self.add_note_sequence(pattern, target, schedule)?;
             }
             AudioCommand::Stop { id } => {
-                self.apply(AudioCommand::SequenceControl {
-                    target: SequenceTarget::Synth { id },
-                    number: None,
-                    action: SequenceAction::Stop,
-                    delay: 0.0,
-                })?;
+                self.control_sequences(
+                    SequenceTarget::Synth { id },
+                    None,
+                    SequenceAction::Stop,
+                    0.0,
+                )?;
             }
             AudioCommand::SequenceControl {
                 target,
@@ -1925,51 +2065,7 @@ impl Engine {
                 action,
                 delay,
             } => {
-                target.validate()?;
-                Schedule {
-                    number: number.unwrap_or(0),
-                    delay,
-                }
-                .validate()?;
-                let mut found = false;
-                for entry in self.sequences.iter_mut() {
-                    if let Some(sequence) = entry
-                        && target.matches(sequence.target)
-                        && number.is_none_or(|number| sequence.clock.number == number)
-                    {
-                        found = true;
-                        match action {
-                            SequenceAction::Stop => sequence.clock.running = false,
-                            SequenceAction::Start => sequence.clock.start(
-                                delay,
-                                self.whole_notes,
-                                self.seconds,
-                                self.quantize,
-                            ),
-                            SequenceAction::Clear => *entry = None,
-                        }
-                    }
-                }
-                if !found && number.is_some() {
-                    return Err("Sequence does not exist");
-                }
-                if matches!(action, SequenceAction::Clear) {
-                    self.prune_sequence_order();
-                }
-                if let SequenceTarget::Synth { id } = target
-                    && matches!(action, SequenceAction::Stop | SequenceAction::Clear)
-                {
-                    self.synths[id].pending = None;
-                    if number.is_none()
-                        && matches!(self.synths[id].config.instrument, Instrument::Sine)
-                    {
-                        for voice in &mut self.synths[id].voices {
-                            if voice.active {
-                                voice.stop();
-                            }
-                        }
-                    }
-                }
+                self.control_sequences(target, number, action, delay)?;
             }
             AudioCommand::Dispose { id } => {
                 self.clear_sequences(SequenceTarget::Synth { id });
@@ -1980,43 +2076,9 @@ impl Engine {
                 id,
                 effect,
                 parameter,
-                control,
+                ref control,
             } => {
-                if let Control::Pattern(pattern) = control {
-                    self.add_sequence(
-                        SequenceTarget::Param {
-                            id,
-                            effect,
-                            parameter,
-                        },
-                        pattern.schedule,
-                        SequenceBody::Values(ValueSequence::new(pattern)),
-                    )?;
-                    return Ok(());
-                }
-                let index = parameter.index(effect);
-                if effect {
-                    self.effects[id].controls[index] =
-                        Some(Automation::new(control, self.whole_notes)?);
-                } else {
-                    if matches!(
-                        parameter,
-                        Parameter::Cutoff
-                            | Parameter::Q
-                            | Parameter::FilterMult
-                            | Parameter::CutoffV
-                            | Parameter::QV
-                    ) && !self.synths[id].config.filter_locked
-                    {
-                        self.synths[id].config.filter = true;
-                    }
-                    let target = if index < 16 {
-                        &mut self.synths[id].controls[index]
-                    } else {
-                        &mut self.extra_controls[id][index - 16]
-                    };
-                    *target = Some(Automation::new(control, self.whole_notes)?);
-                }
+                self.apply_parameter(id, effect, parameter, control)?;
             }
             AudioCommand::Effect { id, config } => {
                 self.clear_sequences(SequenceTarget::Effect { id });
