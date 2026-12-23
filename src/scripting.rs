@@ -83,6 +83,10 @@ pub enum Root {
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(tag = "op", rename_all = "lowercase", deny_unknown_fields)]
 pub enum ScriptCommand {
+    SceneSettings {
+        settings: crate::lighting::Settings,
+    },
+    GraphicStop,
     PatternCreate {
         id: u16,
         initial: crate::live_patterns::RawInitial,
@@ -1455,6 +1459,15 @@ impl Program {
                     )?;
                     Some(AudioCommand::Disconnect { id: slot, effect })
                 }
+                ScriptCommand::SceneSettings { settings } => {
+                    settings.validate()?;
+                    program.graphics.push(GraphicsCommand::Settings(settings));
+                    None
+                }
+                ScriptCommand::GraphicStop => {
+                    program.graphics.push(GraphicsCommand::Stop);
+                    None
+                }
                 ScriptCommand::Scene { root, nodes } => {
                     let scene = Scene::from_nodes(root, nodes)?;
                     program.scene = Some(scene.clone());
@@ -1596,7 +1609,9 @@ impl Runtime {
                 "\n",
                 include_str!("drums.js"),
                 "\n",
-                include_str!("sampler.js")
+                include_str!("sampler.js"),
+                "\n",
+                include_str!("lighting.js")
             )))
             .map_err(|error| format!("Cannot initialize JavaScript: {error}"))?;
         Ok(Self {
@@ -1676,7 +1691,7 @@ impl Runtime {
     ) -> Result<(Vec<ScriptCommand>, bool), String> {
         crate::sampler::begin(&self.context);
         let source = format!(
-            "__ribberBegin();Clock.__time={time};Clock.__position={position};Clock.__bpm={bpm};Clock.__running={running};Out.__gain={volume};if(Clock.__running && typeof onframe==='function')onframe(Clock.__time);"
+            "__ribberBegin();Clock.__time={time};Clock.__position={position};Clock.__bpm={bpm};Clock.__running={running};Out.__gain={volume};if(Clock.__running && Graphics.animate && typeof onframe==='function')onframe(Clock.__time);"
         );
         self.context
             .eval(Source::from_bytes(&source))
@@ -1954,7 +1969,7 @@ mod tests {
             "Synth().waveform='invalid';",
             "Reverb().roomSize=1.01;",
             "Delay().cutoff=100;",
-            "Graphics.animate=true;",
+            "Graphics.animate=1;",
             "Theory.tuning='unsupported';",
             "Sphere().position.w=1;",
             "Synth().note=()=>{};",
@@ -1975,7 +1990,7 @@ mod tests {
             "Delay({},1);",
             "Drums().tidal('kd',1,2);",
             "Gibber.clear(1);",
-            "Sphere().render(1);",
+            "Sphere().render(4);",
             "cycle(1,2);",
             "sine(1,7,0,1);",
             "Pattern([0]).rotate(1,2);",

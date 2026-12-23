@@ -481,17 +481,21 @@ Loading and decoding must remain outside audio callbacks.
 
 ### T17: Complete materials, lighting, and scene settings
 
-- [ ] Accept string materials and add normal/yellow and other referenced presets.
-- [ ] Add `Vec3`, `Light`, custom Phong materials, multiple lights, and Fresnel controls.
-- [ ] Add `Background` and `Fog` with their demonstrated argument forms.
-- [ ] Add bounded `Blur` and `Invert` postprocessing.
-- [ ] Implement `Graphics.animate`, camera rotation, and graphics-only clear/stop.
-- [ ] Honor or explicitly reject render quality arguments and presets.
+- [x] Accept string materials and add normal/yellow and other referenced presets.
+- [x] Add `Vec3`, `Light`, custom Phong materials, multiple lights, and Fresnel controls.
+- [x] Add `Background` and `Fog` with their demonstrated argument forms.
+- [x] Add bounded `Blur` and `Invert` postprocessing.
+- [x] Implement `Graphics.animate`, camera rotation, and graphics-only clear/stop.
+- [x] Honor or explicitly reject render quality arguments and presets.
 
 **Example:** `Sphere().material('white').render()`.
-Existing materials, camera position, and native lighting are narrower approximations.
-`Graphics.animate = false` currently succeeds without changing rendering.
+Native materials approximate Gibber lighting, with up to eight point lights and bounded Fresnel controls.
+Blur and depth-threshold inversion process the cached preview.
+Animation controls freeze graphics independently from audio.
+Quality accepts low/med/high or integers one through three; other presets fail explicitly.
 **Acceptance:** settings visibly affect the scene and do not silently ignore render arguments.
+**Verification:** native uniform checks, animation/audio lifecycle tests, unchanged tutorial selections, and GPU pixel comparisons.
+Plane and fractal geometry remain T18 work; postprocessing sequencing remains T20 work.
 **Evidence:** [graphics.lighting.js], [meld.js], [sequencing.js].
 **Dependencies:** T06.
 
@@ -524,7 +528,7 @@ Basic sphere/box/torus shapes, transforms, and constructive solid geometry alrea
 
 - [ ] Sequence new geometry, texture, and scene controls without stale scene copies.
 - [x] Support graphics `.stop()` and `Graphics.clear()` independently from audio.
-- [ ] Implement camera rotation and review numeric render-distance/quality arguments.
+- [x] Implement camera rotation and review numeric render-distance/quality arguments.
 - [ ] Preserve interactive editing, cached previews, and coalesced scene updates.
 
 **Example:** `fractal.texture.scale.seq([2, 20, 50, 100], 1/4)`.

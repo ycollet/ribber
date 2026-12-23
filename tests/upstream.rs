@@ -128,6 +128,18 @@ struct Case {
 #[derive(Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 enum Oracle {
+    SceneSettings {
+        #[serde(default)]
+        lights: Vec<ribber::lighting::Light>,
+        animate: Option<bool>,
+        quality: Option<u32>,
+        background: Option<[f32; 3]>,
+        fog_color: Option<[f32; 3]>,
+        fog_density: Option<f32>,
+        blur: Option<f32>,
+        invert: Option<f32>,
+        fresnel: Option<[f32; 3]>,
+    },
     StepPatterns {
         lengths: Vec<usize>,
         velocities: Vec<Vec<f64>>,
@@ -384,6 +396,62 @@ fn world(program: Program) -> World {
 
 fn assert_oracle(case: &Case, oracle: &Oracle, mut runtime: Runtime, program: Program) {
     match oracle {
+        Oracle::SceneSettings {
+            lights,
+            animate,
+            quality,
+            background,
+            fog_color,
+            fog_density,
+            blur,
+            invert,
+            fresnel,
+        } => {
+            let mut world = world(program);
+            let probe = if fresnel.is_some() {
+                "Sphere().material(mat1).render();"
+            } else {
+                "Sphere().render();"
+            };
+            for command in runtime.evaluate(probe).unwrap().graphics {
+                world.apply(command, 0.0).unwrap();
+            }
+            let settings = &world.scene.settings;
+            assert_eq!(settings.lights.len(), lights.len(), "{}", case.id);
+            for (actual, expected) in settings.lights.iter().zip(lights) {
+                assert_eq!(actual.position, expected.position);
+                assert_eq!(actual.color, expected.color);
+            }
+            if let Some(expected) = animate {
+                assert_eq!(settings.animate, *expected);
+            }
+            if let Some(expected) = quality {
+                assert_eq!(world.scene.camera.quality, *expected);
+            }
+            assert_eq!(settings.background, *background);
+            assert_eq!(settings.fog_color, *fog_color);
+            if let Some(expected) = fog_density {
+                assert_eq!(world.scene.camera.fog, *expected);
+            }
+            if let Some(expected) = blur {
+                assert_eq!(settings.blur, *expected);
+            }
+            if let Some(expected) = invert {
+                assert_eq!(settings.invert, *expected);
+            }
+            let uniform = world.scene.uniform(0.0, 1.0).unwrap();
+            assert_eq!(uniform.lighting[0], lights.len() as f32);
+            if let Some(expected) = fresnel {
+                let material = world.scene.nodes[0].material;
+                assert_eq!(material.mode, 2);
+                assert_eq!(material.ambient, [0.05; 3]);
+                assert_eq!(material.diffuse, [0.5; 3]);
+                assert_eq!(material.specular, [1.0; 3]);
+                assert_eq!(material.shininess, 8.0);
+                assert_eq!(material.fresnel, *expected);
+                assert_eq!(uniform.nodes[0].fresnel[..3], expected[..]);
+            }
+        }
         Oracle::StepPatterns {
             lengths,
             velocities,

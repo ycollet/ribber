@@ -1025,11 +1025,23 @@ Combine them with `Union`, `Difference`, `Intersection`, `SmoothUnion(a, b, smoo
 Transforms are hierarchical: `.translate(x,y,z)`, uniform `.scale(n)`, and `.rotate(degrees,x,y,z)`.
 For example, `Sphere(0.9).translate(1, 0, 0).render()` moves a sphere along the horizontal axis.
 `.color(r,g,b)` and `.material(Material(...))` apply to the geometry subtree.
-Material names include plastic, metal, matte, glow, red, blue, green, white, and gold.
+String materials work too: `Sphere().material("yellow").render()`.
+Material names include plastic, metal, matte, glow, red, blue, green, white, gold, yellow, black, grey, gray, and purple.
+`Sphere().material("normal").render()` displays surface normals as colors.
+Native materials approximate Gibber's appearance; they do not reproduce its shadow or ambient occlusion algorithms.
 
 Radius/size, `position.x/y/z`, and Y-axis `rotation` support native property sequencing and LFOs.
 Camera control uses `Graphics.camera.pos.x/y/z`, `.lookAt(x,y,z)`, `.fov`, and `Graphics.fog`.
+`camera` aliases `Graphics.camera`.
+Camera rotation turns the viewing direction around the vertical axis, without moving the camera.
+For example, `camera.rotation = Math.PI / 4` turns it by 45 degrees.
+Camera rotation uses radians, unlike geometry rotation.
+Its range is -1000 through 1000 radians.
 `Graphics.quality` accepts `low`, `med`, or `high`, with 48/96/192 marching steps.
+Integers 1, 2, and 3 select the same levels.
+For example, `Sphere().render(3, false)` selects high quality and disables graphics animation.
+The optional second argument must be a boolean.
+Unsupported values, including `render(10)` and `render("fractal.low")`, fail explicitly.
 Preview edges have limits of 384/640/960 physical pixels respectively.
 The preview preserves aspect ratio and caches its image between updates.
 It renders approximately 30 times per second at most, except when resized or shown/hidden.
@@ -1041,6 +1053,59 @@ The callback runs in the JavaScript worker approximately 30 times per second.
 Native graphics property sequencing uses the same musical clock as audio.
 Display and subprocess latency mean graphics are not sample-accurate.
 Pause freezes callbacks and musical animation.
+
+### Materials, lights, and fog
+
+`Vec3(x,y,z)` supplies three coordinates or color channels.
+One argument fills all channels: `Vec3(.5)` equals `Vec3(.5,.5,.5)`.
+Coordinates must remain between -1000 and 1000; colors must remain between zero and one.
+`Light(position,color)` adds a point light.
+Explicit lights replace the default rotating native light.
+Scenes support eight lights, with positions between -20 and 20 on each axis.
+
+```javascript
+Graphics.clear();
+Light(Vec3(2,2,3), Vec3(1));
+Light(Vec3(-2,2,3), Vec3(1,0,0));
+var material = Material("phong", Vec3(.05), Vec3(.5), Vec3(1), 8, Vec3(0,4,5));
+Sphere().material(material).render();
+Background(Vec3(0,0,.5));
+Fog(.125, Vec3(0,0,.5));
+```
+
+Phong materials accept ambient, diffuse, and specular colors, followed by shininess and optional Fresnel controls.
+These colors control constant light, directional brightness, and highlights.
+Shininess ranges from zero through 256; higher values produce tighter highlights.
+Fresnel adds a rim effect using bias, scale, and power.
+Their ranges are zero through one, zero through 100, and zero through 32 respectively.
+For example, `Material("phong", Vec3(.05), Vec3(.5), Vec3(1), 8, Vec3(1,50,5))` adds a strong rim.
+`Background(color)` replaces the default sky.
+`Fog(density,color)` mixes the rendered scene toward the supplied color.
+Fog density ranges from zero through one; its default is .025.
+For example, `Fog(.5, Vec3(0))` adds dense black fog.
+
+### Postprocessing and graphics lifecycle
+
+Postprocessing samples the cached preview; it does not add another ray-marching pass.
+`Blur(amount)` accepts zero through one, with a maximum spread of four cached-preview pixels.
+For example, `var blur = Blur(.5); blur.amount = 1` changes the blur.
+`Invert(threshold)` inverts pixels whose normalized scene depth falls below the threshold.
+Thresholds range from zero through one; zero disables inversion.
+The default .99 affects scene objects while preserving the background.
+One also inverts the background.
+For example, `var inverse = Invert(); inverse.threshold = 1` inverts the whole image.
+`.amount` also names the inversion threshold.
+Effect properties accept direct values; sequencing them remains T20 work.
+
+`Graphics.animate = false` freezes graphics sequences, signal controls, callbacks, and the implicit light.
+Audio keeps running, and direct scene edits still work.
+For example, `Graphics.animate = true` resumes graphics using current transport time.
+`Graphics.stop()` also stops graphics sequence clocks, without clearing the scene or touching audio.
+For example, `Graphics.animate = true; shape.rotation[0].start()` restarts a stopped graphics sequence.
+`Graphics.clear()` removes geometry and resets lights, background, fog, effects, yaw, and animation.
+It retains camera position, field of view, quality, audio, and the installed `onframe` callback.
+For example, `Graphics.clear(); Sphere().render()` starts a fresh graphics scene.
+Clearing retires old effect handles; updating them fails explicitly.
 
 ## Headless validation and recording
 

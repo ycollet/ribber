@@ -6,6 +6,7 @@ pub mod geometry;
 pub mod graphics;
 pub mod help;
 pub mod highlighting;
+pub mod lighting;
 pub mod live_patterns;
 pub mod music;
 pub mod patterns;

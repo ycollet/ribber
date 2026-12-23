@@ -35,6 +35,7 @@ struct PreviewTarget {
     size: [u32; 2],
     uniform: Option<Uniform>,
     rendered_at: Option<Instant>,
+    postprocess: wgpu::Buffer,
 }
 
 impl PreviewTarget {
@@ -59,6 +60,11 @@ impl PreviewTarget {
             view_formats: &[],
         });
         let view = texture.create_view(&Default::default());
+        let postprocess = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("Preview postprocessing settings"),
+            contents: bytemuck::bytes_of(&[0.0_f32; 4]),
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+        });
         let bindings = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("Preview texture bindings"),
             layout,
@@ -71,6 +77,10 @@ impl PreviewTarget {
                     binding: 1,
                     resource: wgpu::BindingResource::Sampler(sampler),
                 },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: postprocess.as_entire_binding(),
+                },
             ],
         });
         Self {
@@ -80,6 +90,7 @@ impl PreviewTarget {
             size,
             uniform: None,
             rendered_at: None,
+            postprocess,
         }
     }
 }
@@ -180,6 +191,16 @@ impl GraphicsResources {
                     ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
                     count: None,
                 },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 2,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: wgpu::BufferSize::new(16),
+                    },
+                    count: None,
+                },
             ],
         });
         let preview_pipeline_layout =
@@ -258,6 +279,11 @@ impl GraphicsResources {
             ));
         }
         let preview = self.preview.as_ref().expect("Preview target is allocated");
+        queue.write_buffer(
+            &preview.postprocess,
+            0,
+            bytemuck::bytes_of(&[uniform.lighting[1], uniform.lighting[2], 0.0, 0.0]),
+        );
         let dirty = preview
             .uniform
             .as_ref()
@@ -526,6 +552,173 @@ mod tests {
             .validate(&module)
             .unwrap();
         }
+    }
+
+    fn render_test_preview(
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        resources: &mut GraphicsResources,
+        scene: &Scene,
+    ) -> Vec<u8> {
+        let texture = target(device, 64);
+        let view = texture.create_view(&Default::default());
+        let mut encoder = device.create_command_encoder(&Default::default());
+        let time = resources
+            .preview
+            .as_ref()
+            .and_then(|preview| preview.rendered_at)
+            .unwrap_or_else(Instant::now)
+            + FRAME_INTERVAL;
+        resources.update_preview(
+            device,
+            queue,
+            &mut encoder,
+            scene.uniform(0.0, 1.0).unwrap(),
+            [64, 64],
+            time,
+        );
+        {
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("Scene postprocessing test"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &view,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                ..Default::default()
+            });
+            resources.paint_preview(&mut pass);
+        }
+        read_pixels(device, queue, encoder, &texture)
+    }
+
+    #[test]
+    #[ignore = "requires a working native GPU"]
+    fn t17_native_gpu_materials_lights_fog_camera_and_postprocessing_change_pixels() {
+        pollster::block_on(async {
+            let (device, queue) = native_device().await;
+            let mut resources = GraphicsResources::new(&device, wgpu::TextureFormat::Rgba8Unorm);
+            let scene = |source: &str| {
+                let program = crate::scripting::Runtime::new()
+                    .unwrap()
+                    .evaluate(source)
+                    .unwrap();
+                let mut world = crate::geometry::World::default();
+                for command in program.graphics {
+                    world.apply_at(command, 0.0, 0.0).unwrap();
+                }
+                world.scene
+            };
+            let baseline = scene("Sphere().material('white').render();");
+            let original = render_test_preview(&device, &queue, &mut resources, &baseline);
+            for (setting, source) in [
+                ("normal", "Sphere().material('normal').render();"),
+                (
+                    "phong",
+                    "Sphere().material(Material('phong',Vec3(.05),Vec3(.5),Vec3(1),8)).render();",
+                ),
+                (
+                    "lights",
+                    "Light(Vec3(2,2,3),Vec3(1,0,0));Light(Vec3(-2,2,3),Vec3(0,0,1));Sphere().material('white').render();",
+                ),
+                (
+                    "background",
+                    "Background(Vec3(0,0,.5));Sphere().material('white').render();",
+                ),
+                (
+                    "fog",
+                    "Fog(.5,Vec3(0,0,.5));Sphere().material('white').render();",
+                ),
+                (
+                    "yaw",
+                    "camera.rotation=.2;Sphere().material('white').render();",
+                ),
+                (
+                    "fresnel",
+                    "Sphere().material(Material('phong',Vec3(.05),Vec3(.5),Vec3(1),8,Vec3(0,4,5))).render();",
+                ),
+            ] {
+                let mut reference = scene(source);
+                let image = render_test_preview(&device, &queue, &mut resources, &reference);
+                match setting {
+                    "normal" => reference.nodes[0].material.mode = 0,
+                    "phong" => reference.nodes[0].material = Default::default(),
+                    "lights" => {
+                        reference.settings.lights.pop();
+                    }
+                    "background" => reference.settings.background = None,
+                    "fog" => {
+                        reference.camera.fog = 0.025;
+                        reference.settings.fog_color = None;
+                    }
+                    "yaw" => reference.camera.rotation = 0.0,
+                    "fresnel" => reference.nodes[0].material.fresnel = [0.0, 0.0, 5.0],
+                    _ => unreachable!(),
+                }
+                let control = render_test_preview(&device, &queue, &mut resources, &reference);
+                assert_ne!(image, control, "{source}");
+            }
+            let green = render_test_preview(
+                &device,
+                &queue,
+                &mut resources,
+                &scene("Light(Vec3(2,2,3),Vec3(0,1,0));Sphere().material('white').render();"),
+            );
+            let center = (32 * 64 + 32) * 4;
+            assert!(green[center + 1] > green[center] + 30);
+            let mut modified = baseline.clone();
+            modified.settings.invert = 1.0;
+            let inverse = render_test_preview(&device, &queue, &mut resources, &modified);
+            for (original, inverse) in original
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .zip(inverse.as_chunks::<4>().0)
+            {
+                for index in 0..3 {
+                    assert!(
+                        (i16::from(original[index]) + i16::from(inverse[index]) - 255).abs() <= 2
+                    );
+                }
+                assert_eq!(inverse[3], 255);
+            }
+            modified.settings.invert = 0.99;
+            let threshold = render_test_preview(&device, &queue, &mut resources, &modified);
+            assert_eq!(&threshold[..3], &original[..3]);
+            assert_ne!(
+                &threshold[center..center + 3],
+                &original[center..center + 3]
+            );
+            modified.settings.invert = 0.0;
+            modified.settings.blur = 1.0;
+            let blurred = render_test_preview(&device, &queue, &mut resources, &modified);
+            let variation = |image: &[u8]| {
+                image
+                    .as_chunks::<256>()
+                    .0
+                    .iter()
+                    .map(|row| {
+                        row.as_chunks::<4>()
+                            .0
+                            .windows(2)
+                            .map(|pair| {
+                                (0..3)
+                                    .map(|channel| {
+                                        (i32::from(pair[0][channel]) - i32::from(pair[1][channel]))
+                                            .abs()
+                                    })
+                                    .sum::<i32>()
+                            })
+                            .sum::<i32>()
+                    })
+                    .sum::<i32>()
+            };
+            assert!(variation(&blurred) < variation(&original));
+        });
     }
 
     #[test]

@@ -52,6 +52,8 @@ pub struct GeometryNode {
     pub color: [f32; 3],
     pub roughness: f32,
     pub emission: f32,
+    #[serde(default)]
+    pub material: crate::lighting::Material,
     pub children: Vec<u32>,
 }
 
@@ -74,6 +76,7 @@ impl GeometryNode {
         bounded(self.scale, 0.05, 4.0, "Geometry scale")?;
         bounded(self.roughness, 0.0, 1.0, "Material roughness")?;
         bounded(self.emission, 0.0, 1.0, "Material emission")?;
+        self.material.validate()?;
         let rotation = Quat::from_array(self.rotation);
         if !rotation.is_finite() || (rotation.length_squared() - 1.0).abs() > 0.001 {
             return Err("Geometry rotation must be a normalized quaternion".into());
@@ -112,6 +115,7 @@ pub struct Camera {
     pub fov: f32,
     pub fog: f32,
     pub quality: u32,
+    pub rotation: f32,
 }
 
 impl Default for Camera {
@@ -122,6 +126,7 @@ impl Default for Camera {
             fov: 50.0,
             fog: 0.025,
             quality: 2,
+            rotation: 0.0,
         }
     }
 }
@@ -132,7 +137,8 @@ impl Camera {
             bounded(value, -20.0, 20.0, "Camera coordinate")?;
         }
         bounded(self.fov, 10.0, 120.0, "Camera field of view")?;
-        bounded(self.fog, 0.0, 0.2, "Fog")?;
+        bounded(self.fog, 0.0, 1.0, "Fog")?;
+        bounded(self.rotation, -1000.0, 1000.0, "Camera rotation")?;
         if !(1..=3).contains(&self.quality) {
             return Err("Graphics quality must be low, med, or high".into());
         }
@@ -156,6 +162,17 @@ pub struct GpuNode {
     pub shape: [f32; 4],
     pub color: [f32; 4],
     pub extra: [f32; 4],
+    pub ambient: [f32; 4],
+    pub diffuse: [f32; 4],
+    pub specular: [f32; 4],
+    pub fresnel: [f32; 4],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+pub struct GpuLight {
+    pub position: [f32; 4],
+    pub color: [f32; 4],
 }
 
 #[repr(C)]
@@ -166,6 +183,10 @@ pub struct Uniform {
     pub right: [f32; 4],
     pub up: [f32; 4],
     pub settings: [f32; 4],
+    pub background: [f32; 4],
+    pub fog_color: [f32; 4],
+    pub lighting: [f32; 4],
+    pub lights: [GpuLight; crate::lighting::MAX_LIGHTS],
     pub nodes: [GpuNode; MAX_NODES],
 }
 
@@ -176,6 +197,8 @@ pub struct Scene {
     pub color: [f32; 3],
     pub visible: bool,
     pub camera: Camera,
+    pub settings: Box<crate::lighting::Settings>,
+    animation_time: f32,
     pub nodes: Vec<GeometryNode>,
     root: Option<u32>,
 }
@@ -188,6 +211,8 @@ impl Default for Scene {
             color: [0.3, 0.7, 1.0],
             visible: false,
             camera: Camera::default(),
+            settings: Box::default(),
+            animation_time: 0.0,
             nodes: Vec::new(),
             root: None,
         }
@@ -265,15 +290,28 @@ impl Scene {
             ],
             color: [node.color[0], node.color[1], node.color[2], node.roughness],
             extra: [scale, node.parameters[0], node.emission, 0.0],
+            ambient: Vec3::from_array(node.material.ambient)
+                .extend(node.material.mode as f32)
+                .to_array(),
+            diffuse: Vec3::from_array(node.material.diffuse)
+                .extend(node.material.shininess)
+                .to_array(),
+            specular: Vec3::from_array(node.material.specular)
+                .extend(0.0)
+                .to_array(),
+            fresnel: Vec3::from_array(node.material.fresnel)
+                .extend(0.0)
+                .to_array(),
         };
         *count += 1;
         Ok(())
     }
     pub fn uniform(&self, time: f32, aspect: f32) -> Result<Uniform, String> {
         self.camera.validate()?;
-        let forward = (Vec3::from_array(self.camera.target)
-            - Vec3::from_array(self.camera.position))
-        .normalize();
+        self.settings.validate()?;
+        let forward = Quat::from_rotation_y(self.camera.rotation)
+            * (Vec3::from_array(self.camera.target) - Vec3::from_array(self.camera.position))
+                .normalize();
         let right = forward.cross(Vec3::Y).normalize();
         let up = right.cross(forward);
         let lens = (self.camera.fov.to_radians() * 0.5).tan();
@@ -293,9 +331,29 @@ impl Scene {
         output.settings = [
             0.0,
             self.camera.fog,
-            time,
+            if self.settings.animate {
+                time
+            } else {
+                self.animation_time
+            },
             if self.visible { 1.0 } else { 0.0 },
         ];
+        output.background = Vec3::from_array(self.settings.background.unwrap_or_default())
+            .extend(f32::from(self.settings.background.is_some()))
+            .to_array();
+        output.fog_color = Vec3::from_array(self.settings.fog_color.unwrap_or_default())
+            .extend(f32::from(self.settings.fog_color.is_some()))
+            .to_array();
+        output.lighting = [
+            self.settings.lights.len() as f32,
+            self.settings.blur,
+            self.settings.invert,
+            0.0,
+        ];
+        for (output, light) in output.lights.iter_mut().zip(&self.settings.lights) {
+            output.position = Vec3::from_array(light.position).extend(1.0).to_array();
+            output.color = Vec3::from_array(light.color).extend(0.0).to_array();
+        }
         let mut count = 0;
         if let Some(root) = self.root {
             self.compile(root, Mat4::IDENTITY, 0, &mut output, &mut count)?;
@@ -308,6 +366,7 @@ impl Scene {
                 shape: [self.radius, 0.0, 0.0, 0.0],
                 color: [self.color[0], self.color[1], self.color[2], 0.4],
                 extra: [1.0, 0.0, 0.0, 0.0],
+                ..GpuNode::zeroed()
             };
             count = 1;
         }
@@ -366,6 +425,8 @@ impl GraphicParameter {
 
 #[derive(Clone, Debug)]
 pub enum GraphicsCommand {
+    Settings(crate::lighting::Settings),
+    Stop,
     PatternCreate {
         id: u16,
         initial: std::sync::Arc<crate::live_patterns::Initial>,
@@ -442,6 +503,18 @@ impl World {
     ) -> Result<(), String> {
         self.seconds = seconds;
         match command {
+            GraphicsCommand::Settings(settings) => {
+                settings.validate()?;
+                if self.scene.settings.animate && !settings.animate {
+                    self.scene.animation_time = seconds as f32;
+                }
+                *self.scene.settings = settings;
+            }
+            GraphicsCommand::Stop => {
+                for (_, _, clock, _) in &mut self.sequences {
+                    clock.running = false;
+                }
+            }
             GraphicsCommand::PatternCreate { id, initial } => {
                 self.patterns.create(id, &initial).map_err(str::to_owned)?
             }
@@ -580,9 +653,13 @@ impl World {
             GraphicsCommand::Quantize(grid) => self.quantize = grid,
             GraphicsCommand::Scene(mut scene) => {
                 scene.camera = self.scene.camera;
+                scene.settings = self.scene.settings.clone();
+                scene.animation_time = self.scene.animation_time;
                 self.scene = scene;
             }
             GraphicsCommand::Clear => {
+                *self.scene.settings = Default::default();
+                self.scene.animation_time = 0.0;
                 self.signal_routes.clear();
                 self.scene.visible = false;
                 self.scene.nodes.clear();
@@ -746,6 +823,9 @@ impl World {
     }
     pub fn tick_with_tempo(&mut self, position: f64, seconds: f64, bpm: f64) -> Result<(), String> {
         self.seconds = seconds;
+        if !self.scene.settings.animate {
+            return Ok(());
+        }
         self.patterns
             .tick(position, seconds, bpm, self.quantize)
             .map_err(str::to_owned)?;
@@ -824,6 +904,161 @@ impl World {
 mod tests {
     use super::*;
     use crate::scripting::Runtime;
+
+    fn t17_apply(runtime: &mut Runtime, world: &mut World, source: &str, seconds: f64) {
+        let program = runtime.evaluate(source).unwrap();
+        for command in program.graphics {
+            world.apply_at(command, seconds / 2.0, seconds).unwrap();
+        }
+    }
+
+    #[test]
+    fn t17_material_lights_fog_quality_and_camera_reach_native_uniforms() {
+        let mut runtime = Runtime::new().unwrap();
+        let mut world = World::default();
+        t17_apply(
+            &mut runtime,
+            &mut world,
+            "var mat=Material('phong',Vec3(.05),Vec3(.5),Vec3(1),8,Vec3(1,50,5));\
+            Light(Vec3(2,2,3),Vec3(1,0,1));Light(Vec3(-2,2,3),Vec3(0,1,0));\
+            Background(Vec3(0,0,.5));Fog(.5,Vec3(0,0,.25));\
+            Union(Sphere().material(mat),Sphere().translate(2,0,0).material('normal')).render(3,false);\
+            camera.rotation=Math.PI/2;",
+            0.0,
+        );
+        let uniform = world.scene.uniform(10.0, 1.0).unwrap();
+        assert_eq!(uniform.lighting[0], 2.0);
+        assert_eq!(uniform.background, [0.0, 0.0, 0.5, 1.0]);
+        assert_eq!(uniform.fog_color, [0.0, 0.0, 0.25, 1.0]);
+        assert_eq!(uniform.settings[1], 0.5);
+        assert_eq!(uniform.settings[2], 0.0);
+        assert_eq!(uniform.forward[3], 192.0);
+        assert!((uniform.forward[0] + 1.0).abs() < 1e-6);
+        assert_eq!(uniform.nodes[0].ambient, [0.05, 0.05, 0.05, 2.0]);
+        assert_eq!(uniform.nodes[0].fresnel, [1.0, 50.0, 5.0, 0.0]);
+        assert_eq!(uniform.nodes[1].ambient[3], 1.0);
+        t17_apply(
+            &mut runtime,
+            &mut world,
+            "Graphics.clear();Sphere().material('yellow').render('low');",
+            1.0,
+        );
+        let uniform = world.scene.uniform(10.0, 1.0).unwrap();
+        assert_eq!(uniform.nodes[0].color[..3], [1.0, 1.0, 0.0]);
+        assert_eq!(uniform.forward[3], 48.0);
+        assert_eq!(uniform.lighting[0], 0.0);
+    }
+
+    #[test]
+    fn t17_animation_gate_freezes_graphics_but_keeps_native_audio_running() {
+        let mut runtime = Runtime::new().unwrap();
+        let program = runtime
+            .evaluate(
+                "var s=Synth();s.note.seq(0,1/16);\
+            var b=Box().render();b.size.seq([.5,1],1/4);onframe=t=>b.translate(t,0,0);",
+            )
+            .unwrap();
+        let mut world = World::default();
+        let mut engine = crate::engine::Engine::new(8000).unwrap();
+        for command in program.audio {
+            engine.apply(command).unwrap();
+        }
+        for command in program.graphics {
+            world.apply_at(command, 0.0, 0.0).unwrap();
+        }
+        world.tick(0.0, 0.0).unwrap();
+        let size = world.scene.nodes[0].parameters[0];
+        t17_apply(&mut runtime, &mut world, "Graphics.animate=false;", 2.0);
+        let (commands, _) = runtime.frame(4.0, 2.0, 120.0, 0.8, true).unwrap();
+        assert!(commands.is_empty());
+        world.tick(2.0, 4.0).unwrap();
+        assert_eq!(world.scene.nodes[0].parameters[0], size);
+        assert_eq!(world.scene.uniform(100.0, 1.0).unwrap().settings[2], 2.0);
+        assert!((0..8000).any(|_| engine.next_sample().abs() > 0.001));
+        t17_apply(&mut runtime, &mut world, "Graphics.animate=true;", 4.0);
+        let (commands, frame) = runtime.frame(4.0, 2.0, 120.0, 0.8, true).unwrap();
+        let program =
+            crate::scripting::Program::from_commands(commands, std::path::Path::new("."), frame)
+                .unwrap();
+        for command in program.graphics {
+            world.apply_at(command, 2.0, 4.0).unwrap();
+        }
+        world.tick(2.0, 4.0).unwrap();
+        assert_eq!(world.scene.nodes[0].position[0], 4.0);
+    }
+
+    #[test]
+    fn t17_graphics_stop_and_clear_preserve_audio_and_retire_effect_handles() {
+        let mut runtime = Runtime::new().unwrap();
+        let mut world = World::default();
+        t17_apply(
+            &mut runtime,
+            &mut world,
+            "var b=Box().render();b.size.seq([.5,1],1/4);\
+            var blur=Blur(.5),inv=Invert(0);inv.threshold=1;Light(Vec3(2,2,3),Vec3(1));",
+            0.0,
+        );
+        let stop = runtime
+            .evaluate("Graphics.stop();if(b.size[0].isRunning)throw Error('still running');")
+            .unwrap();
+        assert!(stop.audio.is_empty());
+        for command in stop.graphics {
+            world.apply_at(command, 0.0, 0.0).unwrap();
+        }
+        assert!(!world.scene.settings.animate);
+        assert!(world.sequences.iter().all(|entry| !entry.2.running));
+        t17_apply(
+            &mut runtime,
+            &mut world,
+            "Graphics.animate=true;b.size[0].start();",
+            1.0,
+        );
+        assert!(world.sequences[0].2.running);
+        let clear = runtime.evaluate("Graphics.clear();").unwrap();
+        assert!(clear.audio.is_empty());
+        for command in clear.graphics {
+            world.apply_at(command, 1.0, 2.0).unwrap();
+        }
+        assert!(!world.scene.visible);
+        assert!(world.scene.settings.lights.is_empty());
+        assert_eq!(world.scene.settings.blur, 0.0);
+        assert!(runtime.evaluate("blur.amount=.1;").is_err());
+        assert!(runtime.evaluate("inv.threshold=.1;").is_err());
+    }
+
+    #[test]
+    fn t17_lighting_apis_validate_bounds_and_reject_unsupported_render_presets() {
+        for source in [
+            "Vec3(NaN);",
+            "Light(Vec3(21),Vec3(1));",
+            "Light(Vec3(0),Vec3(2));",
+            "Material('phong',Vec3(.1),Vec3(.5),Vec3(1),257);",
+            "Material('phong',Vec3(.1),Vec3(.5),Vec3(1),8,Vec3(2,50,5));",
+            "Sphere().material('unknown');",
+            "Sphere().render('fractal.low');",
+            "Sphere().render(10,false);",
+            "Sphere().render('high',1);",
+            "Background(Vec3(-1));",
+            "Fog(1.1,Vec3(0));",
+            "Blur(1.1);",
+            "Invert(-1);",
+            "Graphics.animate=1;",
+            "for(var i=0;i<9;i++)Light();",
+        ] {
+            assert!(
+                Runtime::new().unwrap().evaluate(source).is_err(),
+                "{source}"
+            );
+        }
+        let mut runtime = Runtime::new().unwrap();
+        runtime
+            .evaluate(
+                "for(var i=0;i<8;i++)Light();try{Light();}catch(e){}\
+            if(__ribberSceneSettings.lights.length!==8)throw Error('partial light');",
+            )
+            .unwrap();
+        assert!(std::mem::size_of::<Uniform>() <= 16 * 1024);
+    }
 
     #[test]
     fn random_graphics_properties_reproduce_each_event_without_static_cycle_skipping() {
@@ -1074,6 +1309,7 @@ mod tests {
             roughness: 0.5,
             emission: 0.0,
             children: vec![0, 0],
+            material: crate::lighting::Material::default(),
         };
         assert!(Scene::from_nodes(0, vec![node.clone()]).is_err());
         node.children = vec![1, 2];

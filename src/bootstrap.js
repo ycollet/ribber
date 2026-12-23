@@ -39,7 +39,7 @@ function __ribberGuard(object,name) {
   if(__ribberTargets.has(object))return object;
   if(__ribberPublicTargets.has(object))return __ribberPublicTargets.get(object);
   const limits={note:1,notef:1,notec:1,chord:1,trigger:1,tidal:2,connect:object.__gen?1:2,disconnect:object.__gen?1:0,stop:0,dispose:0,
-    bus:0,render:0,translate:3,scale:1,rotate:4,color:3,material:1,lookAt:3,clear:0,
+    bus:0,render:2,translate:3,scale:1,rotate:4,color:3,material:1,lookAt:3,clear:0,
     pause:0,resume:0,start:1,play:1,btos:1,stob:1,mstos:1,btoms:1,toSamples:1,ms:1,samples:1,
     reverse:0,transpose:1,shuffle:0,spread:1};
   for(const key of Object.keys(object)) {
@@ -1793,14 +1793,6 @@ function Bus2(preset={},options,...extra) {
   return bus;
 }
 
-function Material(name="plastic",color) {
-  const colors={red:[1,0.2,0.15],blue:[0.2,0.4,1],green:[0.2,0.8,0.3],white:[0.9,0.9,0.9],gold:[1,0.7,0.2]};
-  if (!["plastic","metal","matte","glow",...Object.keys(colors)].includes(name)) throw new RangeError("Unsupported material");
-  color=color || colors[name] || [0.3,0.7,1];
-  if (!Array.isArray(color)||color.length!==3) throw new TypeError("Material color must contain three channels");
-  color.forEach(value=>__ribberNumber(value,"color",0,1));
-  return {color:color.slice(),roughness:name==="metal"?0.15:name==="matte"?0.9:0.4,emission:name==="glow"?0.7:0};
-}
 function __ribberCommitScene() {
   if (!__ribberRoot) return;
   if (__ribberPendingScene && __ribberPendingScene.root !== __ribberRoot) __ribberFlushScene();
@@ -1831,7 +1823,13 @@ function __ribberShape(kind,parameters,children=[]) {
     color:[0.3,0.7,1],roughness:0.4,emission:0};
   let shape={
     __node:node,__children:children,
-    render(){__ribberRoot=shape;__ribberCommitScene();return shape;},
+    render(quality,animate){
+      const level=quality===undefined?null:__ribberQuality(quality);
+      if(animate!==undefined&&typeof animate!=="boolean")throw new TypeError("Render animation requires a boolean");
+      if(level!==null){__ribberCamera.quality=level;__ribberCommitCamera();}
+      if(animate!==undefined)Graphics.animate=animate;
+      __ribberRoot=shape;__ribberCommitScene();return shape;
+    },
     translate(x=0,y=0,z=0){node.position=[x,y,z].map(n=>__ribberNumber(n,"position",-10,10));__ribberCommitScene();return shape;},
     scale(n){node.scale=__ribberNumber(n,"scale",0.05,4);__ribberCommitScene();return shape;},
     rotate(degrees=0,x=0,y=1,z=0){
@@ -1848,8 +1846,9 @@ function __ribberShape(kind,parameters,children=[]) {
       apply(shape);__ribberCommitScene();return shape;
     },
     material(material){
-      __ribberObject(material,"material");
-      function apply(geometry){geometry.__node.color=material.color.slice();geometry.__node.roughness=material.roughness;geometry.__node.emission=material.emission;geometry.__children.forEach(apply);}
+      material=__ribberMaterial(material);
+      function apply(geometry){geometry.__node.color=material.color.slice();geometry.__node.roughness=material.roughness;geometry.__node.emission=material.emission;
+        geometry.__node.material=material.material;geometry.__children.forEach(apply);}
       apply(shape);__ribberCommitScene();return shape;
     }
   };
@@ -1886,13 +1885,14 @@ function Union2(...shapes) {
   return shapes.slice(1).reduce((a,b)=>Union(a,b),shapes[0]);
 }
 
-var __ribberCamera={position:[0,0,5],target:[0,0,0],fov:50,fog:0.025,quality:2};
+var __ribberCamera={position:[0,0,5],target:[0,0,0],fov:50,fog:0.025,quality:2,rotation:0};
 function __ribberCommitCamera(){__ribberCommands.push({op:"camera",camera:{...__ribberCamera,position:__ribberCamera.position.slice(),target:__ribberCamera.target.slice()}});}
 var Graphics={camera:{pos:{},lookAt(x=0,y=0,z=0){__ribberCamera.target=[x,y,z].map(n=>__ribberNumber(n,"camera target",-20,20));__ribberCommitCamera();}}};
 Graphics.clear=()=>{
   __ribberFlushScene();__ribberRetireSequences(target=>target.kind==="graphic");
   __ribberSignals.forEach(signal=>signal.__forget(null));
   __ribberRoot=null;__ribberCommands.push({op:"graphicclear"});
+  __ribberResetLighting();
 };
 for(const [index,name] of ["x","y","z"].entries()){
   Object.defineProperty(Graphics.camera.pos,name,{get:()=>__ribberCamera.position[index],set:value=>{
@@ -1900,12 +1900,14 @@ for(const [index,name] of ["x","y","z"].entries()){
   }});
 }
 Object.defineProperty(Graphics.camera,"fov",{get:()=>__ribberCamera.fov,set:value=>{__ribberCamera.fov=__ribberNumber(value,"field of view",10,120);__ribberCommitCamera();}});
-Object.defineProperty(Graphics,"fog",{get:()=>__ribberCamera.fog,set:value=>{__ribberCamera.fog=__ribberNumber(value,"fog",0,0.2);__ribberCommitCamera();}});
-Object.defineProperty(Graphics,"quality",{get:()=>["low","med","high"][__ribberCamera.quality-1],set:value=>{
-  const index=["low","med","high"].indexOf(value);
-  if(index<0)throw new RangeError("Graphics.quality must be low, med, or high");
-  __ribberCamera.quality=index+1;__ribberCommitCamera();
+Object.defineProperty(Graphics.camera,"rotation",{get:()=>__ribberCamera.rotation,set:value=>{
+  __ribberCamera.rotation=__ribberNumber(value,"camera rotation",-1000,1000);__ribberCommitCamera();
 }});
+Object.defineProperty(Graphics,"fog",{get:()=>__ribberCamera.fog,set:value=>{__ribberCamera.fog=__ribberNumber(value,"fog",0,1);__ribberCommitCamera();}});
+Object.defineProperty(Graphics,"quality",{get:()=>["low","med","high"][__ribberCamera.quality-1],set:value=>{
+  __ribberCamera.quality=__ribberQuality(value);__ribberCommitCamera();
+}});
+__ribberInstallLighting(Graphics);
 
 var Gibber={
   clear(){
@@ -1917,6 +1919,7 @@ var Gibber={
     __ribberSynths.fill(null);__ribberEffects.fill(null);
     __ribberRoot=null;onframe=null;
     __ribberCommands.push({op:"clear"});
+    __ribberResetLighting();
   }
 };
 Object.defineProperty(Gibber,"compatibility",{enumerable:true,get:()=>__ribberCompatibility,set:value=>{
@@ -1934,11 +1937,12 @@ Out=__ribberGuard(Out,"Out");
 Graphics.camera.pos=__ribberGuard(Graphics.camera.pos,"camera position");
 Graphics.camera=__ribberGuard(Graphics.camera,"camera");
 Graphics=__ribberGuard(Graphics,"Graphics");
+var camera=Graphics.camera;
 Gibber=__ribberGuard(Gibber,"Gibber");
 for(const [name,maximum] of Object.entries({Synth:2,Monosynth:2,FM:2,PolySynth:2,PolyFM:2,PolyMono:2,
   Sine:1,Pluck:1,Conga:1,PolyConga:1,Kick:2,Snare:2,Hat:1,Drums:1,Sampler:2,
   Delay:2,Reverb:2,Freeverb:2,Filter:1,Distortion:2,BitCrusher:1,Bus2:2,Pattern:1,Euclid:3,lfo:5,sine:3,gen:1,cycle:1,beats:1,
-  phasor:3,accum:3,noise:0,sah:3,btof:1,btos:1,stob:1,mstos:1,btoms:1,ms:1,samples:1,time:1,Material:2,Sphere:1,Box:3,
+  phasor:3,accum:3,noise:0,sah:3,btof:1,btos:1,stob:1,mstos:1,btoms:1,ms:1,samples:1,time:1,Material:6,Vec3:3,Light:2,Background:1,Fog:2,Blur:1,Invert:1,Sphere:1,Box:3,
   Torus:2,Union:2,Difference:2,Intersection:2,SmoothUnion:3,rndf:4,rndi:4,Rndf:4,Rndi:4})) {
   globalThis[name]=__ribberArity(globalThis[name],name,maximum);
 }
