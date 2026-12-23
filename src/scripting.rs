@@ -83,6 +83,10 @@ pub enum Root {
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(tag = "op", rename_all = "lowercase", deny_unknown_fields)]
 pub enum ScriptCommand {
+    TextureCreate {
+        id: u32,
+        texture: crate::texture::Texture,
+    },
     SceneSettings {
         settings: crate::lighting::Settings,
     },
@@ -1464,6 +1468,14 @@ impl Program {
                     program.graphics.push(GraphicsCommand::Settings(settings));
                     None
                 }
+                ScriptCommand::TextureCreate { id, texture } => {
+                    crate::texture::slot(id)?;
+                    texture.validate()?;
+                    program
+                        .graphics
+                        .push(GraphicsCommand::TextureCreate { id, texture });
+                    None
+                }
                 ScriptCommand::GraphicStop => {
                     program.graphics.push(GraphicsCommand::Stop);
                     None
@@ -1612,6 +1624,8 @@ impl Runtime {
                 include_str!("sampler.js"),
                 "\n",
                 include_str!("geometry.js"),
+                "\n",
+                include_str!("texture.js"),
                 "\n",
                 include_str!("lighting.js")
             )))

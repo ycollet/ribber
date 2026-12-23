@@ -39,7 +39,7 @@ function __ribberGuard(object,name) {
   if(__ribberTargets.has(object))return object;
   if(__ribberPublicTargets.has(object))return __ribberPublicTargets.get(object);
   const limits={note:1,notef:1,notec:1,chord:1,trigger:1,tidal:2,connect:object.__gen?1:2,disconnect:object.__gen?1:0,stop:0,dispose:0,
-    bus:0,render:2,translate:3,scale:1,rotate:4,color:3,material:1,lookAt:3,clear:0,
+    bus:0,render:2,texture:2,bump:2,translate:3,scale:1,rotate:4,color:3,material:1,lookAt:3,clear:0,
     pause:0,resume:0,start:1,play:1,btos:1,stob:1,mstos:1,btoms:1,toSamples:1,ms:1,samples:1,
     reverse:0,transpose:1,shuffle:0,spread:1};
   for(const key of Object.keys(object)) {
@@ -1808,6 +1808,8 @@ function __ribberFlushScene() {
   const visited=new Set();
   function visit(shape) {
     if(visited.has(shape.__node.id))return;
+    if(shape.__textureRef)shape.__textureRef.__check();
+    if(shape.__bumpRef)shape.__bumpRef.__check();
     visited.add(shape.__node.id);
     if(visited.size>32)throw new RangeError("Scenes support at most 32 unique geometry nodes");
     shape.__children.forEach(visit);
@@ -1819,6 +1821,7 @@ function __ribberFlushScene() {
   __ribberPendingScene=null;
 }
 function __ribberShape(kind,parameters,children=[]) {
+  if(__ribberShapeId>=2147483648)throw new RangeError("Geometry identifiers are exhausted");
   const node={id:__ribberShapeId++,kind,parameters,position:[0,0,0],rotation:[0,0,0,1],scale:1,
     color:[0.3,0.7,1],roughness:0.4,emission:0};
   let shape={
@@ -1876,6 +1879,7 @@ function __ribberShape(kind,parameters,children=[]) {
   shape.stop=()=>{__ribberStopSequences({kind:"shape",id:node.id});return shape;};
   for(const [index,name] of ["x","y","z"].entries())property(shape.position,name,0,-10,10,n=>{node.position[index]=n;});
   property(shape,"rotation",0,-36000,36000,()=>{});
+  __ribberInstallTextures(shape);
   shape.position=__ribberGuard(shape.position,"position");
   shape=__ribberGuard(shape,"geometry");
   return shape;
@@ -1955,7 +1959,7 @@ for(const [name,maximum] of Object.entries({Synth:2,Monosynth:2,FM:2,PolySynth:2
   Sine:1,Pluck:1,Conga:1,PolyConga:1,Kick:2,Snare:2,Hat:1,Drums:1,Sampler:2,
   Delay:2,Reverb:2,Freeverb:2,Filter:1,Distortion:2,BitCrusher:1,Bus2:2,Pattern:1,Euclid:3,lfo:5,sine:3,gen:1,cycle:1,beats:1,
   phasor:3,accum:3,noise:0,sah:3,btof:1,btos:1,stob:1,mstos:1,btoms:1,ms:1,samples:1,time:1,Material:6,Vec3:3,Light:2,Background:1,Fog:2,Blur:1,Invert:1,Sphere:1,Box:3,
-  Torus:2,Torus82:2,Plane:2,Twist:2,Repeat:2,Julia:1,Mandelbulb:1,RoundUnion:3,RoundIntersection:3,StairsUnion2:18,
+  Torus:2,Torus82:2,Plane:2,Twist:2,Repeat:2,Julia:1,Mandelbulb:1,Texture:2,RoundUnion:3,RoundIntersection:3,StairsUnion2:18,
   Union:2,Difference:2,Intersection:2,SmoothUnion:3,rndf:4,rndi:4,Rndf:4,Rndi:4})) {
   globalThis[name]=__ribberArity(globalThis[name],name,maximum);
 }

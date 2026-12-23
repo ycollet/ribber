@@ -1119,9 +1119,77 @@ Fractal geometry also applies these safety limits when you select ordinary quali
 For example, `Mandelbulb().render("fractal.high",false)` selects a detailed, static preview.
 `Graphics.quality = "fractal.low"` selects the same bounded settings.
 Selecting ordinary quality removes the fractal preset: `julia.render("high")`.
-Textures remain T19 work; external sample loading remains T28 work.
+Native procedural textures work; external sample loading remains T28 work.
 The unchanged graphics introduction and lighting tutorials now validate completely.
 The fractal demonstration's geometry selection works, but its Freesound request still blocks the complete script.
+
+### Procedural textures and shared handles
+
+`.texture(name,options)` attaches a native procedural pattern to geometry.
+For example, `Sphere().texture("truchet",{scale:10}).render()` adds curved tiles.
+Supported names are `truchet`, `dots`, `checkers`, `zigzag`, `stripes`, `cellular`, and `noise`.
+These patterns approximate Gibber's textures; they do not reproduce its exact shaders.
+The first five patterns blend two-dimensional projections across local geometry coordinates.
+Cellular and noise use bounded three-dimensional sampling.
+For example, `Box().texture("cellular",{scale:10,strength:.25}).rotate(45,1,1,1).render()` shows a cellular pattern.
+Time moves sampling coordinates rather than generating exact four-dimensional noise.
+For example, `Box().texture("noise",{time:1}).render()` shifts the noise pattern.
+
+`Texture(name,options)` creates an inspectable, shared handle.
+Attaching a handle to several shapes shares its mutable properties.
+Attaching a texture to an operation applies it to all descendants.
+For example, `var t = Texture("dots"); Union(Sphere().texture(t),Box().texture(t).translate(1)).render()` shares dots.
+Each graphics generation supports 32 handles.
+`Graphics.clear()` and `Gibber.clear()` retire existing texture handles.
+For example, `Graphics.clear(); t.scale = 10` reports a cleared handle.
+
+| Property | Bounds | Default |
+| --- | --- | --- |
+| `scale` | .1–128 | 5 |
+| `radius`, dots only | .01–1 | .25 |
+| `strength` | 0–1 | 1 |
+| `time`, seconds | -1000–1000 | 0 |
+
+`shape.texture()` returns the attached handle.
+The callable `shape.texture` method also forwards mutable properties.
+For example, `var s = Sphere().texture("dots").render(); s.texture.radius = .4` enlarges dots.
+Unknown presets, options, and radius properties on other presets fail explicitly.
+For example, `Texture("noise",{radius:.4})` reports an unsupported option.
+Strength zero preserves the original material colors.
+For example, `s.texture.strength = 0` hides dots without removing their handle.
+
+Texture properties accept native sequences, signals, and additive signal connections.
+For example, `s.texture.scale.seq([5,10,20,50],1/2)` sequences the shared texture.
+For example, `s.texture.time = gen(cycle(.025)*4)` animates sampling coordinates.
+Worker getters show assigned values, not native sequence progress.
+`Graphics.animate = false` freezes dynamic controls without pausing audio.
+Direct edits still apply while animation remains disabled.
+For example, `Graphics.animate = false; s.texture.scale = 20` updates a frozen scene.
+
+### Bounded bump mapping
+
+`.bump(textureOrName,amount)` displaces the native distance field and changes surface normals.
+The amount defaults to .025 and ranges from -.05 through .05.
+For example, `Box().bump(Texture("noise",{scale:4}),.025).material("red").render()` adds shallow bumps.
+Maximum local displacement equals half the absolute amount, multiplied by texture strength.
+For example, amount .05 and strength one limit displacement to .025 local units.
+Bump sampling caps scale at sixteen and reduces marching steps to avoid skipping displaced surfaces.
+For example, `Box().bump(Texture("noise",{scale:100}),.05).render()` samples bumps at scale sixteen.
+Strength zero bypasses displacement and restores the ordinary rendering budget.
+For example, `var bump = Texture("noise"); Box().bump(bump).render(); bump.strength = 0` disables bumps.
+
+| Quality | Maximum marching steps | Maximum preview edge |
+| --- | --- | --- |
+| Low | 128 | 256 pixels |
+| Medium | 192 | 384 pixels |
+| High | 256 | 512 pixels |
+
+For example, `Box().bump("truchet").render("low")` selects the smallest bump preview.
+Arbitrary shader code and direct instrument-to-texture mapping remain unsupported.
+For example, `s.texture.time = Kick()` requires the future audio-analysis mapping implementation.
+Render quality ten remains unsupported: `s.render(10)` fails explicitly.
+The unchanged `meld.js`, introduction, and sequencing tutorials now validate completely.
+Texture tutorial selections verify native properties, sequences, signals, shared handles, and bumps.
 
 ### Materials, lights, and fog
 

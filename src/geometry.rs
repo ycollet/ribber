@@ -10,6 +10,11 @@ use crate::{
 };
 
 pub const MAX_NODES: usize = 64;
+pub(crate) const SHADER: &str = concat!(
+    include_str!("texture.wgsl"),
+    "\n",
+    include_str!("scene.wgsl")
+);
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
@@ -86,6 +91,12 @@ pub struct GeometryNode {
     pub material: crate::lighting::Material,
     #[serde(default)]
     pub offset: f32,
+    #[serde(default)]
+    pub texture: Option<u32>,
+    #[serde(default)]
+    pub bump: Option<u32>,
+    #[serde(default)]
+    pub bump_amount: f32,
     pub children: Vec<u32>,
 }
 
@@ -99,6 +110,13 @@ fn bounded(value: f32, min: f32, max: f32, name: &str) -> Result<(), String> {
 
 impl GeometryNode {
     fn validate(&self) -> Result<(), String> {
+        if self.id >= crate::texture::ID_BASE {
+            return Err("Invalid geometry identifier".into());
+        }
+        for id in self.texture.iter().chain(&self.bump) {
+            crate::texture::slot(*id)?;
+        }
+        bounded(self.bump_amount, -0.05, 0.05, "Bump amount")?;
         for value in self.position {
             bounded(value, -10.0, 10.0, "Geometry position")?;
         }
@@ -246,6 +264,13 @@ pub struct GpuLight {
 
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
+pub struct GpuTexture {
+    pub settings: [f32; 4],
+    pub time: [f32; 4],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
 pub struct Uniform {
     pub eye: [f32; 4],
     pub forward: [f32; 4],
@@ -256,6 +281,8 @@ pub struct Uniform {
     pub fog_color: [f32; 4],
     pub lighting: [f32; 4],
     pub lights: [GpuLight; crate::lighting::MAX_LIGHTS],
+    pub textures: [GpuTexture; crate::texture::MAX_TEXTURES],
+    pub bumps: [[f32; 4]; MAX_NODES / 4],
     pub nodes: [GpuNode; MAX_NODES],
 }
 
@@ -267,6 +294,7 @@ pub struct Scene {
     pub visible: bool,
     pub camera: Camera,
     pub settings: Box<crate::lighting::Settings>,
+    pub textures: Box<[Option<crate::texture::Texture>; crate::texture::MAX_TEXTURES]>,
     animation_time: f32,
     pub nodes: Vec<GeometryNode>,
     root: Option<u32>,
@@ -288,6 +316,7 @@ impl Default for Scene {
             visible: false,
             camera: Camera::default(),
             settings: Box::default(),
+            textures: Box::new([None; crate::texture::MAX_TEXTURES]),
             animation_time: 0.0,
             nodes: Vec::new(),
             root: None,
@@ -296,6 +325,44 @@ impl Default for Scene {
 }
 
 impl Scene {
+    pub(crate) fn uses_bump_budget(&self) -> bool {
+        self.nodes.iter().any(|node| {
+            node.bump_amount != 0.0
+                && node
+                    .bump
+                    .and_then(|id| self.textures[crate::texture::slot(id).ok()?])
+                    .is_some_and(|texture| texture.strength > 0.0)
+        })
+    }
+    fn control_value(&self, id: u32, parameter: GraphicParameter) -> Option<f64> {
+        if let Some(property) = parameter.texture_parameter() {
+            self.textures
+                .get(crate::texture::slot(id).ok()?)?
+                .map(|texture| texture.value(property))
+        } else {
+            self.nodes
+                .iter()
+                .find(|node| node.id == id)
+                .map(|node| parameter.value(node))
+        }
+    }
+    fn apply_control(
+        &mut self,
+        id: u32,
+        parameter: GraphicParameter,
+        value: f64,
+    ) -> Result<(), String> {
+        if let Some(property) = parameter.texture_parameter() {
+            let texture = self.textures[crate::texture::slot(id)?]
+                .as_mut()
+                .ok_or("Texture was cleared or does not exist")?;
+            texture.set(property, value)?;
+        } else if let Some(node) = self.nodes.iter_mut().find(|node| node.id == id) {
+            parameter.apply(node, value)?;
+        }
+        Ok(())
+    }
+
     pub(crate) fn uses_fractal_budget(&self) -> bool {
         self.camera.fractal
             || self
@@ -401,12 +468,19 @@ impl Scene {
                 .extend(node.material.shininess)
                 .to_array(),
             specular: Vec3::from_array(node.material.specular)
-                .extend(0.0)
+                .extend(
+                    node.texture
+                        .map_or(0.0, |id| (id - crate::texture::ID_BASE + 1) as f32),
+                )
                 .to_array(),
             fresnel: Vec3::from_array(node.material.fresnel)
-                .extend(0.0)
+                .extend(
+                    node.bump
+                        .map_or(0.0, |id| (id - crate::texture::ID_BASE + 1) as f32),
+                )
                 .to_array(),
         };
+        output.bumps[*count / 4][*count % 4] = node.bump_amount;
         *count += 1;
         if node.kind.domain() {
             // Emit deformations first so children can reference their coordinate chain.
@@ -439,14 +513,27 @@ impl Scene {
             .extend([6.0, 8.0, 12.0][self.camera.quality as usize - 1])
             .to_array();
         output.forward = forward
-            .extend(if self.uses_fractal_budget() {
+            .extend(if self.uses_bump_budget() {
+                [128.0, 192.0, 256.0][self.camera.quality as usize - 1]
+            } else if self.uses_fractal_budget() {
                 [48.0, 64.0, 96.0][self.camera.quality as usize - 1]
             } else {
                 [48.0, 96.0, 192.0][self.camera.quality as usize - 1]
             })
             .to_array();
         output.right = (right * lens * aspect).extend(0.0).to_array();
-        output.up = (up * lens).extend(0.0).to_array();
+        let slope = self
+            .nodes
+            .iter()
+            .filter_map(|node| {
+                node.bump
+                    .and_then(|id| self.textures[crate::texture::slot(id).ok()?])
+                    .map(|texture| {
+                        node.bump_amount.abs() * texture.scale.min(16.0) * texture.strength * 32.0
+                    })
+            })
+            .fold(0.0, f32::max);
+        output.up = (up * lens).extend(1.0 / (1.0 + slope)).to_array();
         output.settings = [
             0.0,
             self.camera.fog,
@@ -472,6 +559,18 @@ impl Scene {
         for (output, light) in output.lights.iter_mut().zip(&self.settings.lights) {
             output.position = Vec3::from_array(light.position).extend(1.0).to_array();
             output.color = Vec3::from_array(light.color).extend(0.0).to_array();
+        }
+        for (output, texture) in output.textures.iter_mut().zip(self.textures.iter()) {
+            if let Some(texture) = texture {
+                texture.validate()?;
+                output.settings = [
+                    texture.kind as f32,
+                    texture.scale,
+                    texture.radius,
+                    texture.strength,
+                ];
+                output.time = [texture.time, 0.0, 0.0, 0.0];
+            }
         }
         let mut count = 0;
         if let Some(root) = self.root {
@@ -519,9 +618,23 @@ pub enum GraphicParameter {
     DistanceZ,
     Fold,
     C,
+    TextureScale,
+    TextureRadius,
+    TextureStrength,
+    TextureTime,
 }
 
 impl GraphicParameter {
+    fn texture_parameter(self) -> Option<crate::texture::Parameter> {
+        use crate::texture::Parameter;
+        match self {
+            Self::TextureScale => Some(Parameter::Scale),
+            Self::TextureRadius => Some(Parameter::Radius),
+            Self::TextureStrength => Some(Parameter::Strength),
+            Self::TextureTime => Some(Parameter::Time),
+            _ => None,
+        }
+    }
     pub fn bounds(self) -> (f64, f64) {
         match self {
             Self::Radius => (0.05, 4.0),
@@ -532,6 +645,10 @@ impl GraphicParameter {
             Self::DistanceX | Self::DistanceY | Self::DistanceZ => (0.05, 4.0),
             Self::Fold => (0.0, 16.0),
             Self::C => (0.0, 2.0),
+            Self::TextureScale
+            | Self::TextureRadius
+            | Self::TextureStrength
+            | Self::TextureTime => self.texture_parameter().unwrap().bounds(),
         }
     }
     fn apply(self, node: &mut GeometryNode, value: f64) -> Result<(), String> {
@@ -611,12 +728,20 @@ impl GraphicParameter {
             Self::Amount | Self::Fold | Self::C | Self::DistanceX => node.parameters[0],
             Self::DistanceY => node.parameters[1],
             Self::DistanceZ => node.parameters[2],
+            Self::TextureScale
+            | Self::TextureRadius
+            | Self::TextureStrength
+            | Self::TextureTime => 0.0,
         })
     }
 }
 
 #[derive(Clone, Debug)]
 pub enum GraphicsCommand {
+    TextureCreate {
+        id: u32,
+        texture: crate::texture::Texture,
+    },
     Settings(crate::lighting::Settings),
     Stop,
     PatternCreate {
@@ -695,6 +820,14 @@ impl World {
     ) -> Result<(), String> {
         self.seconds = seconds;
         match command {
+            GraphicsCommand::TextureCreate { id, texture } => {
+                let slot = crate::texture::slot(id)?;
+                texture.validate()?;
+                if self.scene.textures[slot].is_some() {
+                    return Err("Texture identifier is already in use".into());
+                }
+                self.scene.textures[slot] = Some(texture);
+            }
             GraphicsCommand::Settings(settings) => {
                 settings.validate()?;
                 if self.scene.settings.animate && !settings.animate {
@@ -767,12 +900,10 @@ impl World {
                     });
                     return Ok(());
                 }
-                let node = self
+                let value = self
                     .scene
-                    .nodes
-                    .iter()
-                    .find(|node| node.id == target_id)
-                    .ok_or("Signal connection geometry does not exist")?;
+                    .control_value(target_id, property)
+                    .ok_or("Signal connection target does not exist")?;
                 if !self
                     .controls
                     .iter()
@@ -781,11 +912,8 @@ impl World {
                     if self.controls.len() == 64 {
                         return Err("At most 64 graphics property controls are supported".into());
                     }
-                    self.controls.push((
-                        target_id,
-                        property,
-                        Automation::constant(property.value(node)),
-                    ));
+                    self.controls
+                        .push((target_id, property, Automation::constant(value)));
                 }
                 self.signal_routes.retain(|entry| {
                     !(entry.0 == id && entry.1 == target_id && entry.2 == property)
@@ -847,11 +975,20 @@ impl World {
                 scene.camera = self.scene.camera;
                 scene.settings = self.scene.settings.clone();
                 scene.animation_time = self.scene.animation_time;
+                scene.textures = self.scene.textures.clone();
+                for node in &scene.nodes {
+                    for id in node.texture.iter().chain(&node.bump) {
+                        if scene.textures[crate::texture::slot(*id)?].is_none() {
+                            return Err("Geometry references a cleared or unknown texture".into());
+                        }
+                    }
+                }
                 self.scene = scene;
             }
             GraphicsCommand::Clear => {
                 *self.scene.settings = Default::default();
                 self.scene.animation_time = 0.0;
+                self.scene.textures.fill(None);
                 self.signal_routes.clear();
                 self.scene.visible = false;
                 self.scene.nodes.clear();
@@ -868,7 +1005,17 @@ impl World {
                 parameter,
                 control,
             } => {
+                if parameter.texture_parameter().is_some()
+                    && self.scene.control_value(id, parameter).is_none()
+                {
+                    return Err("Texture was cleared or does not exist".into());
+                }
                 let (min, max) = parameter.bounds();
+                if parameter.texture_parameter().is_some()
+                    && let Control::Value(value) = *control
+                {
+                    self.scene.apply_control(id, parameter, value)?;
+                }
                 match &*control {
                     Control::Signal(signal) => self
                         .signals
@@ -1058,26 +1205,26 @@ impl World {
         }
         for (id, parameter, control) in &mut self.controls {
             control.resolve_shared(snapshot, seconds);
-            if let Some(node) = self.scene.nodes.iter_mut().find(|node| node.id == *id) {
-                parameter.apply(node, control.value(position, seconds))?;
+            self.scene
+                .apply_control(*id, *parameter, control.value(position, seconds))?;
+        }
+        for (index, (_, id, parameter, _)) in self.signal_routes.iter().enumerate() {
+            if self.signal_routes[..index]
+                .iter()
+                .any(|entry| entry.1 == *id && entry.2 == *parameter)
+            {
+                continue;
             }
-            for (index, (_, id, parameter, _)) in self.signal_routes.iter().enumerate() {
-                if self.signal_routes[..index]
-                    .iter()
-                    .any(|entry| entry.1 == *id && entry.2 == *parameter)
-                {
-                    continue;
-                }
-                let delta: f64 = self
-                    .signal_routes
-                    .iter()
-                    .filter(|entry| entry.1 == *id && entry.2 == *parameter)
-                    .map(|entry| snapshot.values[entry.0].unwrap_or(0.0) * entry.3)
-                    .sum();
-                if let Some(node) = self.scene.nodes.iter_mut().find(|node| node.id == *id) {
-                    let (min, max) = parameter.bounds();
-                    parameter.apply(node, (parameter.value(node) + delta).clamp(min, max))?;
-                }
+            let delta: f64 = self
+                .signal_routes
+                .iter()
+                .filter(|entry| entry.1 == *id && entry.2 == *parameter)
+                .map(|entry| snapshot.values[entry.0].unwrap_or(0.0) * entry.3)
+                .sum();
+            if let Some(value) = self.scene.control_value(*id, *parameter) {
+                let (min, max) = parameter.bounds();
+                self.scene
+                    .apply_control(*id, *parameter, (value + delta).clamp(min, max))?;
             }
         }
         self.scene.sync_preview();
@@ -1101,6 +1248,145 @@ mod tests {
         let program = runtime.evaluate(source).unwrap();
         for command in program.graphics {
             world.apply_at(command, seconds / 2.0, seconds).unwrap();
+        }
+    }
+
+    #[test]
+    fn t19_shared_texture_handles_and_scene_edits_preserve_native_properties() {
+        let mut runtime = Runtime::new().unwrap();
+        let mut world = World::default();
+        apply_graphics(
+            &mut runtime,
+            &mut world,
+            "t=Texture('dots',{scale:4,radius:.2,strength:.5});a=Sphere().texture(t);b=Box().texture(t);\
+             join=Union(a,b).render();if(a.texture()!==t||b.texture()!==t)throw Error('Lost texture identity');",
+            0.0,
+        );
+        let uniform = world.scene.uniform(0.0, 1.0).unwrap();
+        assert_eq!(uniform.textures[0].settings, [2.0, 4.0, 0.2, 0.5]);
+        assert_eq!(uniform.nodes[0].specular[3], 1.0);
+        assert_eq!(uniform.nodes[1].specular[3], 1.0);
+        apply_graphics(
+            &mut runtime,
+            &mut world,
+            "Graphics.animate=false;t.scale=12;b.texture.radius=.4;join.a.texture.time=.5;camera.pos.z=6;join.render();",
+            0.5,
+        );
+        assert_eq!(world.scene.textures[0].unwrap().scale, 12.0);
+        assert_eq!(world.scene.textures[0].unwrap().radius, 0.4);
+        assert_eq!(world.scene.textures[0].unwrap().time, 0.5);
+        apply_graphics(
+            &mut runtime,
+            &mut world,
+            "join.texture('checkers',{scale:8});if(a.texture()!==join.texture()||b.texture()!==join.texture())throw Error('Lost subtree texture');",
+            0.5,
+        );
+        assert_eq!(world.scene.textures[1].unwrap().kind, 3);
+        assert_eq!(
+            world.scene.uniform(1.0, 1.0).unwrap().nodes[0].specular[3],
+            2.0
+        );
+    }
+
+    #[test]
+    fn t19_texture_sequences_signals_modulation_and_animation_keep_audio_independent() {
+        let mut runtime = Runtime::new().unwrap();
+        let mut world = World::default();
+        let program=runtime.evaluate("s=Synth().note(0);t=Texture('noise',{scale:4,strength:.4});b=Box().texture(t).render();\
+            t.scale.seq([3,6],1/4);t.time=gen(cycle(.5));g=gen(.2);g.connect(t.strength);b.position.x=1;g.connect(b.position.x);").unwrap();
+        let mut engine = crate::engine::Engine::new(8000).unwrap();
+        for command in program.audio {
+            engine.apply(command).unwrap();
+        }
+        for command in program.graphics {
+            world.apply_at(command, 0.0, 0.0).unwrap();
+        }
+        for (position, seconds, scale, time) in [(0.0, 0.0, 3.0, 0.0), (0.25, 0.5, 6.0, 1.0)] {
+            world.tick(position, seconds).unwrap();
+            let texture = world.scene.textures[0].unwrap();
+            assert_eq!(texture.scale, scale);
+            assert!((texture.time - time).abs() < 1e-6);
+            assert!((texture.strength - 0.6).abs() < 1e-6);
+            assert!((world.scene.nodes[0].position[0] - 1.2).abs() < 1e-6);
+        }
+        apply_graphics(&mut runtime, &mut world, "Graphics.animate=false;", 0.5);
+        world.tick(2.0, 4.0).unwrap();
+        assert!((world.scene.textures[0].unwrap().time - 1.0).abs() < 1e-6);
+        apply_graphics(&mut runtime, &mut world, "t.time=2;", 4.0);
+        assert_eq!(world.scene.textures[0].unwrap().time, 2.0);
+        assert!((0..128).any(|_| {
+            engine
+                .next_frame()
+                .iter()
+                .any(|sample| sample.abs() > 0.001)
+        }));
+    }
+
+    #[test]
+    fn t19_texture_limits_options_and_bump_strength_reject_invalid_inputs() {
+        for source in [
+            "Texture('unknown');",
+            "Texture('noise',{radius:.2});",
+            "Texture('dots',{radius:0});",
+            "Texture('noise',{scale:129});",
+            "Texture('noise',{time:Infinity});",
+            "Texture('noise',{strength:1.1});",
+            "Texture('noise').radius=.5;",
+            "Texture('dots').scale.seq([129],1/4);",
+            "Sphere().texture(Texture('dots'),{scale:2});",
+            "Sphere().bump(Texture('noise'),.051);",
+            "Texture('dots').custom=1;",
+            "for(let i=0;i<33;i++)Texture('dots');",
+        ] {
+            assert!(
+                Runtime::new().unwrap().evaluate(source).is_err(),
+                "{source}"
+            );
+        }
+        let mut runtime = Runtime::new().unwrap();
+        let mut world = World::default();
+        apply_graphics(
+            &mut runtime,
+            &mut world,
+            "t=Texture('truchet',{scale:15});Box().bump(t,-.05).render();",
+            0.0,
+        );
+        let uniform = world.scene.uniform(0.0, 1.0).unwrap();
+        assert_eq!(uniform.bumps[0][0], -0.05);
+        assert_eq!(uniform.nodes[0].fresnel[3], 1.0);
+        assert!(uniform.up[3] > 0.0 && uniform.up[3] < 1.0);
+        assert_eq!(uniform.forward[3], 192.0);
+        assert!(std::mem::size_of::<Uniform>() <= 16384);
+    }
+
+    #[test]
+    fn t19_clear_reclaims_textures_and_rejects_stale_handles_and_shapes() {
+        let mut runtime = Runtime::new().unwrap();
+        let mut world = World::default();
+        apply_graphics(
+            &mut runtime,
+            &mut world,
+            "t=Texture('noise');shape=Box().texture(t).bump(t,.025).render();",
+            0.0,
+        );
+        let program = runtime
+            .evaluate("Graphics.clear();u=Texture('dots');Sphere().texture(u).render();")
+            .unwrap();
+        assert!(program.audio.is_empty());
+        for command in program.graphics {
+            world.apply_at(command, 0.0, 0.0).unwrap();
+        }
+        assert_eq!(world.scene.textures[0].unwrap().kind, 2);
+        assert!(world.scene.textures[1..].iter().all(Option::is_none));
+        for source in ["t.time=1;", "shape.texture.time=1;", "shape.render();"] {
+            assert!(
+                runtime
+                    .evaluate(source)
+                    .err()
+                    .unwrap()
+                    .contains("texture was cleared"),
+                "{source}"
+            );
         }
     }
 
@@ -1648,6 +1934,9 @@ mod tests {
             children: vec![0, 0],
             material: crate::lighting::Material::default(),
             offset: 0.0,
+            texture: None,
+            bump: None,
+            bump_amount: 0.0,
         };
         assert!(Scene::from_nodes(0, vec![node.clone()]).is_err());
         node.children = vec![1, 2];

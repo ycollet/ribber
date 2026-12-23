@@ -16,5 +16,6 @@ mod sampler;
 pub mod scripting;
 pub mod sequencing;
 pub mod signals;
+pub mod texture;
 mod voices;
 pub mod worker;

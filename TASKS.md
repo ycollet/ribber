@@ -520,13 +520,18 @@ Texture-dependent scripts remain T19 work; remote samples remain T28 work.
 
 ### T19: Add procedural textures and bump mapping
 
-- [ ] Add `.texture()` and `Texture()` with inspectable mutable properties.
-- [ ] Implement truchet, dots, checkers, zigzag, stripes, cellular, and noise approximations.
-- [ ] Support scale, radius, strength, and animated time.
-- [ ] Add bounded bump mapping.
+- [x] Add `.texture()` and `Texture()` with inspectable mutable properties.
+- [x] Implement truchet, dots, checkers, zigzag, stripes, cellular, and noise approximations.
+- [x] Support scale, radius, strength, and animated time.
+- [x] Add bounded bump mapping.
 
 **Example:** `Sphere().texture('truchet').render()`.
 **Acceptance:** texture properties accept supported sequences/signals and change native output.
+Shared handles reuse native graphics controls and retire during graphics clear.
+Native patterns remain approximations; bump sampling uses bounded displacement and rendering budgets.
+**Verification:** CPU lifecycle tests, unchanged tutorial selections, native distance samples, and GPU pixel comparisons.
+The unchanged meld, introduction, and sequencing tutorials now validate completely.
+Arbitrary shader code, render quality ten, and instrument mapping remain unsupported.
 **Evidence:** [texture.js], [mapping.js], [sequencing.js], [tidal.js].
 **Dependencies:** T11, T17, T20.
 

@@ -12,6 +12,10 @@ struct Light {
     position: vec4<f32>,
     color: vec4<f32>,
 }
+struct Texture {
+    settings:vec4<f32>,
+    time:vec4<f32>,
+}
 struct Scene {
     eye: vec4<f32>,
     forward: vec4<f32>,
@@ -22,6 +26,8 @@ struct Scene {
     fog_color: vec4<f32>,
     lighting: vec4<f32>,
     lights: array<Light,8>,
+    textures:array<Texture,32>,
+    bumps:array<vec4<f32>,16>,
     nodes: array<Node,64>,
 }
 @group(0) @binding(0) var<uniform> scene: Scene;
@@ -104,7 +110,7 @@ fn domain_point(node:Node,point:vec3<f32>)->vec4<f32> {
     return vec4<f32>(mapped,correction);
 }
 
-fn primitive_distance(node:Node,point:vec3<f32>)->f32 {
+fn primitive_distance(node:Node,point:vec3<f32>,index:u32)->f32 {
     let mapped=domain_point(node,point);
     let local=(node.inverse*vec4<f32>(mapped.xyz,1.0)).xyz;
     var distance=length(local)-node.shape.x;
@@ -120,6 +126,9 @@ fn primitive_distance(node:Node,point:vec3<f32>)->f32 {
     }
     if kind==7u {distance=dot(local,node.shape.xyz)+node.extra.y;}
     if kind>=14u {distance=fractal_distance(local,node.shape.x,kind);}
+    if node.fresnel.w>0.0 {
+        distance+=scene.bumps[index/4u][index%4u]*bump_height(u32(node.fresnel.w)-1u,local);
+    }
     return distance*node.extra.x*mapped.w;
 }
 
@@ -155,7 +164,7 @@ fn graph_distance(point:vec3<f32>)->f32 {
         let kind=u32(node.shape.w);
         if kind==9u || kind==10u {continue;}
         if is_primitive(kind) {
-            stack[count]=primitive_distance(node,point);
+            stack[count]=primitive_distance(node,point,index);
             count+=1u;
         } else {
             let b=stack[count-1u];
@@ -181,7 +190,7 @@ fn surface(point:vec3<f32>)->Surface {
         let kind=u32(node.shape.w);
         if kind==9u || kind==10u {continue;}
         if is_primitive(kind) {
-            stack[count]=Surface(primitive_distance(node,point),node.color,node.extra.z,index);
+            stack[count]=Surface(primitive_distance(node,point,index),node.color,node.extra.z,index);
             count+=1u;
         } else {
             let b=stack[count-1u];
@@ -220,11 +229,11 @@ fn fragment(input:VertexOutput)->@location(0) vec4<f32> {
     let ray=normalize(scene.forward.xyz+input.uv.x*scene.right.xyz+input.uv.y*scene.up.xyz);
     var travel=0.0;
     var hit=false;
-    for(var step=0u;step<192u;step+=1u) {
+    for(var step=0u;step<256u;step+=1u) {
         if step>=u32(scene.forward.w){break;}
         let distance=distance_only(origin+ray*travel);
         if abs(distance)<0.001 {hit=true;break;}
-        travel+=abs(distance);
+        travel+=abs(distance)*scene.up.w;
         if travel>30.0 {break;}
     }
     if !hit {return vec4<f32>(background,1.0);}
@@ -236,7 +245,19 @@ fn fragment(input:VertexOutput)->@location(0) vec4<f32> {
         distance_only(point+vec3<f32>(0.0,0.0,epsilon))-distance_only(point-vec3<f32>(0.0,0.0,epsilon))
     );
     let normal=gradient/max(length(gradient),0.00001);
-    let material=surface(point);
+    var material=surface(point);
+    var texture_factor=1.0;
+    if material.node_index<64u {
+        let node=scene.nodes[material.node_index];
+        if node.specular.w>0.0 {
+            let texture=scene.textures[u32(node.specular.w)-1u];
+            let mapped=domain_point(node,point);
+            let local=(node.inverse*vec4<f32>(mapped.xyz,1.0)).xyz;
+            let pattern=texture_height(texture,local);
+            texture_factor=mix(1.0,0.2+0.8*pattern,texture.settings.w);
+            material.material=vec4<f32>(material.material.xyz*texture_factor,material.material.w);
+        }
+    }
     var ambient=vec3<f32>(0.18);
     var diffuse_coefficient=vec3<f32>(0.82);
     var specular_coefficient=vec3<f32>(0.35);
@@ -272,7 +293,7 @@ fn fragment(input:VertexOutput)->@location(0) vec4<f32> {
     if mode==2u {
         let rim=fresnel.x+fresnel.y*pow(max(1.0-max(dot(normal,-ray),0.0),0.00001),fresnel.z);
         lit+=specular_coefficient*rim;
-    } else if mode==1u {lit=normal*0.5+vec3<f32>(0.5);}
+    } else if mode==1u {lit=(normal*0.5+vec3<f32>(0.5))*texture_factor;}
     let fog=1.0-exp(-scene.settings.y*travel*travel);
     var fog_color=background;
     if scene.fog_color.w>0.5 {fog_color=scene.fog_color.xyz;}

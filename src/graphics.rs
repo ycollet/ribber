@@ -115,7 +115,7 @@ impl GraphicsResources {
     fn new(device: &wgpu::Device, format: wgpu::TextureFormat) -> Self {
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("Ribber ray marcher"),
-            source: wgpu::ShaderSource::Wgsl(include_str!("scene.wgsl").into()),
+            source: wgpu::ShaderSource::Wgsl(crate::geometry::SHADER.into()),
         });
         let bindings_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("Scene uniform layout"),
@@ -420,7 +420,7 @@ pub fn show(
                 size,
                 ui.ctx().pixels_per_point(),
                 scene.camera.quality,
-                scene.uses_fractal_budget(),
+                scene.uses_fractal_budget() || scene.uses_bump_budget(),
             ),
             ctx: ui.ctx().clone(),
             rendered_frames,
@@ -556,6 +556,7 @@ mod tests {
         for command in program.graphics {
             world.apply_at(command, 0.0, 0.0).unwrap();
         }
+        world.tick(0.0, 0.0).unwrap();
         world.scene
     }
 
@@ -568,7 +569,7 @@ mod tests {
     ) -> Vec<f32> {
         let source = format!(
             "{}\n{}",
-            include_str!("scene.wgsl"),
+            crate::geometry::SHADER,
             r#"
 @group(0) @binding(1) var<storage,read> sample_points:array<vec4<f32>>;
 @group(0) @binding(2) var<storage,read_write> sample_distances:array<f32>;
@@ -645,6 +646,154 @@ fn sample_distance(@builtin(global_invocation_id) id:vec3<u32>) {
             .iter()
             .map(|bytes| f32::from_le_bytes(*bytes))
             .collect()
+    }
+
+    #[test]
+    #[ignore = "requires a working native GPU"]
+    fn t19_native_gpu_textures_properties_and_bounded_bumps_change_pixels() {
+        pollster::block_on(async {
+            let (device, queue) = native_device().await;
+            let resources = GraphicsResources::new(&device, wgpu::TextureFormat::Rgba8Unorm);
+            let plain = test_scene("Sphere().render();");
+            let original = render_test_scene(&device, &queue, &resources, &plain);
+            let different = |a: &[u8], b: &[u8]| {
+                a.as_chunks::<4>()
+                    .0
+                    .iter()
+                    .zip(b.as_chunks::<4>().0)
+                    .any(|(a, b)| a[..3] != b[..3])
+            };
+            let mut images = Vec::new();
+            for name in [
+                "truchet", "dots", "checkers", "zigzag", "stripes", "cellular", "noise",
+            ] {
+                let mut scene =
+                    test_scene(&format!("Sphere().texture('{name}',{{scale:4}}).render();"));
+                let image = render_test_scene(&device, &queue, &resources, &scene);
+                assert!(
+                    different(&image, &original),
+                    "{name} must change surface colors"
+                );
+                assert!(!images.contains(&image), "{name} must have its own pattern");
+                images.push(image);
+                scene.textures[0].as_mut().unwrap().strength = 0.0;
+                assert!(
+                    render_test_scene(&device, &queue, &resources, &scene) == original,
+                    "{name} strength zero must bypass color"
+                );
+            }
+            let dots = test_scene("Sphere().texture('dots',{scale:4,radius:.2}).render();");
+            let original_dots = render_test_scene(&device, &queue, &resources, &dots);
+            for property in [
+                crate::texture::Parameter::Scale,
+                crate::texture::Parameter::Radius,
+                crate::texture::Parameter::Time,
+            ] {
+                let mut scene = dots.clone();
+                scene.textures[0]
+                    .as_mut()
+                    .unwrap()
+                    .set(
+                        property,
+                        match property {
+                            crate::texture::Parameter::Scale => 12.0,
+                            crate::texture::Parameter::Radius => 0.4,
+                            _ => 1.0,
+                        },
+                    )
+                    .unwrap();
+                assert!(
+                    different(
+                        &render_test_scene(&device, &queue, &resources, &scene),
+                        &original_dots
+                    ),
+                    "{property:?} must change dots"
+                );
+            }
+            for name in ["cellular", "noise"] {
+                let mut scene = test_scene(&format!(
+                    "Box().texture('{name}',{{scale:4,strength:.5}}).render();"
+                ));
+                let first = render_test_scene(&device, &queue, &resources, &scene);
+                scene.textures[0].as_mut().unwrap().time = 1.0;
+                assert!(
+                    different(
+                        &first,
+                        &render_test_scene(&device, &queue, &resources, &scene)
+                    ),
+                    "{name} time must animate"
+                );
+            }
+            let normal = test_scene("Sphere().material('normal').render();");
+            let normal_texture =
+                test_scene("Sphere().material('normal').texture('checkers').render();");
+            assert!(different(
+                &render_test_scene(&device, &queue, &resources, &normal),
+                &render_test_scene(&device, &queue, &resources, &normal_texture)
+            ));
+            let plain_box = test_scene("Box(.5).render();");
+            let box_image = render_test_scene(&device, &queue, &resources, &plain_box);
+            let mut bumped =
+                test_scene("t=Texture('noise',{scale:4,time:.25});Box(.5).bump(t,.05).render();");
+            let bump_image = render_test_scene(&device, &queue, &resources, &bumped);
+            assert!(
+                different(&box_image, &bump_image),
+                "Bumps must change shading or silhouettes"
+            );
+            let points = [
+                [0.5, 0.0, 0.0, 0.0],
+                [0.6, 0.0, 0.0, 0.0],
+                [0.0, 0.5, 0.0, 0.0],
+            ];
+            let plain_distance =
+                sample_graph_distances(&device, &queue, &resources, &plain_box, &points);
+            let bump_distance =
+                sample_graph_distances(&device, &queue, &resources, &bumped, &points);
+            for (plain, bump) in plain_distance.iter().zip(&bump_distance) {
+                assert!((plain - bump).abs() <= 0.02501);
+            }
+            assert!(
+                plain_distance != bump_distance,
+                "Bump mapping must change geometry distances"
+            );
+            bumped.textures[0].as_mut().unwrap().strength = 0.0;
+            assert!(
+                render_test_scene(&device, &queue, &resources, &bumped) == box_image,
+                "Zero strength must bypass bumps"
+            );
+            let mut runtime = crate::scripting::Runtime::new().unwrap();
+            let program = runtime
+                .evaluate(include_str!("../compatibility/gibber/examples/meld.js"))
+                .unwrap();
+            let mut world = crate::geometry::World::default();
+            for command in program.graphics {
+                world.apply_at(command, 0.0, 0.0).unwrap();
+            }
+            let mut previous: Option<Vec<u8>> = None;
+            for seconds in [0.0, 1.0] {
+                let (commands, has_onframe) = runtime
+                    .frame(seconds, seconds / 2.0, 120.0, 0.8, true)
+                    .unwrap();
+                let program = crate::scripting::Program::from_commands(
+                    commands,
+                    std::path::Path::new("."),
+                    has_onframe,
+                )
+                .unwrap();
+                for command in program.graphics {
+                    world.apply_at(command, seconds / 2.0, seconds).unwrap();
+                }
+                world.tick(seconds / 2.0, seconds).unwrap();
+                let image = render_test_scene(&device, &queue, &resources, &world.scene);
+                if let Some(previous) = previous {
+                    assert!(
+                        different(&image, &previous),
+                        "Unchanged meld frame callbacks must change native pixels"
+                    );
+                }
+                previous = Some(image);
+            }
+        });
     }
 
     #[test]
@@ -770,7 +919,7 @@ fn sample_distance(@builtin(global_invocation_id) id:vec3<u32>) {
 
     #[test]
     fn ray_marching_shader_is_valid_wgsl() {
-        for source in [include_str!("scene.wgsl"), include_str!("preview.wgsl")] {
+        for source in [crate::geometry::SHADER, include_str!("preview.wgsl")] {
             let module = naga::front::wgsl::parse_str(source).unwrap();
             naga::valid::Validator::new(
                 naga::valid::ValidationFlags::all(),
@@ -1224,7 +1373,7 @@ fn sample_distance(@builtin(global_invocation_id) id:vec3<u32>) {
             let (device, queue) = native_device().await;
             let source = format!(
                 "{}\n{}",
-                include_str!("scene.wgsl"),
+                crate::geometry::SHADER,
                 r#"
 struct Distances { values:array<vec2<f32>,64>, }
 @group(1) @binding(0) var<storage,read_write> distances:Distances;

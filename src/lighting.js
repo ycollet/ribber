@@ -53,6 +53,7 @@ function __ribberCommitLighting() {
     fog_color:__ribberSceneSettings.fog_color&&__ribberSceneSettings.fog_color.slice()}});
 }
 function __ribberResetLighting() {
+  __ribberResetTextures();
   const changed=__ribberSceneSettings.lights.length||__ribberSceneSettings.background!==null||
     __ribberSceneSettings.fog_color!==null||!__ribberSceneSettings.animate||
     __ribberSceneSettings.blur||__ribberSceneSettings.invert||__ribberCamera.fog!==.025||__ribberCamera.rotation!==0;
