@@ -911,6 +911,39 @@ mod tests {
     }
 
     #[test]
+    fn t20_live_graphics_sequences_keep_editing_in_split_and_overlay_modes() {
+        let ctx = egui::Context::default();
+        let mut app = app(&ctx);
+        app.source="s=Sphere().texture('dots').render();s.radius.seq([.5,1],1/4);s.texture.scale.seq([2,20],1/4);".into();
+        let mut runtime = crate::scripting::Runtime::new().unwrap();
+        for command in runtime.evaluate(&app.source).unwrap().graphics {
+            app.world.apply_at(command, 0.0, 0.0).unwrap();
+        }
+        for (overlay, position, seconds, radius, scale) in
+            [(false, 0.0, 0.0, 0.5, 2.0), (true, 0.25, 0.5, 1.0, 20.0)]
+        {
+            app.overlay_code = overlay;
+            app.world.tick(position, seconds).unwrap();
+            assert_eq!(app.world.scene.nodes[0].parameters[0], radius);
+            assert_eq!(app.world.scene.textures[0].unwrap().scale, scale);
+            draw(&ctx, &mut app, vec![], false);
+            let (output, _, _) = draw(&ctx, &mut app, vec![], false);
+            let (_, scene, _, code) = scene_and_code(&output, &app.source);
+            assert_eq!(scene.contains_rect(code), overlay);
+            let end = app.source.chars().count();
+            selection(&ctx, end, end);
+            let original = app.source.clone();
+            draw(
+                &ctx,
+                &mut app,
+                vec![egui::Event::Text(" // live".into())],
+                false,
+            );
+            assert_eq!(app.source, format!("{original} // live"));
+        }
+    }
+
+    #[test]
     fn checkbox_overlays_editable_code_and_preserves_typing_and_undo_when_switching() {
         let ctx = egui::Context::default();
         let mut app = app(&ctx);

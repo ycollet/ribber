@@ -481,7 +481,7 @@ function __ribberProperty(object, name, initial, min, max, send, musicalTime=fal
   const publicNumber=__ribberGuard(number,name);
   Object.defineProperty(__ribberTarget(object), name, {
     enumerable: true,
-    get: () => publicNumber,
+    get: () => {if(object.__check)object.__check();return publicNumber;},
     set: value => {
       const control = musicalTime
         ? __ribberTimeControl(value,min,max)
@@ -1876,7 +1876,7 @@ function __ribberShape(kind,parameters,children=[]) {
   if(children.length===2)shape.b=children[1];
   if(children.length===1)shape.child=children[0];
   shape.position={};
-  shape.stop=()=>{__ribberStopSequences({kind:"shape",id:node.id});return shape;};
+  shape.stop=()=>{__ribberStopShapeSequences(shape);return shape;};
   for(const [index,name] of ["x","y","z"].entries())property(shape.position,name,0,-10,10,n=>{node.position[index]=n;});
   property(shape,"rotation",0,-36000,36000,()=>{});
   __ribberInstallTextures(shape);
@@ -1902,7 +1902,8 @@ function Union2(...shapes) {
 }
 
 var __ribberCamera={position:[0,0,5],target:[0,0,0],fov:50,fog:0.025,quality:2,rotation:0,fractal:false};
-function __ribberCommitCamera(){__ribberCommands.push({op:"camera",camera:{...__ribberCamera,position:__ribberCamera.position.slice(),target:__ribberCamera.target.slice()}});}
+var __ribberKnownCameraPosition=[true,true,true];
+function __ribberCommitCamera(){__ribberCommands.push({op:"camera",snapshot:true,validate_pose:__ribberKnownCameraPosition.every(Boolean),camera:{...__ribberCamera,position:__ribberCamera.position.slice(),target:__ribberCamera.target.slice()}});}
 var Graphics={camera:{pos:{},lookAt(x=0,y=0,z=0){__ribberCamera.target=[x,y,z].map(n=>__ribberNumber(n,"camera target",-20,20));__ribberCommitCamera();}}};
 Graphics.clear=()=>{
   __ribberFlushScene();__ribberRetireSequences(target=>target.kind==="graphic");
@@ -1911,15 +1912,15 @@ Graphics.clear=()=>{
   __ribberResetLighting();
 };
 for(const [index,name] of ["x","y","z"].entries()){
-  Object.defineProperty(Graphics.camera.pos,name,{get:()=>__ribberCamera.position[index],set:value=>{
-    __ribberCamera.position[index]=__ribberNumber(value,"camera position",-20,20);__ribberCommitCamera();
-  }});
+  __ribberSceneProperty(Graphics.camera.pos,name,__ribberCamera.position[index],-20,20,"camera"+name,value=>{
+    __ribberCamera.position[index]=value;__ribberCommitCamera();
+  });
 }
-Object.defineProperty(Graphics.camera,"fov",{get:()=>__ribberCamera.fov,set:value=>{__ribberCamera.fov=__ribberNumber(value,"field of view",10,120);__ribberCommitCamera();}});
-Object.defineProperty(Graphics.camera,"rotation",{get:()=>__ribberCamera.rotation,set:value=>{
-  __ribberCamera.rotation=__ribberNumber(value,"camera rotation",-1000,1000);__ribberCommitCamera();
-}});
-Object.defineProperty(Graphics,"fog",{get:()=>__ribberCamera.fog,set:value=>{__ribberCamera.fog=__ribberNumber(value,"fog",0,1);__ribberCommitCamera();}});
+__ribberSceneProperty(Graphics.camera,"fov",50,10,120,"camerafov",value=>{__ribberCamera.fov=value;__ribberCommitCamera();});
+__ribberSceneProperty(Graphics.camera,"rotation",0,-1000,1000,"camerarotation",value=>{
+  __ribberCamera.rotation=value;__ribberCommitCamera();
+});
+__ribberSceneProperty(Graphics,"fog",.025,0,1,"fog",value=>{__ribberCamera.fog=value;__ribberCommitCamera();});
 Object.defineProperty(Graphics,"quality",{get:()=>(__ribberCamera.fractal?"fractal.":"")+["low","med","high"][__ribberCamera.quality-1],set:value=>{
   __ribberCamera.quality=__ribberQuality(value);__ribberCamera.fractal=typeof value==="string"&&value.startsWith("fractal.");__ribberCommitCamera();
 }});

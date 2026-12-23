@@ -332,7 +332,9 @@ Ribber allows 64 audio sequences and 64 graphics sequences.
 Stopped sequences retain capacity until cleared or disposed.
 For example, `synth.note[0].clear()` reclaims one entry.
 Delays cannot exceed 120 seconds; unsupported later arguments fail explicitly.
-`shape.stop()` stops its geometry sequences without affecting audio.
+`shape.stop()` stops its subtree's geometry and attached texture sequences without affecting audio.
+Shared textures stop for every consumer.
+For example, `fractal.stop()` also stops `fractal.texture.scale.seq([2,20,50,100],1/4)`.
 `Graphics.clear()` removes displayed geometry and graphics sequences, but preserves audio and `onframe`.
 For example, `Graphics.clear(); synth.note(0)` keeps the instrument available.
 Global clear and session reset cancel all sequence entries.
@@ -1232,7 +1234,31 @@ The default .99 affects scene objects while preserving the background.
 One also inverts the background.
 For example, `var inverse = Invert(); inverse.threshold = 1` inverts the whole image.
 `.amount` also names the inversion threshold.
-Effect properties accept direct values; sequencing them remains T20 work.
+Effect properties accept direct values, native sequences, signals, fades, and additive modulation.
+For example, `blur.amount.seq([0,.5],1/4)` sequences blur without re-rendering unchanged geometry.
+For example, `inverse.threshold = gen(.5+cycle(.1)*.25)` animates inversion depth.
+For example, `blur.amount.fade(0,1,ms(1000))` starts a one-second fade when the native world accepts it.
+Numbered sequences support stop, restart, and clear.
+For example, `blur.amount.seq([0,.5],1/4,1); blur.amount[1].stop()` preserves the restart handle.
+
+Camera position, yaw, field of view, and fog density support the same native controls.
+For example, `camera.pos.z.seq([5,7],1/4); camera.rotation = gen(cycle(.1))` animates the camera.
+For example, `camera.fov.seq([40,70],1/2); Graphics.fog.seq([.025,.2],1/4)` changes framing and fog.
+Position remains bounded to ±20; yaw remains bounded to ±1000 radians.
+Field of view ranges from ten through 120 degrees.
+Fog, blur, and inversion remain bounded to zero through one.
+These controls share the existing limits of 64 graphics sequences and 64 property controls.
+For example, `gen(.1).connect(blur.amount)` adds modulation after the current base control.
+Background and light colors remain direct scene settings, not sequenced scalar properties.
+
+Frame callbacks and scene snapshots preserve native-controlled geometry, textures, and scene values.
+For example, `onframe = t => s.rotate(t*30)` does not reset `s.texture.scale.seq([5,20],1/4)`.
+Edits to an owned property replace its base control; registered sequences can override them at their next events.
+For example, `blur.amount = .2` changes the base value without retiring its sequence.
+Repeated geometry edits still produce one final scene update per evaluation or frame.
+For example, `onframe = t => { s.translate(t); s.rotate(t*30); }` produces one scene snapshot.
+Split and overlay modes preserve editable code and native sequence progress.
+For example, toggle the code overlay while `s.radius.seq([.5,1],1/4)` runs.
 
 `Graphics.animate = false` freezes graphics sequences, signal controls, callbacks, and the implicit light.
 Audio keeps running, and direct scene edits still work.
@@ -1242,7 +1268,13 @@ For example, `Graphics.animate = true; shape.rotation[0].start()` restarts a sto
 `Graphics.clear()` removes geometry and resets lights, background, fog, effects, yaw, and animation.
 It retains camera position, field of view, quality, audio, and the installed `onframe` callback.
 For example, `Graphics.clear(); Sphere().render()` starts a fresh graphics scene.
+Camera snapshots preserve the native pose and lens when editing targets after clear.
+For example, `Graphics.clear(); camera.lookAt(0,0,-2)` keeps the last sequenced camera position.
 Clearing retires old effect handles; updating them fails explicitly.
+For example, `Graphics.clear(); blur.amount.seq([0,.5],1/4)` rejects the retired effect.
+Render quality accepts one through three or the documented quality names.
+For example, `s.render(3,false)` selects a static high-quality preview.
+Unsupported numeric values remain explicit errors: `s.render(10)` does not imply a different distance or quality.
 
 ## Headless validation and recording
 

@@ -111,6 +111,11 @@ impl SequenceTarget {
 
     pub fn validate(self) -> Result<(), &'static str> {
         match self {
+            Self::Graphic { id, property }
+                if property.scene_parameter() != (id == crate::lighting::CONTROL_ID) =>
+            {
+                Err("Scene controls require the reserved scene identifier")
+            }
             Self::Step { id, degree } if id >= MAX_SYNTHS || !(-128..=128).contains(&degree) => {
                 Err("Step target exceeds native instrument or degree limits")
             }

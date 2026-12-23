@@ -219,7 +219,7 @@ impl Default for Camera {
 }
 
 impl Camera {
-    pub fn validate(self) -> Result<(), String> {
+    pub(crate) fn validate_fields(self) -> Result<(), String> {
         for value in self.position.into_iter().chain(self.target) {
             bounded(value, -20.0, 20.0, "Camera coordinate")?;
         }
@@ -229,6 +229,10 @@ impl Camera {
         if !(1..=3).contains(&self.quality) {
             return Err("Graphics quality must be low, med, or high".into());
         }
+        Ok(())
+    }
+    pub fn validate(self) -> Result<(), String> {
+        self.validate_fields()?;
         let direction = Vec3::from_array(self.target) - Vec3::from_array(self.position);
         if direction.length_squared() < 1e-6
             || direction.normalize().cross(Vec3::Y).length_squared() < 1e-6
@@ -335,7 +339,22 @@ impl Scene {
         })
     }
     fn control_value(&self, id: u32, parameter: GraphicParameter) -> Option<f64> {
-        if let Some(property) = parameter.texture_parameter() {
+        if parameter.scene_parameter() {
+            if id != crate::lighting::CONTROL_ID {
+                return None;
+            }
+            Some(f64::from(match parameter {
+                GraphicParameter::Blur => self.settings.blur,
+                GraphicParameter::Invert => self.settings.invert,
+                GraphicParameter::Fog => self.camera.fog,
+                GraphicParameter::CameraX => self.camera.position[0],
+                GraphicParameter::CameraY => self.camera.position[1],
+                GraphicParameter::CameraZ => self.camera.position[2],
+                GraphicParameter::CameraRotation => self.camera.rotation,
+                GraphicParameter::CameraFov => self.camera.fov,
+                _ => unreachable!(),
+            }))
+        } else if let Some(property) = parameter.texture_parameter() {
             self.textures
                 .get(crate::texture::slot(id).ok()?)?
                 .map(|texture| texture.value(property))
@@ -352,7 +371,27 @@ impl Scene {
         parameter: GraphicParameter,
         value: f64,
     ) -> Result<(), String> {
-        if let Some(property) = parameter.texture_parameter() {
+        if parameter.scene_parameter() {
+            if id != crate::lighting::CONTROL_ID {
+                return Err("Invalid scene control identifier".into());
+            }
+            let (min, max) = parameter.bounds();
+            if !value.is_finite() || !(min..=max).contains(&value) {
+                return Err("Scene control exceeds its bounds".into());
+            }
+            let value = value as f32;
+            match parameter {
+                GraphicParameter::Blur => self.settings.blur = value,
+                GraphicParameter::Invert => self.settings.invert = value,
+                GraphicParameter::Fog => self.camera.fog = value,
+                GraphicParameter::CameraX => self.camera.position[0] = value,
+                GraphicParameter::CameraY => self.camera.position[1] = value,
+                GraphicParameter::CameraZ => self.camera.position[2] = value,
+                GraphicParameter::CameraRotation => self.camera.rotation = value,
+                GraphicParameter::CameraFov => self.camera.fov = value,
+                _ => unreachable!(),
+            }
+        } else if let Some(property) = parameter.texture_parameter() {
             let texture = self.textures[crate::texture::slot(id)?]
                 .as_mut()
                 .ok_or("Texture was cleared or does not exist")?;
@@ -622,9 +661,30 @@ pub enum GraphicParameter {
     TextureRadius,
     TextureStrength,
     TextureTime,
+    Blur,
+    Invert,
+    Fog,
+    CameraX,
+    CameraY,
+    CameraZ,
+    CameraRotation,
+    CameraFov,
 }
 
 impl GraphicParameter {
+    pub(crate) fn scene_parameter(self) -> bool {
+        matches!(
+            self,
+            Self::Blur
+                | Self::Invert
+                | Self::Fog
+                | Self::CameraX
+                | Self::CameraY
+                | Self::CameraZ
+                | Self::CameraRotation
+                | Self::CameraFov
+        )
+    }
     fn texture_parameter(self) -> Option<crate::texture::Parameter> {
         use crate::texture::Parameter;
         match self {
@@ -645,6 +705,10 @@ impl GraphicParameter {
             Self::DistanceX | Self::DistanceY | Self::DistanceZ => (0.05, 4.0),
             Self::Fold => (0.0, 16.0),
             Self::C => (0.0, 2.0),
+            Self::Blur | Self::Invert | Self::Fog => (0.0, 1.0),
+            Self::CameraX | Self::CameraY | Self::CameraZ => (-20.0, 20.0),
+            Self::CameraRotation => (-1000.0, 1000.0),
+            Self::CameraFov => (10.0, 120.0),
             Self::TextureScale
             | Self::TextureRadius
             | Self::TextureStrength
@@ -731,7 +795,15 @@ impl GraphicParameter {
             Self::TextureScale
             | Self::TextureRadius
             | Self::TextureStrength
-            | Self::TextureTime => 0.0,
+            | Self::TextureTime
+            | Self::Blur
+            | Self::Invert
+            | Self::Fog
+            | Self::CameraX
+            | Self::CameraY
+            | Self::CameraZ
+            | Self::CameraRotation
+            | Self::CameraFov => 0.0,
         })
     }
 }
@@ -782,6 +854,7 @@ pub enum GraphicsCommand {
     Clear,
     Quantize(f64),
     Camera(Camera),
+    CameraSnapshot(Camera),
     Control {
         id: u32,
         parameter: GraphicParameter,
@@ -809,6 +882,23 @@ pub struct World {
 }
 
 impl World {
+    fn controlled_values(&self) -> Vec<(u32, GraphicParameter, f64)> {
+        self.controls
+            .iter()
+            .filter_map(|(id, parameter, _)| {
+                self.scene
+                    .control_value(*id, *parameter)
+                    .map(|value| (*id, *parameter, value))
+            })
+            .collect()
+    }
+    fn restore_controls(&mut self, values: &[(u32, GraphicParameter, f64)]) -> Result<(), String> {
+        for (id, parameter, value) in values {
+            self.scene.apply_control(*id, *parameter, *value)?;
+        }
+        self.scene.sync_preview();
+        Ok(())
+    }
     pub fn apply(&mut self, command: GraphicsCommand, position: f64) -> Result<(), String> {
         self.apply_at(command, position, self.seconds)
     }
@@ -830,10 +920,12 @@ impl World {
             }
             GraphicsCommand::Settings(settings) => {
                 settings.validate()?;
+                let values = self.controlled_values();
                 if self.scene.settings.animate && !settings.animate {
                     self.scene.animation_time = seconds as f32;
                 }
                 *self.scene.settings = settings;
+                self.restore_controls(&values)?;
             }
             GraphicsCommand::Stop => {
                 for (_, _, clock, _) in &mut self.sequences {
@@ -972,6 +1064,7 @@ impl World {
             }
             GraphicsCommand::Quantize(grid) => self.quantize = grid,
             GraphicsCommand::Scene(mut scene) => {
+                let values = self.controlled_values();
                 scene.camera = self.scene.camera;
                 scene.settings = self.scene.settings.clone();
                 scene.animation_time = self.scene.animation_time;
@@ -984,10 +1077,13 @@ impl World {
                     }
                 }
                 self.scene = scene;
+                self.restore_controls(&values)?;
             }
             GraphicsCommand::Clear => {
                 *self.scene.settings = Default::default();
                 self.scene.animation_time = 0.0;
+                self.scene.camera.fog = 0.025;
+                self.scene.camera.rotation = 0.0;
                 self.scene.textures.fill(None);
                 self.signal_routes.clear();
                 self.scene.visible = false;
@@ -998,22 +1094,35 @@ impl World {
             }
             GraphicsCommand::Camera(camera) => {
                 camera.validate()?;
+                let values = self.controlled_values();
                 self.scene.camera = camera;
+                self.restore_controls(&values)?;
+            }
+            GraphicsCommand::CameraSnapshot(mut camera) => {
+                // Worker snapshots cannot describe native camera sequence progress.
+                camera.position = self.scene.camera.position;
+                camera.fov = self.scene.camera.fov;
+                camera.fog = self.scene.camera.fog;
+                camera.rotation = self.scene.camera.rotation;
+                self.apply_at(GraphicsCommand::Camera(camera), position, seconds)?;
             }
             GraphicsCommand::Control {
                 id,
                 parameter,
                 control,
             } => {
-                if parameter.texture_parameter().is_some()
+                SequenceTarget::Graphic {
+                    id,
+                    property: parameter,
+                }
+                .validate()?;
+                if (parameter.texture_parameter().is_some() || parameter.scene_parameter())
                     && self.scene.control_value(id, parameter).is_none()
                 {
                     return Err("Texture was cleared or does not exist".into());
                 }
                 let (min, max) = parameter.bounds();
-                if parameter.texture_parameter().is_some()
-                    && let Control::Value(value) = *control
-                {
+                if let Control::Value(value) = *control {
                     self.scene.apply_control(id, parameter, value)?;
                 }
                 match &*control {
@@ -1060,7 +1169,9 @@ impl World {
                     }
                     return Ok(());
                 }
-                let entry = (id, parameter, Automation::new(*control, position)?);
+                let mut automation = Automation::new(*control, position)?;
+                automation.start_at(seconds);
+                let entry = (id, parameter, automation);
                 if let Some(existing) = self
                     .controls
                     .iter_mut()
@@ -1249,6 +1360,243 @@ mod tests {
         for command in program.graphics {
             world.apply_at(command, seconds / 2.0, seconds).unwrap();
         }
+    }
+
+    #[test]
+    fn t20_scene_sequences_signals_and_edits_survive_snapshots_and_animation_freeze() {
+        let mut runtime = Runtime::new().unwrap();
+        let mut world = World::default();
+        apply_graphics(
+            &mut runtime,
+            &mut world,
+            "blur=Blur(0);inv=Invert(0);s=Sphere().texture('dots').render();\
+                 blur.amount.seq([.1,.6],1/4);inv.threshold=gen(.5+cycle(.5)*.25);\
+                 Graphics.fog.seq([.02,.2],1/4);camera.pos.z.seq([5,6],1/4);\
+                 camera.pos.x=gen(cycle(.5)*.5);camera.pos.y.seq([0,.25],1/4);\
+                 camera.rotation=gen(cycle(.5));camera.fov.seq([40,60],1/4);\
+                 gen(.1).connect(blur.amount);\
+                 s.radius.seq([.5,.8],1/4);s.texture.scale.seq([2,20],1/4);\
+                 onframe=t=>{s.rotate(t*30);s.color(.3,.7,1);camera.lookAt(0,0,-1);Background(Vec3(.2));};",
+            0.0,
+        );
+        world.tick(0.0, 0.0).unwrap();
+        world.tick(0.25, 0.5).unwrap();
+        let check = |world: &World| {
+            assert!((world.scene.settings.blur - 0.7).abs() < 1e-6);
+            assert_eq!(world.scene.settings.invert, 0.75);
+            assert_eq!(world.scene.camera.fog, 0.2);
+            assert_eq!(world.scene.camera.position[2], 6.0);
+            assert_eq!(world.scene.camera.position[0], 0.5);
+            assert_eq!(world.scene.camera.position[1], 0.25);
+            assert_eq!(world.scene.camera.rotation, 1.0);
+            assert_eq!(world.scene.camera.fov, 60.0);
+            assert_eq!(world.scene.nodes[0].parameters[0], 0.8);
+            assert_eq!(world.scene.textures[0].unwrap().scale, 20.0);
+        };
+        check(&world);
+        let (commands, has_onframe) = runtime.frame(0.5, 0.25, 120.0, 0.8, true).unwrap();
+        let program = crate::scripting::Program::from_commands(
+            commands,
+            std::path::Path::new("."),
+            has_onframe,
+        )
+        .unwrap();
+        assert_eq!(
+            program
+                .graphics
+                .iter()
+                .filter(|command| matches!(command, GraphicsCommand::Scene(_)))
+                .count(),
+            1
+        );
+        for command in program.graphics {
+            world.apply_at(command, 0.25, 0.5).unwrap();
+        }
+        check(&world);
+        apply_graphics(
+            &mut runtime,
+            &mut world,
+            "Graphics.animate=false;Background(Vec3(.2));camera.lookAt(0,0,-1);s.rotate(30);",
+            0.5,
+        );
+        check(&world);
+        world.tick(1.0, 2.0).unwrap();
+        check(&world);
+        apply_graphics(
+            &mut runtime,
+            &mut world,
+            "blur.amount=.3;s.radius=.7;camera.pos.z=7;camera.fov=70;s.texture.scale=12;",
+            2.0,
+        );
+        assert_eq!(world.scene.settings.blur, 0.3);
+        assert_eq!(world.scene.camera.position[2], 7.0);
+        assert_eq!(world.scene.camera.fov, 70.0);
+        assert_eq!(world.scene.nodes[0].parameters[0], 0.7);
+        assert_eq!(world.scene.textures[0].unwrap().scale, 12.0);
+    }
+
+    #[test]
+    fn t20_subtree_stop_stops_shared_textures_but_preserves_siblings_scene_and_audio() {
+        let mut runtime = Runtime::new().unwrap();
+        let mut world = World::default();
+        let program = runtime
+            .evaluate(
+                "syn=Synth().note(0);t=Texture('dots');a=Sphere().texture(t);b=Box().texture(t);\
+                 child=Union(a,b);other=Sphere().translate(2);root=Union(child,other).render();\
+                 a.radius.seq([.5,1],1/4);b.size.seq([.2,.4],1/4);t.scale.seq([2,20],1/4);\
+                 other.radius.seq([.7,.9],1/4);blur=Blur(0);blur.amount.seq([.1,.2],1/4);",
+            )
+            .unwrap();
+        let mut engine = crate::engine::Engine::new(8000).unwrap();
+        for command in program.audio {
+            engine.apply(command).unwrap();
+        }
+        for command in program.graphics {
+            world.apply_at(command, 0.0, 0.0).unwrap();
+        }
+        world.tick(0.0, 0.0).unwrap();
+        apply_graphics(&mut runtime, &mut world, "child.stop();", 0.0);
+        world.tick(0.25, 0.5).unwrap();
+        assert_eq!(
+            world
+                .scene
+                .nodes
+                .iter()
+                .find(|node| node.kind == GeometryKind::Sphere && node.position[0] == 0.0)
+                .unwrap()
+                .parameters[0],
+            0.5
+        );
+        assert_eq!(
+            world
+                .scene
+                .nodes
+                .iter()
+                .find(|node| node.kind == GeometryKind::Box)
+                .unwrap()
+                .parameters[0],
+            0.2
+        );
+        assert_eq!(world.scene.textures[0].unwrap().scale, 2.0);
+        assert_eq!(world.scene.settings.blur, 0.2);
+        assert!(
+            world
+                .scene
+                .nodes
+                .iter()
+                .any(|node| node.parameters[0] == 0.9)
+        );
+        let program = runtime.evaluate("Graphics.clear();").unwrap();
+        assert!(program.audio.is_empty());
+        for command in program.graphics {
+            world.apply_at(command, 0.25, 0.5).unwrap();
+        }
+        assert!(!world.scene.visible);
+        assert!(world.controls.is_empty() && world.sequences.is_empty());
+        assert_eq!(world.scene.camera.fog, 0.025);
+        assert_eq!(world.scene.camera.rotation, 0.0);
+        assert!(runtime.evaluate("blur.amount.seq([.2],1/4)").is_err());
+        assert!(runtime.evaluate("blur.amount").is_err());
+        assert!((0..128).any(|_| {
+            engine
+                .next_frame()
+                .iter()
+                .any(|sample| sample.abs() > 0.001)
+        }));
+    }
+
+    #[test]
+    fn t20_scene_controls_validate_bounds_slots_and_keep_numbered_sequence_lifecycle() {
+        assert!(
+            SequenceTarget::Graphic {
+                id: 1,
+                property: GraphicParameter::Blur
+            }
+            .validate()
+            .is_err()
+        );
+        assert!(
+            SequenceTarget::Graphic {
+                id: crate::lighting::CONTROL_ID,
+                property: GraphicParameter::Radius
+            }
+            .validate()
+            .is_err()
+        );
+        for source in [
+            "Blur().amount.seq([1.1],1/4)",
+            "Invert().threshold=gen(cycle(1))",
+            "camera.pos.x.seq([21],1/4)",
+            "camera.rotation=Infinity",
+            "camera.fov.seq([9],1/4)",
+            "Graphics.fog=-.1",
+        ] {
+            assert!(
+                Runtime::new().unwrap().evaluate(source).is_err(),
+                "{source}"
+            );
+        }
+        let mut runtime = Runtime::new().unwrap();
+        let mut world = World::default();
+        apply_graphics(
+            &mut runtime,
+            &mut world,
+            "blur=Blur();blur.amount.seq([.1,.2],1/4,1);",
+            0.0,
+        );
+        world.tick(0.0, 0.0).unwrap();
+        apply_graphics(&mut runtime, &mut world, "blur.amount[1].stop();", 0.0);
+        world.tick(0.25, 0.5).unwrap();
+        assert_eq!(world.scene.settings.blur, 0.1);
+        apply_graphics(&mut runtime, &mut world, "blur.amount[1].start();", 0.5);
+        world.tick(0.25, 0.5).unwrap();
+        assert_eq!(world.scene.settings.blur, 0.2);
+        apply_graphics(
+            &mut runtime,
+            &mut world,
+            "blur.amount[1].clear();blur.amount.fade(.2,.6,ms(1000));",
+            0.5,
+        );
+        world.tick(0.5, 1.0).unwrap();
+        assert!((world.scene.settings.blur - 0.4).abs() < 1e-6);
+        assert!(world.sequences.is_empty());
+    }
+
+    #[test]
+    fn t20_clear_and_target_edits_preserve_native_camera_pose_and_lens() {
+        let mut runtime = Runtime::new().unwrap();
+        let mut world = World::default();
+        apply_graphics(
+            &mut runtime,
+            &mut world,
+            "Sphere().render();camera.pos.z.seq([5,6],1/4);camera.fov.seq([40,60],1/4);\
+             camera.rotation=gen(cycle(.5));Graphics.fog.seq([.025,.2],1/4);Blur(.5);",
+            0.0,
+        );
+        world.tick(0.0, 0.0).unwrap();
+        world.tick(0.25, 0.5).unwrap();
+        apply_graphics(
+            &mut runtime,
+            &mut world,
+            "Graphics.clear();camera.lookAt(0,0,-2);",
+            0.5,
+        );
+        assert_eq!(world.scene.camera.position, [0.0, 0.0, 6.0]);
+        assert_eq!(world.scene.camera.fov, 60.0);
+        assert_eq!(world.scene.camera.target, [0.0, 0.0, -2.0]);
+        assert_eq!(world.scene.camera.fog, 0.025);
+        assert_eq!(world.scene.camera.rotation, 0.0);
+        apply_graphics(
+            &mut runtime,
+            &mut world,
+            "camera.lookAt(0,0,-3);Sphere().render();",
+            0.5,
+        );
+        assert_eq!(world.scene.camera.position, [0.0, 0.0, 6.0]);
+        assert_eq!(world.scene.camera.fov, 60.0);
+        apply_graphics(&mut runtime, &mut world, "camera.lookAt(0,0,5);", 0.5);
+        assert_eq!(world.scene.camera.target, [0.0, 0.0, 5.0]);
+        assert_eq!(world.scene.camera.position, [0.0, 0.0, 6.0]);
     }
 
     #[test]

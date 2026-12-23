@@ -30,6 +30,18 @@ function __ribberTexture(value,options) {
   if(!value||!value.__texture)throw new TypeError("Expected a texture preset or Texture handle");
   value.__check();return value;
 }
+function __ribberStopShapeSequences(shape) {
+  const ids=new Set();
+  const visit=geometry=>{
+    if(ids.has(geometry.__node.id))return;
+    ids.add(geometry.__node.id);
+    for(const texture of [geometry.__textureRef,geometry.__bumpRef])if(texture)ids.add(texture.__id);
+    geometry.__children.forEach(visit);
+  };
+  visit(shape);
+  for(const id of ids)if(__ribberSequences.some(entry=>entry.target.kind==="graphic"&&entry.target.id===id))
+    __ribberStopSequences({kind:"shape",id});
+}
 function __ribberInstallTextures(shape) {
   const current=()=>{
     const texture=shape.__textureRef;

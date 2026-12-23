@@ -537,14 +537,20 @@ Arbitrary shader code, render quality ten, and instrument mapping remain unsuppo
 
 ### T20: Extend graphics sequencing and lifecycle
 
-- [ ] Sequence new geometry, texture, and scene controls without stale scene copies.
+- [x] Sequence new geometry, texture, and scene controls without stale scene copies.
 - [x] Support graphics `.stop()` and `Graphics.clear()` independently from audio.
 - [x] Implement camera rotation and review numeric render-distance/quality arguments.
-- [ ] Preserve interactive editing, cached previews, and coalesced scene updates.
+- [x] Preserve interactive editing, cached previews, and coalesced scene updates.
 
 **Example:** `fractal.texture.scale.seq([2, 20, 50, 100], 1/4)`.
 **Acceptance:** animation and sequencing remain responsive in split and overlay modes.
 Clearing graphics must leave sound running.
+Native camera, fog, blur, and inversion controls share geometry and texture sequencing machinery.
+Scene snapshots preserve owned native values, including while graphics animation remains disabled.
+Subtree stop includes attached shared textures without stopping sibling or scene sequences.
+Postprocessing-only edits reuse cached geometry; repeated geometry edits remain coalesced.
+Numeric quality accepts one through three; unsupported values fail explicitly.
+**Verification:** native lifecycle tests, editable split/overlay tests, unchanged tutorial selections, and GPU cache/pixel comparisons.
 **Evidence:** [sequencing.js], [texture.js], [graphics.lighting.js], [meld.js].
 **Dependencies:** T03, T04, T17.
 

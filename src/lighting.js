@@ -1,5 +1,15 @@
 var __ribberSceneSettings;
 var __ribberSceneGeneration=0;
+function __ribberSceneProperty(object,name,initial,min,max,property,update) {
+  __ribberProperty(object,name,initial,min,max,control=>{
+    if(object.__check)object.__check();
+    __ribberCheckCommands(1);
+    const axis=["camerax","cameray","cameraz"].indexOf(property);
+    if(axis>=0)__ribberKnownCameraPosition[axis]=control.kind==="value"&&!__ribberSequences.some(entry=>entry.target.kind==="graphic"&&entry.target.id===4294967295&&entry.target.property===property);
+    if(control.kind==="value")update(control.value);
+    __ribberCommands.push({op:"graphicparam",id:4294967295,property,control});
+  },false,{kind:"graphic",id:4294967295,property});
+}
 function Vec3(x=0,y=x,z=x) {
   [x,y,z].forEach(value=>__ribberNumber(value,"Vec3 coordinate",-1000,1000));
   return {__vec3:true,x,y,z};
@@ -60,6 +70,7 @@ function __ribberResetLighting() {
   __ribberSceneGeneration++;
   __ribberSceneSettings=__ribberDefaultSceneSettings();
   __ribberCamera.fog=.025;__ribberCamera.rotation=0;
+  Graphics.fog.__setSnapshot(.025);Graphics.camera.rotation.__setSnapshot(0);
   if(changed){__ribberCommitCamera();__ribberCommitLighting();}
 }
 function __ribberQuality(value) {
@@ -96,18 +107,18 @@ function Background(color=Vec3(0)) {
 function Fog(amount=.025,color=Vec3(0)) {
   const density=__ribberNumber(amount,"fog density",0,1);
   const channels=__ribberChannels(color,"fog color");
-  __ribberCheckCommands(2);
-  __ribberCamera.fog=density;__ribberSceneSettings.fog_color=channels;
-  __ribberCommitCamera();__ribberCommitLighting();return Graphics;
+  __ribberCheckCommands(3);
+  __ribberSceneSettings.fog_color=channels;Graphics.fog=density;
+  __ribberCommitLighting();return Graphics;
 }
 function __ribberPostprocess(name,amount) {
   const generation=__ribberSceneGeneration;
   const check=()=>{if(generation!==__ribberSceneGeneration)throw new Error("This graphics effect was cleared");};
-  const set=value=>{check();__ribberSceneSettings[name.toLowerCase()]=__ribberNumber(value,name+" amount",0,1);__ribberCommitLighting();};
-  set(amount);
-  const effect={};
-  Object.defineProperty(effect,"amount",{enumerable:true,get:()=>{check();return __ribberSceneSettings[name.toLowerCase()];},set});
-  if(name==="Invert")Object.defineProperty(effect,"threshold",{enumerable:true,get:()=>effect.amount,set});
+  const effect={__check:check};
+  const property=name.toLowerCase();
+  __ribberSceneProperty(effect,"amount",__ribberSceneSettings[property],0,1,property,value=>{__ribberSceneSettings[property]=value;});
+  effect.amount=amount;
+  if(name==="Invert")Object.defineProperty(effect,"threshold",{enumerable:true,get:()=>effect.amount,set:value=>{effect.amount=value;}});
   return __ribberGuard(effect,name);
 }
 function Blur(amount=0){return __ribberPostprocess("Blur",amount);}

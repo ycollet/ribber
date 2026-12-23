@@ -1,6 +1,7 @@
 use serde::{Deserialize, Serialize};
 
 pub const MAX_LIGHTS: usize = 8;
+pub const CONTROL_ID: u32 = u32::MAX;
 
 fn channel(value: f32, maximum: f32) -> Result<(), String> {
     if value.is_finite() && (0.0..=maximum).contains(&value) {

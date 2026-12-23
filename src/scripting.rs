@@ -320,6 +320,10 @@ pub enum ScriptCommand {
     },
     Camera {
         camera: Camera,
+        #[serde(default)]
+        snapshot: bool,
+        #[serde(default)]
+        validate_pose: bool,
     },
     Log {
         message: String,
@@ -1491,6 +1495,7 @@ impl Program {
                     property,
                     control,
                 } => {
+                    SequenceTarget::Graphic { id, property }.validate()?;
                     let (min, max) = property.bounds();
                     program.graphics.push(GraphicsCommand::Control {
                         id,
@@ -1499,8 +1504,12 @@ impl Program {
                     });
                     None
                 }
-                ScriptCommand::Camera { camera } => {
-                    last_camera = Some(camera);
+                ScriptCommand::Camera {
+                    camera,
+                    snapshot,
+                    validate_pose,
+                } => {
+                    last_camera = Some((camera, snapshot, validate_pose));
                     None
                 }
                 ScriptCommand::Log { message, error } => {
@@ -1528,9 +1537,17 @@ impl Program {
                 program.audio.push(command);
             }
         }
-        if let Some(camera) = last_camera {
-            camera.validate()?;
-            program.graphics.push(GraphicsCommand::Camera(camera));
+        if let Some((camera, snapshot, validate_pose)) = last_camera {
+            if !snapshot || validate_pose {
+                camera.validate()?;
+            } else {
+                camera.validate_fields()?;
+            }
+            program.graphics.push(if snapshot {
+                GraphicsCommand::CameraSnapshot(camera)
+            } else {
+                GraphicsCommand::Camera(camera)
+            });
         }
         validate_routing(&program.audio)?;
         crate::sampler::validate_batch(&program.audio)?;

@@ -285,10 +285,12 @@ impl GraphicsResources {
             0,
             bytemuck::bytes_of(&[uniform.lighting[1], uniform.lighting[2], 0.0, 0.0]),
         );
-        let dirty = preview
-            .uniform
-            .as_ref()
-            .is_none_or(|previous| bytemuck::bytes_of(previous) != bytemuck::bytes_of(&uniform));
+        let dirty = preview.uniform.as_ref().is_none_or(|previous| {
+            let mut previous = *previous;
+            // Postprocessing changes reuse the rendered geometry.
+            previous.lighting[1..3].copy_from_slice(&uniform.lighting[1..3]);
+            bytemuck::bytes_of(&previous) != bytemuck::bytes_of(&uniform)
+        });
         let visibility_changed = preview
             .uniform
             .as_ref()
@@ -548,6 +550,10 @@ mod tests {
     }
 
     fn test_scene(source: &str) -> Scene {
+        test_world(source).scene
+    }
+
+    fn test_world(source: &str) -> crate::geometry::World {
         let program = crate::scripting::Runtime::new()
             .unwrap()
             .evaluate(source)
@@ -557,7 +563,7 @@ mod tests {
             world.apply_at(command, 0.0, 0.0).unwrap();
         }
         world.tick(0.0, 0.0).unwrap();
-        world.scene
+        world
     }
 
     fn sample_graph_distances(
@@ -970,6 +976,49 @@ fn sample_distance(@builtin(global_invocation_id) id:vec3<u32>) {
             resources.paint_preview(&mut pass);
         }
         read_pixels(device, queue, encoder, &texture)
+    }
+
+    #[test]
+    #[ignore = "requires a working native GPU"]
+    fn t20_native_scene_sequences_change_cached_pixels_without_redundant_renders() {
+        pollster::block_on(async {
+            let (device, queue) = native_device().await;
+            let mut resources = GraphicsResources::new(&device, wgpu::TextureFormat::Rgba8Unorm);
+            for control in [
+                "Blur(0).amount.seq([0,.8],1/4);",
+                "Invert(0).threshold.seq([0,1],1/4);",
+                "Graphics.fog.seq([.025,.4],1/4);",
+                "camera.rotation.seq([0,.5],1/4);",
+                "camera.pos.z.seq([5,7],1/4);",
+                "camera.fov.seq([40,70],1/4);",
+            ] {
+                let mut world = test_world(&format!(
+                    "Box(.5).translate(.6,0,0).texture('checkers').render();{control}"
+                ));
+                let first = render_test_preview(&device, &queue, &mut resources, &world.scene);
+                let first_rendered_at = resources.preview.as_ref().unwrap().rendered_at;
+                world.tick(0.25, 0.5).unwrap();
+                let second = render_test_preview(&device, &queue, &mut resources, &world.scene);
+                assert_ne!(first, second, "{control} must change native pixels");
+                if control.starts_with("Blur") || control.starts_with("Invert") {
+                    assert_eq!(
+                        resources.preview.as_ref().unwrap().rendered_at,
+                        first_rendered_at,
+                        "Postprocessing must reuse cached geometry"
+                    );
+                }
+                let rendered_at = resources.preview.as_ref().unwrap().rendered_at;
+                assert_eq!(
+                    second,
+                    render_test_preview(&device, &queue, &mut resources, &world.scene)
+                );
+                assert_eq!(
+                    resources.preview.as_ref().unwrap().rendered_at,
+                    rendered_at,
+                    "Unchanged scenes must reuse cached previews"
+                );
+            }
+        });
     }
 
     #[test]
