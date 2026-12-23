@@ -562,6 +562,61 @@ mod tests {
     }
 
     #[test]
+    fn t15_kits_steps_and_group_transformations_fit_the_small_audio_stack_at_capacity() {
+        let mut runtime = Runtime::new().unwrap();
+        runtime.set_sample_rate(8000).unwrap();
+        let mut batches = Vec::new();
+        let mut add = |source: &str| {
+            let program = runtime.evaluate(source).unwrap();
+            batches.push(Arc::new(CommandBatch::new(&program.audio).unwrap()));
+        };
+        add(
+            "var kits=[EDrums({voices:8,gain:.02}),EDrums({voices:8,gain:.02})];\
+            var synths=Array.from({length:4},()=>Synth[8]({gain:.02,decay:1}));var steps=[];",
+        );
+        add(
+            "kits.forEach(d=>steps.push(Steps({kd:'x...',sd:'.x..',ch:'xX..',oh:'..x.',cp:'.f..',cb:'...x'},d)));",
+        );
+        for index in 0..4 {
+            add(&format!(
+                "var score={{}};for(var n=0;n<13;n++)score[n]='f';steps.push(Steps(score,synths[{index}]));"
+            ));
+        }
+        for index in 0..6 {
+            add(&format!("steps[{index}].reverse.seq(1,1/4);"));
+        }
+        let (mut producer, mut consumer) = RingBuffer::new(16);
+        for batch in &batches {
+            producer.push(batch.clone()).unwrap();
+        }
+        let mut engine = Box::new(Engine::new(8000).unwrap());
+        std::thread::Builder::new()
+            .name("audio-t15-steps".into())
+            .stack_size(128 * 1024)
+            .spawn(move || {
+                let shared = Shared::default();
+                while consumer.slots() > 0 {
+                    consume(&mut consumer, &mut engine, &shared, &mut 0);
+                }
+                assert!(!shared.command_error.load(Ordering::Acquire));
+                let mut peak = 0.0_f32;
+                for _ in 0..2000 {
+                    for value in engine.next_frame() {
+                        assert!(value.is_finite());
+                        peak = peak.max(value.abs());
+                    }
+                }
+                assert!(peak > 1e-5);
+                assert!(!engine.take_signal_error());
+                engine.reset();
+                assert_eq!(engine.next_frame(), [0.0; 2]);
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+        assert!(batches.iter().all(|batch| Arc::strong_count(batch) == 1));
+    }
+    #[test]
     fn t14_maximum_voice_controls_and_sequences_fit_the_small_audio_stack() {
         let mut runtime = Runtime::new().unwrap();
         runtime.set_sample_rate(8000).unwrap();

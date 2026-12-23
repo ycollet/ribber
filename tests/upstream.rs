@@ -128,6 +128,11 @@ struct Case {
 #[derive(Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 enum Oracle {
+    StepPatterns {
+        lengths: Vec<usize>,
+        velocities: Vec<Vec<f64>>,
+        degrees: Option<Vec<i32>>,
+    },
     VoiceControls {
         pans: Vec<f64>,
         decay_seconds: Option<f64>,
@@ -379,6 +384,50 @@ fn world(program: Program) -> World {
 
 fn assert_oracle(case: &Case, oracle: &Oracle, mut runtime: Runtime, program: Program) {
     match oracle {
+        Oracle::StepPatterns {
+            lengths,
+            velocities,
+            degrees,
+        } => {
+            use ribber::engine::AudioCommand;
+            use ribber::sequencing::SequenceTarget;
+            let sequences: Vec<_> = program
+                .audio
+                .iter()
+                .filter_map(|command| match command {
+                    AudioCommand::Sequence {
+                        target, pattern, ..
+                    } if matches!(
+                        target,
+                        SequenceTarget::Step { .. } | SequenceTarget::Trigger { .. }
+                    ) =>
+                    {
+                        Some((target, pattern))
+                    }
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(sequences.len(), lengths.len());
+            assert_eq!(velocities.len(), lengths.len());
+            for ((_, pattern), (length, expected)) in
+                sequences.iter().zip(lengths.iter().zip(velocities))
+            {
+                assert_eq!(pattern.note_count, *length);
+                assert_eq!(pattern.velocities[..*length], expected[..]);
+                assert_eq!(pattern.durations[0], 1.0 / (*length as f64));
+            }
+            if let Some(expected) = degrees {
+                let actual: Vec<_> = sequences
+                    .iter()
+                    .map(|(target, _)| match target {
+                        SequenceTarget::Step { degree, .. } => *degree,
+                        _ => panic!("A note Step must retain its fixed pitch"),
+                    })
+                    .collect();
+                assert_eq!(actual, *expected);
+            }
+            assert_audio(&render(program, 16000));
+        }
         Oracle::VoiceControls {
             pans,
             decay_seconds,

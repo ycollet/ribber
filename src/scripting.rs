@@ -20,6 +20,10 @@ use crate::{
     signals::{self, RawSignal, Signal},
 };
 
+fn default_drum_kit_size() -> usize {
+    4
+}
+
 pub struct Program {
     pub audio: Vec<AudioCommand>,
     pub graphics: Vec<GraphicsCommand>,
@@ -261,6 +265,8 @@ pub enum ScriptCommand {
         drum: usize,
         pattern: String,
         duration: f64,
+        #[serde(default = "default_drum_kit_size")]
+        kit_size: usize,
     },
     Stop {
         id: usize,
@@ -1193,10 +1199,15 @@ impl Program {
                     id(slot, MAX_SYNTHS, "Synth")?;
                     let target = target.unwrap_or(SequenceTarget::Note { id: slot });
                     if !matches!(target,SequenceTarget::Note {id} | SequenceTarget::Trigger {id} |
-                        SequenceTarget::Tidal {id} | SequenceTarget::Notef {id} | SequenceTarget::Notec {id} if id==slot)
+                        SequenceTarget::Tidal {id} | SequenceTarget::Notef {id} | SequenceTarget::Notec {id} | SequenceTarget::Step{id,..} if id==slot)
                     {
                         return Err("Note sequence target does not match its instrument".into());
                     }
+                    target.validate()?;
+                    let velocity_target = matches!(
+                        target,
+                        SequenceTarget::Trigger { .. } | SequenceTarget::Step { .. }
+                    );
                     let kind = match target {
                         SequenceTarget::Notef { .. } => PitchKind::Frequency,
                         SequenceTarget::Notec { .. } => PitchKind::Continuous,
@@ -1222,12 +1233,8 @@ impl Program {
                                 &signals,
                                 &signal_indices,
                                 pattern.note_count,
-                                if matches!(target, SequenceTarget::Trigger { .. }) {
-                                    0.0
-                                } else {
-                                    minimum
-                                },
-                                if matches!(target, SequenceTarget::Trigger { .. }) {
+                                if velocity_target { 0.0 } else { minimum },
+                                if velocity_target {
                                     compatibility.trigger_limit()
                                 } else {
                                     maximum
@@ -1237,12 +1244,8 @@ impl Program {
                             pattern.signal_indices = indices;
                             pattern.random = random.compile(
                                 pattern.note_count,
-                                if matches!(target, SequenceTarget::Trigger { .. }) {
-                                    0.0
-                                } else {
-                                    minimum
-                                },
-                                if matches!(target, SequenceTarget::Trigger { .. }) {
+                                if velocity_target { 0.0 } else { minimum },
+                                if velocity_target {
                                     compatibility.trigger_limit()
                                 } else {
                                     maximum
@@ -1250,7 +1253,7 @@ impl Program {
                                 1,
                             )?;
                             binding = binding.validate()?;
-                            binding.limits = if matches!(target, SequenceTarget::Trigger { .. }) {
+                            binding.limits = if velocity_target {
                                 (0.0, compatibility.trigger_limit())
                             } else {
                                 (minimum, maximum)
@@ -1295,10 +1298,11 @@ impl Program {
                     drum,
                     pattern,
                     duration,
+                    kit_size,
                 } => {
                     id(slot, MAX_SYNTHS, "Synth")?;
-                    id(drum, 3, "Drum")?;
-                    let (values, durations) = patterns::drum_tidal(&pattern, duration, drum)?;
+                    let (values, durations) =
+                        patterns::drum_tidal_with_kit(&pattern, duration, drum, kit_size)?;
                     Some(AudioCommand::Sequence {
                         id: slot,
                         schedule: Schedule::default(),
@@ -1628,7 +1632,11 @@ impl Runtime {
             )
             .map_err(|error| format!("Cannot initialize random generators: {error}"))?;
         context
-            .eval(Source::from_bytes(include_str!("bootstrap.js")))
+            .eval(Source::from_bytes(concat!(
+                include_str!("bootstrap.js"),
+                "\n",
+                include_str!("drums.js")
+            )))
             .map_err(|error| format!("Cannot initialize JavaScript: {error}"))?;
         Ok(Self {
             context,
@@ -1729,6 +1737,37 @@ impl Runtime {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn t15_kit_aliases_masks_and_steps_validate_before_consuming_resources() {
+        let mut runtime = super::Runtime::new().unwrap();
+        runtime.evaluate("var d=EDrums(),s=Synth();if(d.kick!==d.kd||d.snare!==d[1]||d.hat!==d.ch||d.openHat!==d.oh)\
+            throw Error('unstable kit');d.play('kd');d.play(5);d.play('0');\
+            if(Hex(1).gates.length!==16||Hex('1').gates.length!==4||Hex('ffffffffffffffff').gates.length!==64)\
+            throw Error('mask width');var h=Hex('8');h.set('4');if(!h.gates[1]||h.gates[0])throw Error('mask set');").unwrap();
+        runtime.evaluate("var e=Euclid(1,4),shared=Steps({kd:e,cp:e},d);shared.reverse();\
+            if(e.gates[0]||!e.gates[3])throw Error('repeated shared transformation');shared.clear();").unwrap();
+        for source in [
+            "Hex(-1);",
+            "Hex(1.5);",
+            "Hex('zz');",
+            "Hex('f'.repeat(17));",
+            "Hex(1,0);",
+            "Steps({kd:'z'},d);",
+            "Steps({kd:'x'.repeat(65)},d);",
+            "Steps({missing:'x'},d);",
+            "Steps({kd:'x',0:'x'},d);",
+            "Steps({0:[0]},s);",
+            "Steps({},s);",
+            "Steps({0:'x'},Sphere());",
+            "d.play(6);",
+        ] {
+            assert!(runtime.evaluate(source).is_err(), "{source}");
+        }
+        runtime.evaluate("var count=__ribberSequences.length;try{Steps({kd:'x',cp:'z'},d);}catch(e){}\
+            if(__ribberSequences.length!==count)throw Error('partial steps');\
+            for(var i=0;i<8;i++)Synth();var slots=__ribberSynths.filter(v=>v!==null).length;\
+            try{EDrums();}catch(e){}if(__ribberSynths.filter(v=>v!==null).length!==slots)throw Error('partial kit');").unwrap();
+    }
     #[test]
     fn random_helpers_preserve_shapes_defaults_and_seeded_worker_state() {
         let mut runtime = Runtime::new().unwrap();
@@ -2444,18 +2483,23 @@ mod tests {
             .unwrap();
         runtime.evaluate("b.dispose();").unwrap();
         assert!(runtime.evaluate("fx.mix=.5;").is_err());
-        runtime.evaluate("var s=Synth();var effect=Reverb({input:s});var kit=Drums();var bus=Bus2({inputs:[effect,kit]});").unwrap();
-        let program = runtime
-            .evaluate("bus.fx.add(Delay(),Filter());kit.disconnect().connect(bus);bus.dispose();")
-            .unwrap();
-        assert!(
-            program
-                .audio
-                .iter()
-                .filter(|command| matches!(command, AudioCommand::EffectStop { .. }))
-                .count()
-                >= 3
-        );
+        for constructor in ["Drums", "EDrums"] {
+            let mut runtime = Runtime::new().unwrap();
+            runtime.evaluate(&format!("var s=Synth();var effect=Reverb({{input:s}});var kit={constructor}();var bus=Bus2({{inputs:[effect,kit]}});")).unwrap();
+            let program = runtime
+                .evaluate(
+                    "bus.fx.add(Delay(),Filter());kit.disconnect().connect(bus);bus.dispose();",
+                )
+                .unwrap();
+            assert!(
+                program
+                    .audio
+                    .iter()
+                    .filter(|command| matches!(command, AudioCommand::EffectStop { .. }))
+                    .count()
+                    >= 3
+            );
+        }
     }
     #[test]
     fn buses_reject_unknown_presets_invalid_inputs_and_cycles() {

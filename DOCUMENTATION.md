@@ -127,7 +127,7 @@ For example, `melody.pan = lfo(0.2, 0.8, 0)` moves the sound between channels.
 | Playing | `.note(degree)`, `.chord(degrees)`, `.note.seq(values, durations)`, `.chord.seq(chords, durations)`, `.note.tidal(text, duration)` |
 | Controls | Mutable/sequenced/modulated gain, pitch, envelopes, filters, loudness, FM depth/feedback, pulse width, detuning, and Pluck blend |
 | Discrete synth settings | Mutable `octave`, `waveform`, `antialias`, `useADSR`, `shape`, `filter`, `filterModel`, `filterMode`; instrument restrictions apply |
-| Drums | `Kick("deep")`, `Kick("long")`, `Kick("tight")`, `Snare("snappy")`, `Hat()`; `.trigger` and `.trigger.seq`; `Drums().tidal(text)` |
+| Drums | `Kick`, `Snare`, `Hat`, `Clap`, `Clave`, `Cowbell`, `Conga`; `.trigger`, `.trigger.seq`, `Drums`, `EDrums`, `Hex`, and `Steps` |
 | Samples | `Sampler("local.wav", options)`, with the same trigger interface |
 | Effects | `Delay`, `Reverb`, native `Freeverb`, `Filter`, `Distortion("earshred")`, `BitCrusher`; multiple sends, variadic `.fx.add(effect1, effect2)` |
 | Stereo buses | `Bus2(options)`, named presets, `gain`, `pan`, and effect collections |
@@ -763,11 +763,93 @@ For example, `bass.glide.seq([1, 100], 1/4)` alternates short and long pitch sli
 For example, `hat.decay = gen(.02 + cycle(beats(16) * 4) * .0125)` varies the hat's decay.
 See [musical time](#musical-time-and-conversions) for phase, units, and tempo-change behavior.
 
-`Drums()` combines kick, snare, and hat instruments.
-Its patterns recognize `kd`, `sd`, and `hh`/`ch`.
+`Drums()` combines kick, snare, closed hat, and open hat instruments.
+`EDrums()` adds clap and cowbell.
+Both kits synthesize sounds natively; they do not load upstream samples.
+For example, `var drums = EDrums()` creates six independent native instruments.
+Each kit consumes four or six of the sixteen instrument slots.
+For example, two electronic kits leave four slots for other instruments.
+The following aliases expose stable, read-only instrument handles.
+
+| Index | Code | Member | Kits |
+| --- | --- | --- | --- |
+| 0 | `kd` | `kick` | Both |
+| 1 | `sd`, `sn` | `snare` | Both |
+| 2 | `ch`, `hh` | `closedHat`, `hat` | Both |
+| 3 | `oh` | `openHat` | Both |
+| 4 | `cp` | `clap` | Electronic |
+| 5 | `cb` | `cowbell` | Electronic |
+
+For example, `drums.kick.decay = .1` changes only the kick's native decay.
+Use `play(nameOrIndex)` for individual hits.
+For example, `drums.play("cp")` plays the clap; `drums.play(0)` plays the kick.
+Default play strengths are `1` for kick/snare, `.2` for hats, and `.5` for clap/cowbell.
+Individual `.trigger(value)` calls retain the instrument's compatibility limits.
+For example, `drums.clap.trigger(.75)` overrides the default play strength.
+Standalone constructors also provide the new native sounds.
+For example, `Clave({gain:.1}).trigger.seq(.5, Euclid(3,8))` plays a clave rhythm.
+`Hat("short")`, `Hat("closed")`, and `Hat("open")` select bounded native envelope presets.
+For example, `Hat("open").trigger(1)` produces a longer hat tail.
+
 Brackets subdivide time; commas combine parallel patterns.
-For example, `drums.tidal('kd [kd, sd]')` plays kick and snare together on the second step.
+For example, `drums.tidal("kd [oh, cp]")` plays open hat and clap together on the second step.
 The kit's `.fx` collection applies shared effects to its instruments.
+For example, `drums.fx.add(Reverb("space"))` adds a shared reverb.
+Fractional trigger/property Tidal and advanced operators remain separate work.
+For example, `hat.trigger.tidal(".5 .25")` remains unsupported.
+
+#### Hexadecimal rhythms
+
+`Hex(mask, stepDuration=1/16, rotation=0)` expands hexadecimal bits from left to right.
+Each set bit triggers a hit; each zero advances time without consuming a note value.
+For example, `Kick().trigger.seq(1, Hex(0x8001))` plays the first and last slots of sixteen.
+Numeric masks require nonnegative safe integers and pad to at least sixteen bits.
+String masks contain one to sixteen hexadecimal digits, with four slots per digit.
+For example, `Hex("8")` has four slots, while `Hex(8)` has sixteen.
+Step duration uses whole notes, not total pattern duration.
+For example, `Hex("8", 1/8)` repeats every half note.
+Masks reuse native timing-pattern transformations and snapshots.
+For example, `var h=Hex("8"); Kick().trigger.seq(1,h); h.rotate.seq(1,1)` rotates the rhythm each whole note.
+`set` accepts another timing pattern, a numeric mask, or a hexadecimal string.
+For example, `h.set("4")` replaces the four-slot mask while preserving the consumer's event phase.
+Arithmetic transformations retain native timing-pattern semantics and bounds.
+For example, `h.scale(2)` doubles step durations.
+
+#### Steps
+
+`Steps(scores, target)` creates independent native sequences for a kit or pitched instrument.
+Each string initially spans one whole note, regardless of its length.
+For example, `var steps=Steps({kd:"xxxx", cp:"x..x.x.."}, drums)` combines quarter and eighth-note grids.
+Different lengths produce independent repeating rhythms.
+For example, `Steps({kd:"x.x...", oh:".x.x."}, drums)` combines six-step and five-step grids.
+String scores compile to numeric strengths and rests.
+`x` means strength `1`; `X` means an accent at `1.5`.
+Hexadecimal digits `1` through `f` mean strengths from `1/15` through `1`.
+Periods and zero digits produce rests.
+For example, `Steps({kd:"xX..", ch:"..69"}, drums)` combines accents and softer hats.
+Step strengths and their live transformations stay bounded from `0` to `16`.
+For example, `steps.kd.scale(.5)` halves its hit strengths.
+Numeric keys select fixed scale degrees on pitched instruments.
+For example, `Steps({0:"xX", 2:"xxx"}, PolySynth())` combines two accented note patterns.
+Numeric timing arrays, Euclid patterns, and Hex masks also work.
+For example, `Steps({kd:Hex("8"), cp:[1/4,1/8]}, drums)` uses explicit timing patterns.
+Track members expose stable live patterns; `seqs` exposes their sequence handles.
+For example, `steps.kd.rotate(1)` moves only the kick pattern.
+Whole-group transformations affect each distinct pattern once, including shared patterns.
+For example, `steps.reverse()` reverses every track.
+Transformations can run on the native clock without worker callbacks.
+For example, `steps.kd.rotate.seq(1,1); steps.reverse.seq(1,2)` schedules individual and group changes.
+Group schedules consume one transformation slot per distinct pattern.
+For example, a two-track reverse schedule normally consumes two of the sixty-four transformation slots.
+Stop/start preserves event phase and restart handles.
+For example, `steps.stop(); steps.start()` pauses and resumes its consumers.
+Parent instrument stop also stops its Step sequences.
+For example, `synth.stop()` stops Steps targeting that synth without disposing it.
+Clear releases Step sequences and their unused pattern schedules, not the target instrument.
+For example, `steps.clear()` leaves the drum kit available for new patterns.
+Steps share the sixty-four audio sequence slots and the sixty-four-command evaluation limit.
+For example, `steps.seqs.kd.clear()` clears one track when a larger group would exceed the command limit.
+Run the upstream Steps tutorial's sections independently; its repeated setup exceeds one command batch.
 
 `Theory.degree` accepts Roman numerals from `i` through `vii`, including uppercase forms and octave prefixes.
 Lowercase selects minor; uppercase selects major.
@@ -1003,6 +1085,9 @@ For example, `pad.spread(.25)` restores a centered quarter-width group after man
 | `Sine` | Continuous sine oscillator | `Sine({frequency: 220, gain: .1})` |
 | `FM`, `PolyFM` | Two sine oscillators with a decaying modulation index | `FM({cmRatio: 1.4, index: 3})` |
 | `Pluck` | Eight damped harmonics, not a physical string simulation | `Pluck({decay: .1}).note(0)` |
+| `Clap` | Three filtered noise bursts with a short tail | `Clap().trigger(1)` |
+| `Clave` | A short, damped high-frequency tone | `Clave().trigger(1)` |
+| `Cowbell` | Two damped, saturated metallic tones | `Cowbell().trigger(1)` |
 | `Conga`, `PolyConga` | Two decaying membrane modes with a short noise transient | `Conga().note(2)` |
 | `Monosynth`, `PolyMono` | Three averaged oscillators with independent detuning | `Monosynth({detune2:-.5,detune3:1}).note(0)` |
 

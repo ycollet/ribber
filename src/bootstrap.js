@@ -40,7 +40,7 @@ function __ribberGuard(object,name) {
   if(__ribberPublicTargets.has(object))return __ribberPublicTargets.get(object);
   const limits={note:1,notef:1,notec:1,chord:1,trigger:1,tidal:2,connect:object.__gen?1:2,disconnect:object.__gen?1:0,stop:0,dispose:0,
     bus:0,render:0,translate:3,scale:1,rotate:4,color:3,material:1,lookAt:3,clear:0,
-    pause:0,resume:0,start:1,btos:1,stob:1,mstos:1,btoms:1,toSamples:1,ms:1,samples:1,
+    pause:0,resume:0,start:1,play:1,btos:1,stob:1,mstos:1,btoms:1,toSamples:1,ms:1,samples:1,
     reverse:0,transpose:1,shuffle:0,spread:1};
   for(const key of Object.keys(object)) {
     const descriptor=Object.getOwnPropertyDescriptor(object,key);
@@ -234,7 +234,7 @@ function __ribberSchedule(number=0,delay=0,extra=[]) {
 }
 function __ribberMatchesSequence(target,other) {
   if(target.kind==="synth") return target.id===other.id &&
-    ["note","notef","notec","trigger","chord","tidal","param","voice"].includes(other.kind) && !other.effect;
+    ["note","notef","notec","trigger","chord","tidal","param","voice","step"].includes(other.kind) && !other.effect;
   if(target.kind==="effect") return other.kind==="param" && other.effect && target.id===other.id;
   if(target.kind==="shape") return other.kind==="graphic" && target.id===other.id;
   return JSON.stringify(target)===JSON.stringify(other);
@@ -294,7 +294,7 @@ function __ribberRegisterSequence(method,target,schedule,sourceValues,sourceTimi
   let alive=true,running=true;
   const check=()=>{if(!alive)throw new Error("This sequence was cleared or replaced");};
   let entry={
-    method:__ribberPublic(method),target:__ribberGuard(target,"Sequence target"),number:schedule.number,
+    method:__ribberPublic(method),target:__ribberGuard(target,"Sequence target"),number:schedule.number,__check:check,
     get isRunning(){return alive && running;},
     __retire(){alive=false;running=false;},
     __stop(){running=false;},
@@ -983,8 +983,10 @@ function __ribberPatternOperation(meta,kind,args) {
       return {kind,slot};
     }
     case "set": {
-      const values=__ribberArray(args[0],"set");
-      const snapshot={values,gates:meta.gates?values.map(()=>true):null,start:0,end:values.length-1};
+      let source=args[0];
+      if(meta.object.__hex && ["number","string"].includes(typeof source))source=Hex(source,meta.values[0]);
+      const values=__ribberArray(source,"set");
+      const snapshot={values,gates:meta.gates?source&&source.__euclid?source.gates.slice():values.map(()=>true):null,start:0,end:values.length-1};
       return {kind,data:meta.links.length?__ribberPatternData(meta,snapshot):null,__snapshot:snapshot};
     }
     case "shuffle":return {kind,seed:__ribberNextSeed()};
@@ -1033,6 +1035,46 @@ function __ribberPatternEdit(meta,operation) {
   }
   return next;
 }
+const __ribberPatternMethods={range:2,rotate:1,transpose:1,scale:1,invert:1,reverse:1,store:1,switch:1,reset:1,set:1,shuffle:0};
+function __ribberCommitPattern(meta,operation,next) {
+  if(meta.links.length) {
+    __ribberPatternActivate(meta);
+    const {__snapshot,...wire}=operation;
+    __ribberCommands.push({op:"patternoperation",id:meta.id,operation:wire,
+      audio:meta.links.some(link=>link.audio),graphics:meta.links.some(link=>link.graphics)});
+  }
+  if(operation.kind==="store")meta.stored[operation.slot]=next;
+  else {
+    meta.values.splice(0,meta.values.length,...next.values);
+    if(meta.gates)meta.gates.splice(0,meta.gates.length,...next.gates);
+    meta.start=next.start;meta.end=next.end;
+  }
+  return meta.object;
+}
+function __ribberPreparePatternSequence(meta,kind,args,timings,number,delay) {
+  if(!meta.links.length)throw new Error("Sequence a pattern before scheduling its transformations");
+  const schedule=__ribberSchedule(number,delay);
+  const input=__ribberArray(args,"transformation");
+  const operations=input.map(value=>{
+    const operation=__ribberPatternOperation(meta,kind,["set","range"].includes(kind)&&Array.isArray(value)?[value]:[value]);
+    const {__snapshot,...wire}=operation;
+    return wire;
+  });
+  const rhythm=__ribberRhythm(timings);
+  const target={kind:"pattern",id:meta.id,operation:kind,
+    get audio(){return meta.links.some(link=>link.audio);},get graphics(){return meta.links.some(link=>link.graphics);}};
+  return {meta,kind,schedule,input,operations,rhythm,target};
+}
+function __ribberCommitPatternSequence(plan) {
+  const {meta,kind,schedule,input,operations,rhythm,target}=plan;
+  __ribberPatternActivate(meta);
+  __ribberRegisterSequence(meta.object[kind],target,schedule);
+  __ribberCommands.push({op:"patternsequence",id:meta.id,kind,sequence:{
+    operations,durations:rhythm.durations,schedule,random:__ribberRandomRhythm(__ribberRandomPattern(input),rhythm)},
+    audio:target.audio,graphics:target.graphics});
+  if(kind==="store")for(const operation of operations)meta.nativeStored.add(operation.slot);
+  return meta.object;
+}
 function __ribberPattern(source) {
   if(source&&__ribberLivePatterns.has(source))return source;
   if(!Array.isArray(source) && !(source&&source.__euclid)) {
@@ -1048,45 +1090,15 @@ function __ribberPattern(source) {
   meta.stored[0]=__ribberPatternSnapshot(meta);
   __ribberLivePatterns.set(source,meta);
   Object.defineProperty(source,"values",{get:()=>meta.values,configurable:true});
-  const limits={range:2,rotate:1,transpose:1,scale:1,invert:1,reverse:1,store:1,switch:1,reset:1,set:1,shuffle:0};
-  for(const [kind,maximum] of Object.entries(limits)) {
+  for(const [kind,maximum] of Object.entries(__ribberPatternMethods)) {
     const method=__ribberArity((...args)=>{
       const operation=__ribberPatternOperation(meta,kind,args);
       const next=__ribberPatternEdit(meta,operation);
       __ribberPatternValidate(meta,next);
-      if(meta.links.length) {
-        __ribberPatternActivate(meta);
-        const {__snapshot,...wire}=operation;
-        __ribberCommands.push({op:"patternoperation",id:meta.id,operation:wire,
-          audio:meta.links.some(link=>link.audio),graphics:meta.links.some(link=>link.graphics)});
-      }
-      if(kind==="store")meta.stored[operation.slot]=next;
-      else {
-        meta.values.splice(0,meta.values.length,...next.values);
-        if(meta.gates)meta.gates.splice(0,meta.gates.length,...next.gates);
-        meta.start=next.start;meta.end=next.end;
-      }
-      return source;
+      return __ribberCommitPattern(meta,operation,next);
     },"Pattern."+kind,maximum);
     method.seq=__ribberArity((args,timings=1,sequenceId=0,startDelay=0)=>{
-      if(!meta.links.length)throw new Error("Sequence a pattern before scheduling its transformations");
-      const schedule=__ribberSchedule(sequenceId,startDelay);
-      const input=__ribberArray(args,"transformation");
-      const operations=input.map(value=>{
-        const operation=__ribberPatternOperation(meta,kind,["set","range"].includes(kind)&&Array.isArray(value)?[value]:[value]);
-        const {__snapshot,...wire}=operation;
-        return wire;
-      });
-      const rhythm=__ribberRhythm(timings);
-      const target={kind:"pattern",id:meta.id,operation:kind,
-        get audio(){return meta.links.some(link=>link.audio);},get graphics(){return meta.links.some(link=>link.graphics);}};
-      __ribberPatternActivate(meta);
-      __ribberRegisterSequence(method,target,schedule);
-      __ribberCommands.push({op:"patternsequence",id:meta.id,kind,sequence:{
-        operations,durations:rhythm.durations,schedule,random:__ribberRandomRhythm(__ribberRandomPattern(input),rhythm)},
-        audio:target.audio,graphics:target.graphics});
-      if(kind==="store")for(const operation of operations)meta.nativeStored.add(operation.slot);
-      return source;
+      return __ribberCommitPatternSequence(__ribberPreparePatternSequence(meta,kind,args,timings,sequenceId,startDelay));
     },"Pattern."+kind+".seq",4);
     method.seq.stop=__ribberArity(()=>{
       if(meta.id!==null)__ribberStopSequences({kind:"pattern",id:meta.id,operation:kind,
@@ -1144,7 +1156,10 @@ const __ribberFmPresets={
 const __ribberDrumPresets={
   kick:{deep:{decay:.12,release:.45},long:{decay:.3,release:.65},tight:{decay:.035,release:.075}},
   snare:{snappy:{decay:.125,release:.12,gain:.25}},
-  hat:{}
+  hat:{short:{decay:.01,release:.025},closed:{decay:.02,release:.025},open:{decay:.3,release:.2}},
+  clap:{tight:{decay:.035,release:.04}},
+  clave:{},
+  cowbell:{}
 };
 const __ribberPresetEffects={
   rhodes:[{kind:"delay",options:{time:ms(120),feedback:.25,mix:.18}}],
@@ -1206,7 +1221,7 @@ function __ribberSynth(preset={},options,convertTime=true,name="Synth",catalog=_
   if(options.sustainLevel!==undefined)config.sustain=options.sustainLevel;
   delete config.sustainLevel;
   const pitched=["synth","mono","sine","rhodes","fm","pluck","conga"].includes(config.instrument);
-  if(!["synth","mono","sine","rhodes","fm","pluck","conga","kick","snare","hat"].includes(config.instrument))throw new TypeError("Unsupported native instrument");
+  if(!["synth","mono","sine","rhodes","fm","pluck","conga","kick","snare","hat","clap","clave","cowbell"].includes(config.instrument))throw new TypeError("Unsupported native instrument");
   if(!pitched && ["frequency","octave","glide","waveform"].some(key=>Object.prototype.hasOwnProperty.call(options,key)))
     throw new TypeError("Native drums have fixed pitch and waveform");
   if(config.instrument==="rhodes" && options.waveform!==undefined)throw new TypeError("Rhodes has a fixed waveform; use Synth");
@@ -1520,12 +1535,6 @@ function PolySynth(preset={},options){return __ribberPoly(Synth,preset,options);
 function PolyFM(preset={},options){return __ribberPoly(FM,preset,options);}
 function PolyMono(preset={},options){return __ribberPoly(Monosynth,preset,options);}
 function PolyConga(options={}){return __ribberPoly(Conga,options);}
-function __ribberDrum(instrument,preset={},options) {
-  const name={kick:"Kick",snare:"Snare",hat:"Hat"}[instrument];
-  const synth=__ribberSynth(preset,options,false,name,__ribberDrumPresets[instrument],
-    {instrument,attack:.001,decay:.02,release:instrument==="kick"?.2:.08,gain:.2});
-  return __ribberTrigger(synth);
-}
 function __ribberTrigger(synth) {
   const compatibility=synth.__compatibility,limits=__ribberLimits(compatibility);
   function trigger(value=1) {
@@ -1557,44 +1566,6 @@ function __ribberTrigger(synth) {
   trigger.seq.stop=__ribberArity(()=>{synth.__check();__ribberStopSequences({kind:"trigger",id:synth.__id});return synth;},"trigger.seq.stop",0);
   __ribberTarget(synth).trigger=__ribberMethod(trigger,"trigger",1);
   return synth;
-}
-function Kick(preset={},options) { return __ribberDrum("kick",preset,options); }
-function Snare(preset={},options) { return __ribberDrum("snare",preset,options); }
-function Hat(options={}) { return __ribberDrum("hat",options); }
-function Drums(options={}) {
-  __ribberObject(options,"Drums");
-  const voices=[Kick(options),Snare(options),Hat(options)];
-  let drums={
-    __voices:voices,__alive:()=>voices.every(voice=>voice.__alive()),
-    __check:()=>voices.forEach(voice=>voice.__check()),
-    kick:voices[0],snare:voices[1],hat:voices[2],
-    tidal(pattern,duration=1) {
-      if (typeof pattern!=="string") throw new TypeError("Drums.tidal expects a pattern string");
-      voices.forEach((voice,drum)=>{
-        voice.__check();
-        __ribberRegisterSequence(voice.note.tidal,{kind:"tidal",id:voice.__id},{number:0,delay:0});
-        __ribberCommands.push({op:"drumtidal",id:voice.__id,drum,pattern,duration});
-      });
-      return drums;
-    },
-    stop(){voices.forEach(voice=>voice.stop());return drums;},
-    dispose(){voices.forEach(voice=>voice.dispose());return drums;},
-    connect(destination=Out,gain=1){
-      drums.__check();
-      if (drums.fx.length) drums.fx[drums.fx.length-1].connect(destination,gain);
-      else voices.forEach(voice=>voice.connect(destination,gain));
-      return drums;
-    },
-    disconnect(...extra){
-      drums.__check();if(extra.length)throw new TypeError("disconnect expects no arguments");
-      if(drums.fx.length)drums.fx[drums.fx.length-1].disconnect();
-      else voices.forEach(voice=>voice.disconnect());
-      return drums;
-    }
-  };
-  drums=__ribberGuard(drums,"Drums");
-  __ribberTarget(drums).fx=__ribberFx(voices,drums);
-  return drums;
 }
 function Sampler(path,options={}) {
   __ribberOptions(options,"Sampler",["gain","pan","attack","decay","sustain","sustainLevel","hold","release","voices",
@@ -1658,7 +1629,7 @@ function __ribberEffect(kind,options={},overrides) {
   if(!Array.isArray(sources) || sources.length>16)throw new TypeError("Bus inputs require at most 16 sources");
   for(const source of sources) {
     const registered=__ribberSources().includes(source) ||
-      source && Array.isArray(source.__voices) && source.__voices.length===3 &&
+      source && Array.isArray(source.__voices) && [4,6].includes(source.__voices.length) &&
       source.__voices.every(voice=>__ribberSynths.includes(voice));
     if(!registered || typeof source.connect!=="function" || typeof source.__alive!=="function" || !source.__alive())
       throw new TypeError("input expects a live instrument, kit, bus, or effect");

@@ -31,6 +31,10 @@ impl Schedule {
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(tag = "kind", rename_all = "lowercase", deny_unknown_fields)]
 pub enum SequenceTarget {
+    Step {
+        id: usize,
+        degree: i32,
+    },
     Voice {
         id: usize,
         voice: usize,
@@ -90,7 +94,7 @@ impl SequenceTarget {
         match self {
             Self::Synth { id } => matches!(target,
                 Self::Note { id: other } | Self::Notef { id: other } | Self::Notec { id: other } | Self::Trigger { id: other } |
-                Self::Chord { id: other } | Self::Tidal { id: other } |
+                Self::Chord { id: other } | Self::Tidal { id: other } | Self::Step{id:other,..} |
                 Self::Param { id: other, effect: false, .. } | Self::Voice{id:other,..} if id == other),
             Self::Effect { id } => matches!(target,
                 Self::Param { id: other, effect: true, .. } if id == other),
@@ -101,6 +105,9 @@ impl SequenceTarget {
 
     pub fn validate(self) -> Result<(), &'static str> {
         match self {
+            Self::Step { id, degree } if id >= MAX_SYNTHS || !(-128..=128).contains(&degree) => {
+                Err("Step target exceeds native instrument or degree limits")
+            }
             Self::Voice {
                 id,
                 voice,

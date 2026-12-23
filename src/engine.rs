@@ -113,6 +113,9 @@ pub enum Instrument {
     Kick,
     Snare,
     Hat,
+    Clap,
+    Clave,
+    Cowbell,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize)]
@@ -1140,20 +1143,19 @@ impl Voice {
             }
         } else {
             match config.instrument {
-                Instrument::Kick => {
-                    self.phase =
-                        (self.phase + (45.0 + 130.0 * (-self.age * 35.0).exp()) / rate) % 1.0;
-                    (self.phase * TAU).sin()
-                }
-                Instrument::Snare => {
-                    self.phase = (self.phase + 180.0 / rate) % 1.0;
-                    noise * 0.7 + (self.phase * TAU).sin() * 0.3
-                }
-                Instrument::Hat => {
-                    let high = noise - self.previous_noise;
-                    self.previous_noise = noise;
-                    high * 0.5
-                }
+                Instrument::Kick
+                | Instrument::Snare
+                | Instrument::Hat
+                | Instrument::Clap
+                | Instrument::Clave
+                | Instrument::Cowbell => crate::percussion::sample(
+                    config.instrument,
+                    self.age,
+                    rate,
+                    noise,
+                    &mut self.phase,
+                    &mut self.previous_noise,
+                ),
                 Instrument::Synth => {
                     let signal = oscillator(self.phase, step, config);
                     self.phase = (self.phase + step) % 1.0;
@@ -2041,6 +2043,7 @@ impl Engine {
                     | SequenceTarget::Notef { .. }
                     | SequenceTarget::Notec { .. }
                     | SequenceTarget::Tidal { .. }
+                    | SequenceTarget::Step { .. }
             ) | (SequenceBody::Chords(_), SequenceTarget::Chord { .. })
                 | (SequenceBody::Harmony(_), SequenceTarget::Harmony)
                 | (
@@ -2970,10 +2973,15 @@ impl Engine {
                         | SequenceTarget::Trigger { id }
                         | SequenceTarget::Notef { id }
                         | SequenceTarget::Notec { id }
-                        | SequenceTarget::Tidal { id }) = sequence.target
+                        | SequenceTarget::Tidal { id }
+                        | SequenceTarget::Step { id, .. }) = sequence.target
                         else {
                             unreachable!("validated note target")
                         };
+                        let velocity_target = matches!(
+                            sequence.target,
+                            SequenceTarget::Trigger { .. } | SequenceTarget::Step { .. }
+                        );
                         let (duration, gate) = self.patterns.duration(
                             notes.pattern.binding.timings,
                             &mut notes.random,
@@ -3023,7 +3031,7 @@ impl Engine {
                             let (degree, velocity) =
                                 if let Some(index) = notes.pattern.signal_indices[index] {
                                     let current = notes.current[usize::from(index)];
-                                    if matches!(sequence.target, SequenceTarget::Trigger { .. }) {
+                                    if velocity_target {
                                         (if current > 0.0 { Some(0.0) } else { None }, current)
                                     } else {
                                         (
@@ -3047,7 +3055,7 @@ impl Engine {
                                     .is_some()
                             {
                                 let value = generated[0];
-                                if matches!(sequence.target, SequenceTarget::Trigger { .. }) {
+                                if velocity_target {
                                     (if value > 0.0 { Some(0.0) } else { None }, value)
                                 } else {
                                     (
@@ -3062,29 +3070,33 @@ impl Engine {
                             } else {
                                 (degree, velocity)
                             };
-                            let (degree, velocity) = if let Some(entry) =
-                                entry.filter(|entry| entry.source.is_none())
-                            {
-                                let value = entry.values[0];
-                                if entry.count == 0 {
-                                    (None, velocity)
-                                } else if matches!(sequence.target, SequenceTarget::Trigger { .. })
-                                {
-                                    (if value > 0.0 { Some(0.0) } else { None }, value)
+                            let (degree, velocity) =
+                                if let Some(entry) = entry.filter(|entry| entry.source.is_none()) {
+                                    let value = entry.values[0];
+                                    if entry.count == 0 {
+                                        (None, velocity)
+                                    } else if velocity_target {
+                                        (if value > 0.0 { Some(0.0) } else { None }, value)
+                                    } else {
+                                        (
+                                            Some(if matches!(kind, PitchKind::Degree) {
+                                                (value + 0.5).floor()
+                                            } else {
+                                                value
+                                            }),
+                                            velocity,
+                                        )
+                                    }
                                 } else {
-                                    (
-                                        Some(if matches!(kind, PitchKind::Degree) {
-                                            (value + 0.5).floor()
-                                        } else {
-                                            value
-                                        }),
-                                        velocity,
-                                    )
-                                }
-                            } else {
-                                (degree, velocity)
-                            };
+                                    (degree, velocity)
+                                };
                             if let Some(degree) = degree {
+                                let degree =
+                                    if let SequenceTarget::Step { degree, .. } = sequence.target {
+                                        f64::from(degree)
+                                    } else {
+                                        degree
+                                    };
                                 let mut degrees = [0.0; MAX_VOICES];
                                 degrees[0] = degree;
                                 self.events[event_count] = Some(NoteEvent {
@@ -3324,6 +3336,171 @@ impl Engine {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn t15_steps_play_independent_note_lengths_and_accent_strengths() {
+        let mut engine = engine_with_rate(
+            "var synth=Synth[8]({decay:1});var steps=Steps({0:'xX',2:'xxx'},synth);",
+            8000,
+        );
+        let first = engine.tuning.frequency(engine.root, engine.scale, 0, 0);
+        let second = engine.tuning.frequency(engine.root, engine.scale, 2, 0);
+        let mut events = Vec::new();
+        for frame in 0..16001 {
+            engine.next_frame();
+            for voice in &engine.synths[0].voices {
+                if voice.active && (voice.age - 1.0 / 8000.0).abs() < 1e-10 {
+                    events.push((
+                        frame,
+                        if (voice.frequency - first).abs() < 1e-6 {
+                            0
+                        } else {
+                            assert!((voice.frequency - second).abs() < 1e-6);
+                            2
+                        },
+                        voice.velocity,
+                    ));
+                }
+            }
+        }
+        assert_eq!(
+            events,
+            vec![
+                (0, 0, 1.0),
+                (0, 2, 1.0),
+                (5334, 2, 1.0),
+                (8000, 0, 1.5),
+                (10667, 2, 1.0),
+                (16000, 0, 1.0),
+                (16000, 2, 1.0)
+            ]
+        );
+    }
+    #[test]
+    fn t15_steps_hexadecimal_strengths_rests_and_kit_play_reach_native_voices() {
+        let mut engine = engine_with_rate(
+            "var drums=EDrums();Steps({kd:'169f....'},drums);drums.play('cp');drums.play(5);",
+            8000,
+        );
+        let mut events = Vec::new();
+        for frame in 0..15999 {
+            engine.next_frame();
+            if frame == 0 {
+                assert!(engine.synths[4].voices[0].active && engine.synths[5].voices[0].active);
+                assert_eq!(engine.synths[4].voices[0].velocity, 0.5);
+                assert_eq!(engine.synths[5].voices[0].velocity, 0.5);
+            }
+            let voice = engine.synths[0].voices[0];
+            if voice.active && (voice.age - 1.0 / 8000.0).abs() < 1e-10 {
+                events.push((frame, voice.velocity));
+            }
+        }
+        assert_eq!(
+            events,
+            vec![
+                (0, 1.0 / 15.0),
+                (2000, 6.0 / 15.0),
+                (4000, 9.0 / 15.0),
+                (6000, 1.0)
+            ]
+        );
+        assert_eq!(engine.synths[4].voices[0].velocity, 0.5);
+        assert_eq!(engine.synths[5].voices[0].velocity, 0.5);
+    }
+    #[test]
+    fn t15_hex_masks_and_live_rotation_change_native_hit_boundaries() {
+        let mut runtime = crate::scripting::Runtime::new().unwrap();
+        runtime.set_sample_rate(8000).unwrap();
+        let mut engine = Engine::new(8000).unwrap();
+        t14_update(
+            &mut engine,
+            &mut runtime,
+            "var h=Hex('8',1/8);var k=Kick();k.trigger.seq(1,h);h.rotate(1);",
+        );
+        let mut hits = Vec::new();
+        for frame in 0..8001 {
+            engine.next_frame();
+            let voice = engine.synths[0].voices[0];
+            if voice.active && (voice.age - 1.0 / 8000.0).abs() < 1e-10 {
+                hits.push(frame);
+            }
+        }
+        assert_eq!(hits, vec![2000]);
+        t14_update(&mut engine, &mut runtime, "h.reverse.seq(1,1/2);");
+        let mut hits = Vec::new();
+        for frame in 8001..12001 {
+            engine.next_frame();
+            let voice = engine.synths[0].voices[0];
+            if voice.active && (voice.age - 1.0 / 8000.0).abs() < 1e-10 {
+                hits.push(frame);
+            }
+        }
+        assert_eq!(hits, vec![12000]);
+        assert!(!engine.take_signal_error());
+    }
+    #[test]
+    fn t15_step_transformations_are_live_and_parent_stop_retires_only_owned_sequences() {
+        let mut runtime = crate::scripting::Runtime::new().unwrap();
+        runtime.set_sample_rate(8000).unwrap();
+        let mut engine = Engine::new(8000).unwrap();
+        t14_update(
+            &mut engine,
+            &mut runtime,
+            "var synth=Synth[4]({decay:1});var steps=Steps({0:'x...',2:'.x..'},synth);\
+            steps.reverse.seq(1,1);steps[0].rotate.seq(1,1/2);",
+        );
+        engine.next_frame();
+        assert_eq!(engine.synths[0].next_voice, 1);
+        assert_eq!(engine.synths[0].voices[0].velocity, 1.0);
+        t14_update(
+            &mut engine,
+            &mut runtime,
+            "synth.stop();if(steps.seqs[0].isRunning||steps.seqs[2].isRunning)throw Error('not stopped');\
+            steps.start();steps.stop();steps.reverse[0].stop();steps.reverse[0].start();steps.clear();",
+        );
+        assert_eq!(engine.sequence_count, 0);
+        assert!(runtime.evaluate("steps.start();").is_err());
+    }
+    #[test]
+    fn t15_native_percussion_models_and_hat_lengths_are_distinct_and_bounded() {
+        let mut signals = Vec::new();
+        for source in [
+            "Kick()",
+            "Snare()",
+            "Hat('closed')",
+            "Hat('open')",
+            "Clap()",
+            "Clave()",
+            "Cowbell()",
+            "Conga()",
+        ] {
+            let mut engine = engine_with_rate(&format!("{source}.trigger(1);"), 8000);
+            let samples: Vec<_> = (0..4000).map(|_| engine.next_sample()).collect();
+            assert!(
+                samples
+                    .iter()
+                    .all(|sample| sample.is_finite() && sample.abs() <= 1.0)
+            );
+            assert!(samples.iter().any(|sample| sample.abs() > 1e-4), "{source}");
+            signals.push(samples);
+        }
+        for left in 0..signals.len() {
+            for right in left + 1..signals.len() {
+                assert!(
+                    signals[left]
+                        .iter()
+                        .zip(&signals[right])
+                        .any(|(a, b)| (a - b).abs() > 1e-4)
+                );
+            }
+        }
+        let tail = |samples: &Vec<f32>| {
+            samples[1600..]
+                .iter()
+                .map(|sample| sample.abs())
+                .sum::<f32>()
+        };
+        assert!(tail(&signals[3]) > tail(&signals[2]) + 0.1);
+    }
     fn t14_update(engine: &mut Engine, runtime: &mut crate::scripting::Runtime, source: &str) {
         for command in runtime.evaluate(source).unwrap().audio {
             engine.apply(command).unwrap();

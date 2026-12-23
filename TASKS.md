@@ -436,14 +436,21 @@ The unchanged polyphony tutorial selections now cover voice controls, spread res
 
 ### T15: Complete drum kits, hexadecimal rhythms, and Steps
 
-- [ ] Add open/closed hats, clap, clave, conga, and the used drum presets.
-- [ ] Add `EDrums`, `.play(nameOrIndex)`, and addressable kit instruments.
-- [ ] Implement `Hex` rhythm masks and live transformations.
-- [ ] Add `Steps` for independent drum/note patterns with accents and hexadecimal strengths.
-- [ ] Support individual and whole-Steps transformations.
+- [x] Add open/closed hats, clap, clave, conga, and the used drum presets.
+- [x] Add `EDrums`, `.play(nameOrIndex)`, and addressable kit instruments.
+- [x] Implement `Hex` rhythm masks and live transformations.
+- [x] Add `Steps` for independent drum/note patterns with accents and hexadecimal strengths.
+- [x] Support individual and whole-Steps transformations.
 
 **Example:** `Steps({kd:'xX..', ch:'..xX'}, drums)`.
-Existing kick/snare/hat kits and parallel named patterns are partial foundations.
+Native kits expose four or six instruments and share their existing effect chains.
+Step strings capture independent hit strengths, including accents at 1.5 and hexadecimal fractions.
+Native fixed-note targets preserve each track's pitch and velocity without worker callbacks.
+Individual and group transformations reuse live pattern commands and snapshots.
+Shared patterns transform once per group operation.
+The unchanged polyphony tutorial now validates.
+Steps tutorial sections validate independently; the whole file exceeds sixty-four commands.
+Fractional trigger Tidal remains T21 work and blocks the whole intro example.
 **Acceptance:** different pattern lengths produce the expected polyrhythms and accent strengths.
 **Evidence:** [steps.js], [intro.js], [newintro.js], [tidal.js], [hydra.js].
 **Dependencies:** T03, T06-T08, T13.
@@ -524,7 +531,7 @@ Clearing graphics must leave sound running.
 
 - [ ] Add `/` slowing, embedded Euclidean rhythms, random `|` branches, and `?` probability.
 - [ ] Support repetition counts used by examples, including `24`.
-- [ ] Add fractional property/trigger patterns and missing drum tokens such as `oh`.
+- [ ] Add fractional property/trigger patterns; T15 supplies the missing drum tokens.
 - [ ] Preserve nested alternation, subdivision, repetition, rests, and parallel drum branches.
 - [ ] Report out-of-range controls explicitly, including the tutorial's cutoff value `1.5`.
 

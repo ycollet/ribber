@@ -12,7 +12,7 @@ enum Node {
 struct Parser {
     tokens: Vec<String>,
     position: usize,
-    drum: Option<usize>,
+    drum: Option<(usize, usize)>,
     degree_limit: i32,
 }
 
@@ -50,13 +50,19 @@ impl Parser {
                 "~" => Node::Note(None),
                 "*" => return Err("Tidal repetition must follow a note or group".into()),
                 note => {
-                    if let Some(drum) = self.drum {
+                    if let Some((drum, count)) = self.drum {
                         let instrument = match note {
                             "kd" => 0,
-                            "sd" => 1,
+                            "sd" | "sn" => 1,
                             "hh" | "ch" => 2,
+                            "oh" => 3,
+                            "cp" => 4,
+                            "cb" => 5,
                             _ => return Err(format!("Unsupported drum token: {note}")),
                         };
+                        if instrument >= count {
+                            return Err(format!("Drum token is unavailable in this kit: {note}"));
+                        }
                         Node::Note(if instrument == drum { Some(0) } else { None })
                     } else {
                         let degree = note
@@ -225,16 +231,24 @@ pub fn drum_tidal(
     cycle_duration: f64,
     drum: usize,
 ) -> Result<(Vec<Option<i32>>, Vec<f64>), String> {
-    if drum >= 3 {
-        return Err("Drums supports kick, snare, and hat tracks".into());
+    drum_tidal_with_kit(source, cycle_duration, drum, 4)
+}
+pub(crate) fn drum_tidal_with_kit(
+    source: &str,
+    cycle_duration: f64,
+    drum: usize,
+    count: usize,
+) -> Result<(Vec<Option<i32>>, Vec<f64>), String> {
+    if ![4, 6].contains(&count) || drum >= count {
+        return Err("Drum track is outside its kit".into());
     }
-    parse(source, cycle_duration, Some(drum), 28)
+    parse(source, cycle_duration, Some((drum, count)), 28)
 }
 
 fn parse(
     source: &str,
     cycle_duration: f64,
-    drum: Option<usize>,
+    drum: Option<(usize, usize)>,
     degree_limit: i32,
 ) -> Result<(Vec<Option<i32>>, Vec<f64>), String> {
     if source.len() > 2048
@@ -278,6 +292,26 @@ fn parse(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn t15_open_hats_and_electronic_tracks_share_parallel_tidal_boundaries() {
+        let source = "[kd,oh] [sd,cp,cb]";
+        let (kick, timing) = drum_tidal_with_kit(source, 1.0, 0, 6).unwrap();
+        assert_eq!(kick, [Some(0), None]);
+        for index in [1, 3, 4, 5] {
+            let (notes, durations) = drum_tidal_with_kit(source, 1.0, index, 6).unwrap();
+            assert_eq!(durations, timing);
+            assert_eq!(
+                notes,
+                if index == 3 {
+                    vec![Some(0), None]
+                } else {
+                    vec![None, Some(0)]
+                }
+            );
+        }
+        assert!(drum_tidal("[kd,cp]", 1.0, 0).is_err());
+        assert_eq!(drum_tidal("ch oh", 1.0, 3).unwrap().0, [None, Some(0)]);
+    }
 
     #[test]
     fn subdivisions_repetitions_rests_and_alternation_preserve_cycle_duration() {

@@ -9,6 +9,7 @@ pub mod highlighting;
 pub mod live_patterns;
 pub mod music;
 pub mod patterns;
+mod percussion;
 pub mod random;
 pub mod scripting;
 pub mod sequencing;
