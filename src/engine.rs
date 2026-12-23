@@ -399,6 +399,10 @@ impl Automation {
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
 pub enum Parameter {
+    Rate,
+    Start,
+    End,
+    Loops,
     Gain,
     Pan,
     Frequency,
@@ -443,6 +447,8 @@ pub enum Parameter {
 impl Parameter {
     pub fn bounds(self) -> (f64, f64) {
         match self {
+            Self::Rate => (-16.0, 16.0),
+            Self::Start | Self::End | Self::Loops => (0.0, 1.0),
             Self::Gain | Self::Mix | Self::CutoffV | Self::QV | Self::Sustain => (0.0, 1.0),
             Self::Hold => (0.0, 10.0),
             Self::GainV => (0.0, 2.0),
@@ -559,6 +565,10 @@ impl Parameter {
                 Self::Sustain => 14,
                 Self::Hold => 15,
                 Self::Pulsewidth => 16,
+                Self::Rate => 27,
+                Self::Start => 28,
+                Self::End => 29,
+                Self::Loops => 30,
                 Self::Detune2 => 17,
                 Self::Detune3 => 18,
                 Self::Index => 19,
@@ -995,7 +1005,7 @@ struct Voice {
     release_age: f64,
     active: bool,
     releasing: bool,
-    sample_position: f64,
+    sample_cursor: crate::sampler::Cursor,
     noise: u32,
     previous_noise: f64,
     velocity: f64,
@@ -1028,7 +1038,7 @@ impl Default for Voice {
             release_age: 0.0,
             active: false,
             releasing: false,
-            sample_position: 0.0,
+            sample_cursor: crate::sampler::Cursor::default(),
             noise: 0x9e37_79b9,
             previous_noise: 0.0,
             velocity: 1.0,
@@ -1055,7 +1065,7 @@ impl Voice {
         self.start = self.level;
         self.active = true;
         self.releasing = false;
-        self.sample_position = 0.0;
+        self.sample_cursor = crate::sampler::Cursor::default();
     }
 
     fn stop(&mut self) {
@@ -1070,6 +1080,7 @@ impl Voice {
         rate: f64,
         frequency: Option<f64>,
         sample: Option<&SampleData>,
+        playback: crate::sampler::Playback,
     ) -> f64 {
         if !self.active {
             return 0.0;
@@ -1087,6 +1098,7 @@ impl Voice {
         self.age += dt;
         if !self.releasing
             && self.age >= self.gate
+            && !(sample.is_some() && playback.loops > 0.0)
             && (!matches!(config.instrument, Instrument::Sine) || config.use_adsr)
         {
             self.stop();
@@ -1129,17 +1141,15 @@ impl Voice {
         let noise = f64::from(self.noise) / f64::from(u32::MAX) * 2.0 - 1.0;
         let strength = self.level * self.velocity * config.loudness * self.loudness_v;
         let signal = if let Some(sample) = sample {
-            let index = self.sample_position as usize;
-            if index + 1 >= sample.samples.len() {
-                self.active = false;
-                0.0
-            } else {
-                let fraction = self.sample_position.fract();
-                let value = f64::from(sample.samples[index]) * (1.0 - fraction)
-                    + f64::from(sample.samples[index + 1]) * fraction;
-                self.sample_position +=
-                    f64::from(sample.sample_rate) / rate * frequency / 130.812_782_650_299_3;
-                value
+            match self
+                .sample_cursor
+                .sample(sample, playback, rate, self.frequency)
+            {
+                Some(value) => value,
+                None => {
+                    self.active = false;
+                    0.0
+                }
             }
         } else {
             match config.instrument {
@@ -1299,6 +1309,7 @@ struct SynthSlot {
     routes: Routes,
     filter: [[f64; 4]; 2],
     filter_per_note: bool,
+    playback: crate::sampler::Playback,
 }
 
 impl Default for SynthSlot {
@@ -1315,6 +1326,7 @@ impl Default for SynthSlot {
             routes: Routes::default(),
             filter: [[0.0; 4]; 2],
             filter_per_note: false,
+            playback: crate::sampler::Playback::default(),
         }
     }
 }
@@ -1342,6 +1354,7 @@ impl SynthSlot {
         self.routes = Routes::default();
         self.filter = [[0.0; 4]; 2];
         self.filter_per_note = false;
+        self.playback = crate::sampler::Playback::default();
     }
     fn trigger(
         &mut self,
@@ -1361,24 +1374,36 @@ impl SynthSlot {
         } else {
             config.attack + config.decay + 1e-6
         };
-        let frequency = match kind {
-            PitchKind::Frequency => degree,
-            PitchKind::Degree => {
-                pitch
-                    .tuning
-                    .frequency(pitch.root, pitch.scale, degree as i32, pitch.offset)
-                    * 2.0_f64.powi(i32::from(self.config.octave) + pitch.octave)
+        let frequency = if self.samples[0].is_some() {
+            if matches!(kind, PitchKind::Rate) {
+                degree
+            } else {
+                1.0
             }
-            PitchKind::Continuous => {
-                pitch
-                    .tuning
-                    .continuous_frequency(pitch.root, pitch.scale, degree, pitch.offset)
-                    * 2.0_f64.powi(i32::from(self.config.octave) + pitch.octave)
+        } else {
+            match kind {
+                PitchKind::Rate | PitchKind::Pick => return,
+                PitchKind::Frequency => degree,
+                PitchKind::Degree => {
+                    pitch
+                        .tuning
+                        .frequency(pitch.root, pitch.scale, degree as i32, pitch.offset)
+                        * 2.0_f64.powi(i32::from(self.config.octave) + pitch.octave)
+                }
+                PitchKind::Continuous => {
+                    pitch
+                        .tuning
+                        .continuous_frequency(pitch.root, pitch.scale, degree, pitch.offset)
+                        * 2.0_f64.powi(i32::from(self.config.octave) + pitch.octave)
+                }
             }
         };
         self.voices[self.next_voice].trigger(frequency, gate, velocity);
         let voice = &mut self.voices[self.next_voice];
         voice.direct_frequency = matches!(kind, PitchKind::Frequency);
+        if matches!(kind, PitchKind::Pick) {
+            self.sampled[0] = degree;
+        }
         let length = self
             .samples
             .iter()
@@ -1402,7 +1427,7 @@ impl SynthSlot {
         position: f64,
         seconds: f64,
         bpm: f64,
-        extra: &mut [Option<Automation>; 11],
+        extra: &mut [Option<Automation>; 15],
     ) {
         for (index, value) in self.sampled.iter_mut().enumerate() {
             if let Some(control) = &mut self.controls[index + 10] {
@@ -1421,6 +1446,10 @@ impl SynthSlot {
             (8, &mut self.config.filter_mult),
             (9, &mut self.config.loudness),
             (10, &mut self.sampled_loudness_v),
+            (11, &mut self.playback.rate),
+            (12, &mut self.playback.start),
+            (13, &mut self.playback.end),
+            (14, &mut self.playback.loops),
         ] {
             if let Some(control) = &mut extra[index] {
                 *value = control.value_with_tempo(position, seconds, bpm);
@@ -1531,6 +1560,7 @@ impl SynthSlot {
                 rate,
                 frequency,
                 self.samples[voice.sample_index].as_deref(),
+                self.playback,
             ) * voice.gain_v
                 * values.get(Parameter::Gain).unwrap_or(1.0);
             if values.get(Parameter::Saturation).is_some() && config.saturation > 0.0 {
@@ -1893,7 +1923,7 @@ pub struct Engine {
     pub running: bool,
     pub volume: f64,
     synths: Box<[SynthSlot; MAX_SYNTHS]>,
-    extra_controls: Box<[[Option<Automation>; 11]; MAX_SYNTHS]>,
+    extra_controls: Box<[[Option<Automation>; 15]; MAX_SYNTHS]>,
     effects: Box<[Effect; MAX_EFFECTS]>,
     effect_order: [usize; MAX_EFFECTS],
     sequences: Box<[Option<ScheduledSequence>; MAX_SEQUENCES]>,
@@ -1927,7 +1957,7 @@ impl Engine {
             .try_into()
             .map_err(|_| "Cannot initialize the fixed sequence slots")?;
         let extra_controls = (0..MAX_SYNTHS)
-            .map(|_| [None; 11])
+            .map(|_| [None; 15])
             .collect::<Vec<_>>()
             .into_boxed_slice()
             .try_into()
@@ -2044,6 +2074,8 @@ impl Engine {
                     | SequenceTarget::Notec { .. }
                     | SequenceTarget::Tidal { .. }
                     | SequenceTarget::Step { .. }
+                    | SequenceTarget::Rate { .. }
+                    | SequenceTarget::Pickplay { .. }
             ) | (SequenceBody::Chords(_), SequenceTarget::Chord { .. })
                 | (SequenceBody::Harmony(_), SequenceTarget::Harmony)
                 | (
@@ -2371,7 +2403,10 @@ impl Engine {
             && matches!(action, SequenceAction::Stop | SequenceAction::Clear)
         {
             self.synths[id].pending = None;
-            if number.is_none() && matches!(self.synths[id].config.instrument, Instrument::Sine) {
+            if number.is_none()
+                && (matches!(self.synths[id].config.instrument, Instrument::Sine)
+                    || self.synths[id].samples[0].is_some() && self.synths[id].playback.loops > 0.0)
+            {
                 for voice in &mut self.synths[id].voices {
                     if voice.active {
                         voice.stop();
@@ -2973,6 +3008,8 @@ impl Engine {
                         | SequenceTarget::Trigger { id }
                         | SequenceTarget::Notef { id }
                         | SequenceTarget::Notec { id }
+                        | SequenceTarget::Rate { id }
+                        | SequenceTarget::Pickplay { id }
                         | SequenceTarget::Tidal { id }
                         | SequenceTarget::Step { id, .. }) = sequence.target
                         else {
@@ -2993,6 +3030,8 @@ impl Engine {
                             notes.duration_index,
                         );
                         let kind = match sequence.target {
+                            SequenceTarget::Rate { .. } => PitchKind::Rate,
+                            SequenceTarget::Pickplay { .. } => PitchKind::Pick,
                             SequenceTarget::Notef { .. } => PitchKind::Frequency,
                             SequenceTarget::Notec { .. } => PitchKind::Continuous,
                             _ => PitchKind::Degree,

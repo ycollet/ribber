@@ -38,9 +38,15 @@ const COUNT: usize = MAX_SYNTHS * MAX_VOICES;
 impl Parameter {
     pub(crate) fn voice_bounds(self) -> Result<(f64, f64), &'static str> {
         match self {
-            Self::Pick | Self::GainV | Self::CutoffV | Self::QV | Self::LoudnessV => {
-                Err("Per-note controls belong to the parent instrument")
-            }
+            Self::Pick
+            | Self::GainV
+            | Self::CutoffV
+            | Self::QV
+            | Self::LoudnessV
+            | Self::Rate
+            | Self::Start
+            | Self::End
+            | Self::Loops => Err("Per-note controls belong to the parent instrument"),
             Self::Saturation => Ok((0.0, 1000.0)),
             _ => self
                 .target_bounds(false)

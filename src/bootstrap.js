@@ -234,7 +234,7 @@ function __ribberSchedule(number=0,delay=0,extra=[]) {
 }
 function __ribberMatchesSequence(target,other) {
   if(target.kind==="synth") return target.id===other.id &&
-    ["note","notef","notec","trigger","chord","tidal","param","voice","step"].includes(other.kind) && !other.effect;
+    ["note","notef","notec","trigger","chord","tidal","param","voice","step","rate","pickplay"].includes(other.kind) && !other.effect;
   if(target.kind==="effect") return other.kind==="param" && other.effect && target.id===other.id;
   if(target.kind==="shape") return other.kind==="graphic" && target.id===other.id;
   return JSON.stringify(target)===JSON.stringify(other);
@@ -1566,24 +1566,6 @@ function __ribberTrigger(synth) {
   trigger.seq.stop=__ribberArity(()=>{synth.__check();__ribberStopSequences({kind:"trigger",id:synth.__id});return synth;},"trigger.seq.stop",0);
   __ribberTarget(synth).trigger=__ribberMethod(trigger,"trigger",1);
   return synth;
-}
-function Sampler(path,options={}) {
-  __ribberOptions(options,"Sampler",["gain","pan","attack","decay","sustain","sustainLevel","hold","release","voices",
-    "saturation","glide","cutoff","Q","q","filter","filterModel","filterMode","octave","frequency",
-    "sustainTime","useADSR","shape","filterMult","loudness"]);
-  const paths=Array.isArray(path)?path:[path];
-  if(!paths.length || paths.length>8 || paths.some(path=>typeof path!=="string" || !path.length || path.length>4096))
-    throw new TypeError("Sampler expects one to eight local WAV paths");
-  const sampleOptions=Object.assign({attack:0.001,decay:0,sustainLevel:1,hold:10,release:0.02},options);
-  if(options.sustain!==undefined && __ribberCompatibility==="native" && options.useADSR!==true)
-    delete sampleOptions.sustainLevel;
-  const synth=__ribberSynth(sampleOptions,undefined,false,"Sampler");
-  paths.forEach((path,index)=>__ribberCommands.push({op:"sampleslot",id:synth.__id,index,path}));
-  Object.defineProperty(__ribberTarget(synth),"length",{value:paths.length});
-  __ribberProperty(synth,"pick",0,0,8,control=>{
-    synth.__check();__ribberCommands.push({op:"param",id:synth.__id,effect:false,parameter:"pick",control});
-  },false,{kind:"param",id:synth.__id,effect:false,parameter:"pick"},true);
-  return __ribberTrigger(synth);
 }
 
 function __ribberEffect(kind,options={},overrides) {

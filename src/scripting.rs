@@ -1,5 +1,4 @@
 use std::{
-    fs,
     path::{Path, PathBuf},
     sync::Arc,
 };
@@ -16,6 +15,7 @@ use crate::{
     geometry::{Camera, GeometryNode, GraphicParameter, GraphicsCommand, Scene},
     music::{PitchKind, Scale, Tuning, parse_root},
     patterns,
+    sampler::load_sample,
     sequencing::{Schedule, SequenceAction, SequenceTarget},
     signals::{self, RawSignal, Signal},
 };
@@ -171,6 +171,8 @@ pub enum ScriptCommand {
         id: usize,
         index: usize,
         path: PathBuf,
+        #[serde(skip)]
+        data: Option<Arc<SampleData>>,
     },
     Note {
         id: usize,
@@ -627,57 +629,6 @@ fn durations(values: &[f64]) -> Result<[f64; MAX_PATTERN], String> {
     Ok(result)
 }
 
-fn load_sample(path: &Path) -> Result<Arc<SampleData>, String> {
-    let metadata = fs::metadata(path)
-        .map_err(|error| format!("Cannot read sample {}: {error}", path.display()))?;
-    if !metadata.is_file() || metadata.len() > 8 * 1024 * 1024 {
-        return Err("Samples must be regular WAV files no larger than 8 MiB".into());
-    }
-    let mut reader = hound::WavReader::open(path)
-        .map_err(|error| format!("Cannot decode sample {}: {error}", path.display()))?;
-    let spec = reader.spec();
-    if !(1..=2).contains(&spec.channels)
-        || !(8_000..=384_000).contains(&spec.sample_rate)
-        || reader.duration() < 2
-        || reader.duration() > spec.sample_rate * 10
-    {
-        return Err(
-            "Samples require 1 or 2 channels, 8000-384000 Hz, and a duration up to 10 seconds"
-                .into(),
-        );
-    }
-    let raw: Vec<f32> = match (spec.sample_format, spec.bits_per_sample) {
-        (hound::SampleFormat::Float, 32) => reader
-            .samples::<f32>()
-            .collect::<Result<_, _>>()
-            .map_err(|error| format!("Invalid float WAV sample: {error}"))?,
-        (hound::SampleFormat::Int, 8 | 16 | 24 | 32) => {
-            let divisor = 2.0_f64.powi(i32::from(spec.bits_per_sample) - 1);
-            reader
-                .samples::<i32>()
-                .map(|sample| sample.map(|value| (f64::from(value) / divisor) as f32))
-                .collect::<Result<_, _>>()
-                .map_err(|error| format!("Invalid integer WAV sample: {error}"))?
-        }
-        _ => return Err("Samples support PCM 8/16/24/32-bit or float32 WAV".into()),
-    };
-    if raw.iter().any(|sample| !sample.is_finite()) {
-        return Err("WAV sample contains non-finite audio".into());
-    }
-    let samples = raw
-        .chunks(usize::from(spec.channels))
-        .map(|frame| {
-            (frame.iter().map(|sample| f64::from(*sample)).sum::<f64>() / f64::from(spec.channels))
-                as f32
-        })
-        .collect::<Vec<_>>()
-        .into_boxed_slice();
-    Ok(Arc::new(SampleData {
-        samples,
-        sample_rate: spec.sample_rate,
-    }))
-}
-
 impl Program {
     pub fn from_commands(
         commands: Vec<ScriptCommand>,
@@ -984,6 +935,7 @@ impl Program {
                     id: slot,
                     index,
                     path,
+                    data,
                 } => {
                     id(slot, MAX_SYNTHS, "Synth")?;
                     if index >= 8 || path.as_os_str().is_empty() {
@@ -997,7 +949,10 @@ impl Program {
                     Some(AudioCommand::SampleSlot {
                         id: slot,
                         index,
-                        data: load_sample(&path)?,
+                        data: match data {
+                            Some(data) => data,
+                            None => load_sample(&path)?,
+                        },
                     })
                 }
                 ScriptCommand::Note {
@@ -1199,7 +1154,7 @@ impl Program {
                     id(slot, MAX_SYNTHS, "Synth")?;
                     let target = target.unwrap_or(SequenceTarget::Note { id: slot });
                     if !matches!(target,SequenceTarget::Note {id} | SequenceTarget::Trigger {id} |
-                        SequenceTarget::Tidal {id} | SequenceTarget::Notef {id} | SequenceTarget::Notec {id} | SequenceTarget::Step{id,..} if id==slot)
+                        SequenceTarget::Tidal {id} | SequenceTarget::Notef {id} | SequenceTarget::Notec {id} | SequenceTarget::Step{id,..} | SequenceTarget::Rate{id} | SequenceTarget::Pickplay{id} if id==slot)
                     {
                         return Err("Note sequence target does not match its instrument".into());
                     }
@@ -1209,6 +1164,8 @@ impl Program {
                         SequenceTarget::Trigger { .. } | SequenceTarget::Step { .. }
                     );
                     let kind = match target {
+                        SequenceTarget::Rate { .. } => PitchKind::Rate,
+                        SequenceTarget::Pickplay { .. } => PitchKind::Pick,
                         SequenceTarget::Notef { .. } => PitchKind::Frequency,
                         SequenceTarget::Notec { .. } => PitchKind::Continuous,
                         _ => PitchKind::Degree,
@@ -1551,6 +1508,7 @@ impl Program {
             program.graphics.push(GraphicsCommand::Camera(camera));
         }
         validate_routing(&program.audio)?;
+        crate::sampler::validate_batch(&program.audio)?;
         Ok(program)
     }
 }
@@ -1631,11 +1589,14 @@ impl Runtime {
                 }),
             )
             .map_err(|error| format!("Cannot initialize random generators: {error}"))?;
+        crate::sampler::register(&mut context)?;
         context
             .eval(Source::from_bytes(concat!(
                 include_str!("bootstrap.js"),
                 "\n",
-                include_str!("drums.js")
+                include_str!("drums.js"),
+                "\n",
+                include_str!("sampler.js")
             )))
             .map_err(|error| format!("Cannot initialize JavaScript: {error}"))?;
         Ok(Self {
@@ -1644,6 +1605,7 @@ impl Runtime {
         })
     }
     pub fn set_base_dir(&mut self, path: PathBuf) {
+        crate::sampler::set_base_dir(&self.context, path.clone());
         self.base_dir = path;
     }
     pub fn set_sample_rate(&mut self, sample_rate: u32) -> Result<(), String> {
@@ -1658,6 +1620,7 @@ impl Runtime {
         Ok(())
     }
     pub fn evaluate_raw(&mut self, source: &str) -> Result<(Vec<ScriptCommand>, bool), String> {
+        crate::sampler::begin(&self.context);
         if source.len() > 64 * 1024 {
             return Err("Scripts must be at most 64 KiB".into());
         }
@@ -1682,8 +1645,14 @@ impl Runtime {
         if json.len() > 2 * 1024 * 1024 {
             return Err("Native command payload exceeds 2 MiB".into());
         }
-        let commands: Vec<ScriptCommand> = serde_json::from_str(&json)
+        let mut commands: Vec<ScriptCommand> = serde_json::from_str(&json)
             .map_err(|error| format!("Invalid native command: {error}"))?;
+        for command in &mut commands {
+            if let ScriptCommand::SampleSlot { path, data, .. } = command {
+                *data = crate::sampler::prepared(&self.context, path);
+            }
+        }
+        crate::sampler::begin(&self.context);
         if commands.len() > MAX_COMMANDS {
             return Err(format!(
                 "A script may emit at most {MAX_COMMANDS} commands per evaluation"
@@ -1705,6 +1674,7 @@ impl Runtime {
         volume: f64,
         running: bool,
     ) -> Result<(Vec<ScriptCommand>, bool), String> {
+        crate::sampler::begin(&self.context);
         let source = format!(
             "__ribberBegin();Clock.__time={time};Clock.__position={position};Clock.__bpm={bpm};Clock.__running={running};Out.__gain={volume};if(Clock.__running && typeof onframe==='function')onframe(Clock.__time);"
         );

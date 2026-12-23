@@ -585,13 +585,62 @@ mod tests {
         for index in 0..6 {
             add(&format!("steps[{index}].reverse.seq(1,1/4);"));
         }
-        let (mut producer, mut consumer) = RingBuffer::new(16);
+        check_audio_batches_on_small_stack(batches);
+    }
+
+    #[test]
+    fn t16_sample_banks_and_live_playback_fit_the_small_audio_stack_at_capacity() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("sample.wav");
+        let mut writer = hound::WavWriter::create(
+            &path,
+            hound::WavSpec {
+                channels: 1,
+                sample_rate: 8000,
+                bits_per_sample: 32,
+                sample_format: hound::SampleFormat::Float,
+            },
+        )
+        .unwrap();
+        for index in 0..64 {
+            writer
+                .write_sample((index as f32 * 0.2).sin() * 0.5)
+                .unwrap();
+        }
+        writer.finalize().unwrap();
+        let mut runtime = Runtime::new().unwrap();
+        runtime.set_base_dir(directory.path().into());
+        let mut batches = Vec::new();
+        for index in 0..16 {
+            let source = format!(
+                "{}s.push(Sampler[8](Array(8).fill('sample.wav'),{{loops:1,gain:.02}}));",
+                if index == 0 { "var s=[];" } else { "" }
+            );
+            let program = runtime.evaluate(&source).unwrap();
+            batches.push(Arc::new(CommandBatch::new(&program.audio).unwrap()));
+        }
+        for start in (0..16).step_by(4) {
+            let program = runtime
+                .evaluate(&format!(
+                    "for(var i={start};i<{};i++){{\
+                s[i].note.seq([1,-1,.5,-.5],1/64);s[i].rate.seq([1,-1],1/4);\
+                s[i].start.seq([0,.25],1/4);s[i].end.seq([1,.75],1/4);}}",
+                    start + 4
+                ))
+                .unwrap();
+            batches.push(Arc::new(CommandBatch::new(&program.audio).unwrap()));
+        }
+        check_audio_batches_on_small_stack(batches);
+    }
+
+    fn check_audio_batches_on_small_stack(batches: Vec<Arc<CommandBatch>>) {
+        let (mut producer, mut consumer) = RingBuffer::new(32);
         for batch in &batches {
             producer.push(batch.clone()).unwrap();
         }
         let mut engine = Box::new(Engine::new(8000).unwrap());
         std::thread::Builder::new()
-            .name("audio-t15-steps".into())
+            .name("audio-pattern-capacity".into())
             .stack_size(128 * 1024)
             .spawn(move || {
                 let shared = Shared::default();

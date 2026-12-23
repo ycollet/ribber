@@ -3402,6 +3402,7 @@ version = "0.2.0"
 dependencies = [
  "boa_ast",
  "boa_engine",
+ "boa_gc",
  "boa_interner",
  "boa_parser",
  "bytemuck",

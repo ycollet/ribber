@@ -361,6 +361,7 @@ fn serve_requests(reader: impl BufRead, writer: &mut impl Write) -> Result<(), S
         let request: Request = serde_json::from_str(&line)
             .map_err(|error| format!("Invalid JavaScript request: {error}"))?;
         let frame = matches!(&request.action, Action::Frame { .. });
+        runtime.set_base_dir(request.base_dir.clone());
         let result = match request.action {
             Action::Evaluate { source, clock } => {
                 if let Some(clock) = clock {

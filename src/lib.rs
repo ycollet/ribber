@@ -11,6 +11,7 @@ pub mod music;
 pub mod patterns;
 mod percussion;
 pub mod random;
+mod sampler;
 pub mod scripting;
 pub mod sequencing;
 pub mod signals;

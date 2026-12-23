@@ -128,7 +128,7 @@ For example, `melody.pan = lfo(0.2, 0.8, 0)` moves the sound between channels.
 | Controls | Mutable/sequenced/modulated gain, pitch, envelopes, filters, loudness, FM depth/feedback, pulse width, detuning, and Pluck blend |
 | Discrete synth settings | Mutable `octave`, `waveform`, `antialias`, `useADSR`, `shape`, `filter`, `filterModel`, `filterMode`; instrument restrictions apply |
 | Drums | `Kick`, `Snare`, `Hat`, `Clap`, `Clave`, `Cowbell`, `Conga`; `.trigger`, `.trigger.seq`, `Drums`, `EDrums`, `Hex`, and `Steps` |
-| Samples | `Sampler("local.wav", options)`, with the same trigger interface |
+| Samples | `Sampler`, voice shorthand, local banks/directories, playback-rate notes, `rate`, `start`, `end`, `loops`, `pick`, `pickplay`, and listing |
 | Effects | `Delay`, `Reverb`, native `Freeverb`, `Filter`, `Distortion("earshred")`, `BitCrusher`; multiple sends, variadic `.fx.add(effect1, effect2)` |
 | Stereo buses | `Bus2(options)`, named presets, `gain`, `pan`, and effect collections |
 | Effect controls | `gain`, `pan`, `mix`; filter `cutoff`; delay `time`, `feedback`, `wetdry`; additional controls below |
@@ -154,6 +154,9 @@ Kick().trigger.seq(1, Euclid(4, 16));
 
 Drum/sample triggers support strengths from `0` to `1`; `0` and `null` are rests.
 For example, `Hat().trigger.seq([1, .5], 1/8)` alternates full and half-strength hits.
+
+### Local samplers
+
 Samples use regular local Waveform Audio File Format (WAV) files, up to eight mebibytes (MiB).
 Ribber validates mono/stereo pulse-code modulation (PCM) or floating-point data.
 It decodes samples outside the interface and audio threads.
@@ -161,14 +164,59 @@ Relative sample paths resolve beside the opened script.
 Unsaved/bundled scripts resolve paths against the working directory.
 For example, `Sampler("kick.wav").trigger(1)` plays a sample beside your saved script.
 Other codecs and browser addresses are unsupported.
+For example, `Sampler("https://example.com/drum.wav")` reports disabled network loading.
+Files require one or two channels, 8000–384000 Hz, and two frames through ten seconds.
+For example, a mono 8000 Hz WAV containing one second of audio is valid.
+Ribber decodes every requested file before publishing a sampler handle.
+For example, `Sampler(["kick.wav","missing.wav"])` fails without consuming an instrument slot.
+Each bank allows 32 MiB of decoded mono audio.
+Each evaluation allows 64 MiB across all emitted sample commands.
+For example, split large bank creation across evaluations while respecting the per-bank limit.
 Pass an array of local paths to create a sample bank with up to eight entries.
 For example, `drums=Sampler(["kick.wav","snare.wav"], {voices:2})` loads two local sounds.
+Object options also accept `files`.
+For example, `var drums=Sampler({files:["kick.wav","snare.wav"],voices:2})` creates the same bank.
+File arrays preserve their supplied order.
+Directories load immediate WAV files in alphabetical order, without recursion.
+For example, `Sampler("samples/kicks")` loads up to eight WAV files from your local directory.
+Larger directories report an explicit bank-limit error.
+Listing scans at most 256 directory entries and never decodes audio.
+For example, `Sampler.list("samples")` returns and logs local entries.
+Directories with more than 256 entries report an explicit listing-limit error.
 `drums.length` reports the entry count.
+`drums.files` exposes a read-only list of resolved paths.
+For example, `console.log(drums.length,drums.files[0])` shows the count and first file.
 Use `drums.pick(1)` to choose a sound, or `drums.pick.seq([0,1], null)` to choose before each trigger.
-Selection rounds down and wraps by the bank length.
-For example, index `2` selects the first sound in a two-entry bank.
+Direct selection rejects indices outside the bank and rounds fractional indices down.
+For example, `drums.pick(.9)` selects the first sound.
+Generated selection wraps at the bank length, including ramp endpoints.
+For example, `drums.pick.seq(gen(beats(4)*drums.length),null)` cycles through the bank.
+`pickplay(index)` selects a buffer and triggers it in one native event.
+For example, `drums.pickplay.seq([0,1],1/4)` alternates two sounds.
 Each voice retains its selected buffer until the next note replaces it.
+For example, `Sampler[5](["kick.wav","snare.wav"]).spread(.95)` supports five overlapping voices with stereo placement.
+Sampler notes use playback speed, not scale degrees or the current tuning.
+For example, `drums.note(1)` plays normally; `drums.note(-1)` plays backward.
+Fractional speeds and note sequences preserve this meaning.
+For example, `drums.note.seq([.5,3,-1],[1/4,1/4,1/2])` alternates slower, faster, and reverse playback.
+Each voice captures its note speed independently.
+The live parent `rate` multiplies that speed and also affects trigger-based voices.
+For example, `drums.rate=-1;drums.note(-1)` plays forward because both rates are negative.
+Rate controls and note speeds stay between `-16` and `16`.
+For example, `drums.rate=gen(1+cycle(1)*.75)` changes playback speed without worker callbacks.
+For example, `drums.rate.seq([-1,1,2],1/4)` schedules native rate changes.
+`start` and `end` delimit a normalized buffer region from `0` to `1`.
+Constructor regions require `start < end`; crossed live bounds produce silence.
+For example, `Sampler("kick.wav",{start:.25,end:.75}).note(-1)` reverses the middle half.
+For example, `drums.end.seq([.05,.1,.2,.5],1)` changes the playback region on the native clock.
+`loops=1` repeats the selected region in either direction; `loops=0` ends playback at its boundary.
+For example, `var loop=Sampler("tone.wav",{loops:1});loop.trigger(1)` repeats a local buffer.
+Stopping a looping sampler releases its voices and preserves sequence restart handles.
+For example, `loop.stop();loop.trigger(1)` stops and retriggers the loop.
+Ribber interpolates samples and converts file rates to the output device's sample rate.
+For example, an 8000 Hz WAV plays at normal speed on a 48000 Hz device when both rates equal `1`.
 Named upstream sample catalogs remain separate work.
+For example, `Sampler("cr7030")` requires your own local directory with that name.
 
 ### Effect chains and stereo buses
 

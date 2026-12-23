@@ -457,15 +457,21 @@ Fractional trigger Tidal remains T21 work and blocks the whole intro example.
 
 ### T16: Complete local sampler and multisampler behavior
 
-- [ ] Treat sampler `.note(rate)` as playback speed, not a scale degree.
-- [ ] Add reverse playback, looping, rate signals/sequences, and normalized start/end controls.
-- [ ] Add file collections, directory loading, `.length`, `.pick`, and `.pickplay`.
-- [ ] Add sampler voice shorthand, `.spread`, and sample listing.
-- [ ] Define missing-file errors and decode/load limits before publishing a sampler.
+- [x] Treat sampler `.note(rate)` as playback speed, not a scale degree.
+- [x] Add reverse playback, looping, rate signals/sequences, and normalized start/end controls.
+- [x] Add file collections, directory loading, `.length`, `.pick`, and `.pickplay`.
+- [x] Add sampler voice shorthand, `.spread`, and sample listing.
+- [x] Define missing-file errors and decode/load limits before publishing a sampler.
 
 **Example:** `s.note(-1)` plays the selected sample backward.
-Ribber currently inherits the synth note command for samplers.
-Single local WAV loading and trigger strengths already exist.
+Native sampler notes capture per-voice speed; the parent's live rate multiplies it.
+Regions, reverse playback, loops, and sample selection run without audio-thread loading.
+Local collections preserve supplied order; directory banks sort immediate WAV files.
+Banks support eight files and eight voices, with explicit decode and directory limits.
+Missing or malformed files fail before publishing handles.
+Tests use generated local WAV files and verify overlapping voices, boundaries, loops, and tuning-independent playback.
+The callback-capacity test uses sixteen banks and sixty-four sequences on a 128 KiB stack.
+Upstream remote URLs and unbundled named directories remain unsupported assets, not claimed compatibility.
 **Acceptance:** local, licensed fixtures exercise selection, reverse, boundaries, and overlapping voices.
 Loading and decoding must remain outside audio callbacks.
 **Evidence:** [sampler.js], [freesound.js], [picksomesamples.js].

@@ -158,11 +158,17 @@ pub enum PitchKind {
     Degree,
     Continuous,
     Frequency,
+    Rate,
+    Pick,
 }
 
 impl PitchKind {
     pub fn bounds(self, degree_limit: f64) -> (f64, f64) {
-        if matches!(self, Self::Frequency) {
+        if matches!(self, Self::Pick) {
+            (0.0, 7.0)
+        } else if matches!(self, Self::Rate) {
+            (-16.0, 16.0)
+        } else if matches!(self, Self::Frequency) {
             (20.0, 10000.0)
         } else {
             (-degree_limit, degree_limit)
