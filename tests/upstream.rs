@@ -128,6 +128,11 @@ struct Case {
 #[derive(Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 enum Oracle {
+    VoiceControls {
+        pans: Vec<f64>,
+        decay_seconds: Option<f64>,
+        spread: Option<f64>,
+    },
     GraphicsSignal {
         samples: Vec<[f64; 2]>,
     },
@@ -374,6 +379,66 @@ fn world(program: Program) -> World {
 
 fn assert_oracle(case: &Case, oracle: &Oracle, mut runtime: Runtime, program: Program) {
     match oracle {
+        Oracle::VoiceControls {
+            pans,
+            decay_seconds,
+            spread,
+        } => {
+            use ribber::engine::{AudioCommand, Control, Parameter, SynthSetting};
+            let actual: Vec<_> = program
+                .audio
+                .iter()
+                .filter_map(|command| match command {
+                    AudioCommand::VoiceParam {
+                        voice,
+                        parameter: Parameter::Pan,
+                        control: Control::Value(value),
+                        ..
+                    } => Some((*voice, *value)),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(
+                actual,
+                pans.iter()
+                    .enumerate()
+                    .map(|(index, value)| (index, *value))
+                    .collect::<Vec<_>>()
+            );
+            if let Some(expected) = decay_seconds {
+                assert!(program.audio.iter().any(|command|matches!(command,
+                    AudioCommand::VoiceParam{voice:0,parameter:Parameter::Decay,control:Control::Value(value),..}
+                    if (value-expected).abs()<1e-9)));
+            }
+            if let Some(expected) = spread {
+                let actual = program
+                    .audio
+                    .iter()
+                    .filter_map(|command| match command {
+                        AudioCommand::SynthSetting {
+                            setting: SynthSetting::Spread(value),
+                            ..
+                        } => Some(*value),
+                        _ => None,
+                    })
+                    .next_back();
+                assert_eq!(actual, Some(*expected));
+            }
+            let mut engine = Engine::new(8000).unwrap();
+            for command in &program.audio {
+                engine.apply_ref(command).unwrap();
+            }
+            engine
+                .apply(AudioCommand::Chord {
+                    id: 0,
+                    degrees: [0, 2, 4, 7, 0, 0, 0, 0],
+                    count: 4,
+                })
+                .unwrap();
+            let frames: Vec<_> = (0..4000).map(|_| engine.next_frame()).collect();
+            assert_audio(&frames);
+            assert!(!engine.take_signal_error());
+        }
         Oracle::GraphicsSignal { samples } => {
             let mut world = world(program);
             for [seconds, expected] in samples {

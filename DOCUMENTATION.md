@@ -332,7 +332,7 @@ Already-playing voices retain their previous settings.
 `loudnessV` multiplies voice envelope and timbre strength from `0` to `16`.
 For example, `synth.loudnessV.seq([.25,1.25])` alternates quieter and stronger notes.
 `cutoffV` and `QV` use normalized values from `0` to `1`.
-Their native per-voice filter runs before the existing shared synth filter.
+Native polyphonic filters keep separate state for each voice and avoid filtering the combined signal again.
 For example, `synth.QV=.5` sets resonance for future voices without changing older voices.
 Envelope durations, sustain level, ADSR selection, and shape also stay captured for each note.
 
@@ -949,7 +949,42 @@ For example, `Conga[4]().chord([0, 2, 4, 7])` plays four membrane-style voices.
 Use `voices` or `maxVoices`, not both.
 Voice-count shorthand overrides `voices` and rejects a conflicting `maxVoices`.
 `maxVoices` becomes read-only after construction.
-Per-voice object arrays and larger voice pools remain separate work.
+`voices` exposes a stable, read-only array of individual voice controls.
+For example, `pad.voices.forEach((voice, i) => voice.pan = i / 3)` spreads four voices.
+Individual voice pan always uses `0` for left, `.5` for center, and `1` for right.
+The parent instrument's pan keeps the selected compatibility profile's units.
+For example, native `pad.pan = -1` pans the combined output left.
+Individual gain multiplies the parent gain.
+For example, `pad.voices[0].gain = .5` halves only that voice's output.
+Other numeric synthesis controls override the parent's defaults for that voice.
+For example, `pad.voices[0].cutoff = .35` changes only its filter, including an already-playing note.
+Explicit parent filter disabling still disables every voice's filter.
+
+Individual `attack`, `decay`, `release`, `hold`, `sustainTime`, and its `sustain` alias use samples.
+For example, `pad.voices[0].decay = Clock.btos(2)` captures a two-beat duration at the current tempo.
+Later tempo changes do not change that captured duration.
+Use `sustainLevel` for amplitude; sustain duration requires `useADSR`.
+For example, `pad.voices[0].sustainLevel = .5` keeps half-strength sustain.
+Voice time writes support at most one million samples, within the corresponding parent control's seconds limit.
+Other controls retain their documented native units, including glide in milliseconds.
+For example, `pad.voices[0].glide = 500` uses half a second of native glide.
+Individual envelope edits preserve other active notes and their captured envelopes.
+Parent envelope changes still affect subsequent notes.
+
+Voice controls support native signals, fades, and timed property sequences.
+For example, `pad.voices[0].pan.seq([0, 1], 1/4)` alternates stereo positions.
+Sequence timings use whole notes, not samples; omitted timings default to quarter notes.
+Voice sequences share the existing 64 audio sequence slots.
+For example, `pad.stop()` stops voice sequences too; their handles can restart them.
+Disposal retires voice handles and removes their controls and sequences.
+For example, writing `voice.pan = .5` after disposing its parent raises an error.
+Per-note `cutoffV` and `QV` take precedence when a note allocates a voice.
+A subsequent individual edit overrides that active note; continuous individual automation takes precedence while running.
+For example, `pad.voices[0].Q = .75` overrides that voice's captured resonance.
+Voice allocation still cycles through the fixed slots and replaces busy notes.
+Counts above eight fail rather than truncate.
+The twenty-voice Soundfont example in `temporalrecursion.js` remains unsupported.
+Soundfont also requires separate implementation and licensed sound banks.
 
 `spread(amount)` distributes voices across stereo channels.
 The range is `0` to `1`.
@@ -958,6 +993,8 @@ One places the first and last voices at opposite sides.
 For example, `PolyFM("gong").spread(.75)` produces a narrower stereo group.
 Single-voice instruments remain centered.
 The instrument's `pan` still controls its final channel balance.
+Spread resets individual pan overrides and stops their pan sequences without retiring restart handles.
+For example, `pad.spread(.25)` restores a centered quarter-width group after manual pan edits.
 
 ### Native sound models
 
@@ -1111,7 +1148,7 @@ Generated pan conversion counts toward the existing 32-node signal limit.
 For example, `bass.pan = gen(.5 + cycle(1) * .25)` moves between upstream `.25` and `.75`.
 Wider numeric limits do not increase storage capacities.
 Instruments still support eight voices, and patterns still support 64 entries.
-Larger constructor families and polyphony remain separate tasks.
+Larger constructor families and voice pools remain separate tasks.
 
 ### Supported settings and explicit errors
 

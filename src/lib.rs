@@ -13,4 +13,5 @@ pub mod random;
 pub mod scripting;
 pub mod sequencing;
 pub mod signals;
+mod voices;
 pub mod worker;

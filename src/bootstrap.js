@@ -100,6 +100,22 @@ function __ribberSetting(object,name,initial,validate,send) {
     enumerable:true,get:()=>current,set:value=>{validate(value);object.__check();send(value);current=value;}
   });
 }
+function __ribberScaleControl(control,scale) {
+  const signal=expression=>({op:"mul",left:expression,right:{op:"constant",value:scale}});
+  switch(control.kind) {
+    case "value":return {...control,value:control.value*scale};
+    case "lfo":return {...control,modulation:{...control.modulation,
+      amplitude:control.modulation.amplitude*scale,offset:control.modulation.offset*scale}};
+    case "signal":return {...control,expression:signal(control.expression)};
+    case "fade":return {...control,from:control.from*scale,to:control.to*scale};
+    case "pattern":return {...control,values:control.values.map(value=>value===null?null:value*scale),
+      signal:control.signal?signal(control.signal):null,signals:control.signals.map(signal),
+      binding:control.binding?{...control.binding,scale:control.binding.scale*scale,bias:control.binding.bias*scale}:null,
+      random:{...control.random,generators:control.random.generators.map(generator=>
+        ({...generator,scale:generator.scale*scale,bias:generator.bias*scale}))}};
+    default:throw new TypeError("Unsupported voice time control");
+  }
+}
 
 function __ribberCallable(fn,build) {
   Object.defineProperty(fn,"__ribberBuild",{value:build});
@@ -218,7 +234,7 @@ function __ribberSchedule(number=0,delay=0,extra=[]) {
 }
 function __ribberMatchesSequence(target,other) {
   if(target.kind==="synth") return target.id===other.id &&
-    ["note","notef","notec","trigger","chord","tidal","param"].includes(other.kind) && !other.effect;
+    ["note","notef","notec","trigger","chord","tidal","param","voice"].includes(other.kind) && !other.effect;
   if(target.kind==="effect") return other.kind==="param" && other.effect && target.id===other.id;
   if(target.kind==="shape") return other.kind==="graphic" && target.id===other.id;
   return JSON.stringify(target)===JSON.stringify(other);
@@ -413,6 +429,7 @@ function __ribberProperty(object, name, initial, min, max, send, musicalTime=fal
   number.valueOf = () => current;
   number.toJSON = () => current;
   number.toString = () => String(current);
+  Object.defineProperty(number,"__setSnapshot",{value:value=>{current=value;}});
   if(target && ["param","graphic"].includes(target.kind))
     Object.defineProperty(number,"__modulationTarget",{value:{target,min,max,check:()=>object.__check && object.__check(),
       scale:name==="pan" && object.__compatibility==="upstream"?2:1}});
@@ -1337,6 +1354,11 @@ function __ribberSynth(preset={},options,convertTime=true,name="Synth",catalog=_
     chord,
     spread(amount=1){
       check();__ribberNumber(amount,"spread",0,1);
+      for(const entry of __ribberSequences)
+        if(entry.target.kind==="voice" && entry.target.id===id && entry.target.parameter==="pan")entry.__stop();
+      for(let index=0;index<voiceHandles.length;index++) {
+        voiceHandles[index].pan.__setSnapshot(voiceHandles.length===1?.5:.5-amount/2+index*amount/(voiceHandles.length-1));
+      }
       __ribberCommands.push({op:"synthsetting",id,setting:{parameter:"spread",value:amount}});
       return synth;
     },
@@ -1369,6 +1391,7 @@ function __ribberSynth(preset={},options,convertTime=true,name="Synth",catalog=_
     __retire() { alive=false; },
   };
   let filterEnabled=config.filter,filterExplicit=config.filter_locked,selectedModel=config.filter_model,useADSR=config.use_adsr;
+  const voiceProperties=[];
   for (const [property,min,max] of [
     ["gain",0,1],["pan",-1,1],["frequency",20,10000],["decay",0,120],
     ["attack",1/384000,120],["release",1/384000,120],
@@ -1384,6 +1407,10 @@ function __ribberSynth(preset={},options,convertTime=true,name="Synth",catalog=_
     const publicName=property==="sustain"?"sustainLevel":property;
     const nativeName={filterMult:"filtermult",sustainTime:"sustaintime",cmRatio:"cmratio"}[property]||property;
     const configName={filterMult:"filter_mult",sustainTime:"sustain_time",cmRatio:"cm_ratio"}[property]||property;
+    voiceProperties.push({property:publicName,parameter:property==="Q"?"q":nativeName,min,max,
+      initial:property==="frequency"?config.frequency===undefined?130.8128:config.frequency
+        :config[property==="Q"?"q":configName],
+      time:["attack","decay","release","sustainTime","hold"].includes(property)});
     __ribberProperty(synth,publicName,property==="frequency" ? config.frequency===undefined?130.8128:config.frequency
       : pan ? (config.pan+1)/2 : config[property==="Q" ? "q" : configName],pan?0:min,max,control=>{
       check();
@@ -1422,6 +1449,22 @@ function __ribberSynth(preset={},options,convertTime=true,name="Synth",catalog=_
     if(!Number.isInteger(value)||value<0||value>3)throw new RangeError("filterMode supports 0 (lowpass), 1 (highpass), 2 (bandpass), or 3 (notch)");
   },value=>sendSetting("filtermode",value));
   Object.defineProperty(synth,"maxVoices",{value:config.voices,enumerable:true});
+  const voiceHandles=Object.freeze(Array.from({length:config.voices},(_,voice)=>{
+    const handle={__check:check,__compatibility:compatibility};
+    for(const spec of voiceProperties) {
+      const pan=spec.property==="pan",scale=spec.time?1/Clock.sampleRate:1;
+      const initial=pan?config.voices===1?.5:.5-config.spread/2+voice*config.spread/(config.voices-1)
+        :spec.property==="gain"?1:spec.initial/scale;
+      __ribberProperty(handle,spec.property,initial,pan?0:spec.min/scale,
+        spec.time?Math.min(1_000_000,spec.max/scale):spec.max,control=>{
+          check();__ribberCommands.push({op:"voiceparam",id,voice,parameter:spec.parameter,control,compatibility});
+        },false,{kind:"voice",id,voice,parameter:spec.parameter},false,
+        pan?__ribberPan:spec.time?control=>__ribberScaleControl(control,scale):control=>control);
+    }
+    Object.defineProperty(handle,"sustain",{enumerable:true,get:()=>handle.sustainTime,set:value=>{handle.sustainTime=value;}});
+    return __ribberGuard(handle,name+".voices["+voice+"]");
+  }));
+  Object.defineProperty(synth,"voices",{value:voiceHandles,enumerable:true});
   for(const [property,parameter,initial,max] of [
     ["loudnessV","loudnessv",1,16],["cutoffV","cutoffv",1,1],["QV","qv",0,1]
   ]) __ribberProperty(synth,property,initial,0,max,control=>{

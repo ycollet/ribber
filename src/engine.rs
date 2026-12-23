@@ -516,7 +516,7 @@ impl Parameter {
             self.bounds()
         })
     }
-    fn index(self, effect: bool) -> usize {
+    pub(crate) fn index(self, effect: bool) -> usize {
         if effect {
             match self {
                 Self::Cutoff => 0,
@@ -639,6 +639,12 @@ pub struct SampleData {
 // Patterns remain inline; boxing them would deallocate on the audio thread.
 #[allow(clippy::large_enum_variant)]
 pub enum AudioCommand {
+    VoiceParam {
+        id: usize,
+        voice: usize,
+        parameter: Parameter,
+        control: Control,
+    },
     PatternCreate {
         id: u16,
         initial: Arc<crate::live_patterns::Initial>,
@@ -1290,6 +1296,7 @@ struct SynthSlot {
     sampled_loudness_v: f64,
     routes: Routes,
     filter: [[f64; 4]; 2],
+    filter_per_note: bool,
 }
 
 impl Default for SynthSlot {
@@ -1305,11 +1312,22 @@ impl Default for SynthSlot {
             sampled_loudness_v: 1.0,
             routes: Routes::default(),
             filter: [[0.0; 4]; 2],
+            filter_per_note: false,
         }
     }
 }
 
 impl SynthSlot {
+    fn enable_filter(&mut self, parameter: Parameter) {
+        if matches!(parameter, Parameter::CutoffV | Parameter::QV) {
+            if !self.config.filter {
+                self.filter_per_note = true;
+            }
+        } else {
+            self.filter_per_note = false;
+        }
+        self.config.filter = true;
+    }
     fn reset(&mut self, config: SynthConfig) {
         self.config = config;
         self.voices.fill(Voice::default());
@@ -1321,14 +1339,25 @@ impl SynthSlot {
         self.sampled_loudness_v = 1.0;
         self.routes = Routes::default();
         self.filter = [[0.0; 4]; 2];
+        self.filter_per_note = false;
     }
-    fn trigger(&mut self, degree: f64, kind: PitchKind, gate: f64, pitch: Pitch, velocity: f64) {
-        let gate = if self.config.use_adsr {
-            self.config.attack + self.config.decay + self.config.sustain_time
-        } else if self.config.sustain > 0.0 {
-            gate.max(self.config.attack + self.config.decay + 1e-6)
+    fn trigger(
+        &mut self,
+        degree: f64,
+        kind: PitchKind,
+        gate: f64,
+        pitch: Pitch,
+        velocity: f64,
+        values: crate::voices::Values,
+    ) {
+        let config = values.config(self.config);
+        let gate = values.get(Parameter::Hold).unwrap_or(gate);
+        let gate = if config.use_adsr {
+            config.attack + config.decay + config.sustain_time
+        } else if config.sustain > 0.0 {
+            gate.max(config.attack + config.decay + 1e-6)
         } else {
-            self.config.attack + self.config.decay + 1e-6
+            config.attack + config.decay + 1e-6
         };
         let frequency = match kind {
             PitchKind::Frequency => degree,
@@ -1360,12 +1389,7 @@ impl SynthSlot {
         voice.loudness_v = self.sampled_loudness_v;
         voice.use_adsr = self.config.use_adsr;
         voice.shape = self.config.shape;
-        voice.envelope = Some([
-            self.config.attack,
-            self.config.decay,
-            self.config.sustain,
-            self.config.release,
-        ]);
+        voice.envelope = Some([config.attack, config.decay, config.sustain, config.release]);
         voice.cutoff_v = self.controls[12].is_some().then_some(self.sampled[2]);
         voice.q_v = self.controls[13].is_some().then_some(self.sampled[3]);
         self.next_voice = (self.next_voice + 1) % self.config.voices;
@@ -1423,9 +1447,10 @@ impl SynthSlot {
         seconds: f64,
         rate: f64,
         bpm: f64,
-        modulation: [f64; 3],
-        frequency_modulated: bool,
+        modulation: ([f64; 3], bool),
+        voice_values: &[crate::voices::Values],
     ) -> [f64; 2] {
+        let (modulation, frequency_modulated) = modulation;
         let gain = self.controls[0]
             .as_mut()
             .map_or(self.config.gain, |control| {
@@ -1443,36 +1468,99 @@ impl SynthSlot {
             .map(|control| control.value_with_tempo(position, seconds, bpm))
             .or(self.config.frequency);
         let mut signals = [0.0; 2];
+        let separate_filter = self.config.voices > 1
+            || self.config.filter_mult > 0.0
+            || self.controls[12].is_some()
+            || self.controls[13].is_some()
+            || voice_values.iter().any(|values| {
+                [Parameter::Cutoff, Parameter::Q, Parameter::FilterMult]
+                    .iter()
+                    .any(|parameter| values.get(*parameter).is_some())
+            });
         for (index, voice) in self.voices[..self.config.voices].iter_mut().enumerate() {
-            let frequency = if frequency_modulated {
+            let values = voice_values[index];
+            let config = values.config(self.config);
+            if let Some(envelope) = &mut voice.envelope {
+                let sustain_time = values
+                    .get(Parameter::SustainTime)
+                    .unwrap_or((voice.gate - envelope[0] - envelope[1]).max(0.0));
+                let edited = [
+                    Parameter::Attack,
+                    Parameter::Decay,
+                    Parameter::Sustain,
+                    Parameter::Hold,
+                    Parameter::SustainTime,
+                ]
+                .iter()
+                .any(|parameter| values.get(*parameter).is_some());
+                for (index, parameter) in [
+                    Parameter::Attack,
+                    Parameter::Decay,
+                    Parameter::Sustain,
+                    Parameter::Release,
+                ]
+                .iter()
+                .enumerate()
+                {
+                    if let Some(value) = values.get(*parameter) {
+                        envelope[index] = value;
+                    }
+                }
+                if edited && voice.use_adsr {
+                    voice.gate = envelope[0] + envelope[1] + sustain_time;
+                } else if edited && envelope[2] == 0.0 {
+                    voice.gate = envelope[0] + envelope[1] + 1e-6;
+                } else if let Some(hold) = values.get(Parameter::Hold) {
+                    voice.gate = hold.max(envelope[0] + envelope[1] + 1e-6);
+                }
+            }
+            if let Some(frequency) = values.get(Parameter::Frequency) {
+                voice.frequency = frequency;
+            }
+            let frequency = if let Some(frequency) = values.get(Parameter::Frequency) {
+                Some(frequency)
+            } else if frequency_modulated {
                 Some((frequency.unwrap_or(voice.frequency) + modulation[2]).clamp(20.0, 10000.0))
             } else {
                 frequency
             };
             let mut value = voice.sample(
-                self.config,
+                config,
                 rate,
                 frequency,
                 self.samples[voice.sample_index].as_deref(),
-            ) * voice.gain_v;
-            if self.config.filter
-                && (voice.cutoff_v.is_some()
-                    || voice.q_v.is_some()
-                    || self.config.filter_mult > 0.0)
-            {
-                let strength =
-                    voice.level * voice.velocity * self.config.loudness * voice.loudness_v;
-                let cutoff = (voice.cutoff_v.unwrap_or(self.config.cutoff)
-                    * (1.0 + self.config.filter_mult * strength))
+            ) * voice.gain_v
+                * values.get(Parameter::Gain).unwrap_or(1.0);
+            if values.get(Parameter::Saturation).is_some() && config.saturation > 0.0 {
+                value = (value * config.saturation.max(1.0)).tanh();
+            }
+            let filter_voice = !self.filter_per_note
+                || voice.cutoff_v.is_some()
+                || voice.q_v.is_some()
+                || [Parameter::Cutoff, Parameter::Q, Parameter::FilterMult]
+                    .iter()
+                    .any(|parameter| values.get(*parameter).is_some());
+            if config.filter && separate_filter && filter_voice {
+                let strength = voice.level * voice.velocity * config.loudness * voice.loudness_v;
+                let cutoff = (if values.dynamic(Parameter::Cutoff) {
+                    config.cutoff
+                } else {
+                    voice.cutoff_v.unwrap_or(config.cutoff)
+                } * (1.0 + config.filter_mult * strength))
                     .clamp(0.0, 1.0);
-                let q = voice.q_v.unwrap_or(self.config.q);
-                value = synth_filter(&mut voice.filter, self.config, value, cutoff, q, rate);
+                let q = if values.dynamic(Parameter::Q) {
+                    config.q
+                } else {
+                    voice.q_v.unwrap_or(config.q)
+                };
+                value = synth_filter(&mut voice.filter, config, value, cutoff, q, rate);
             }
             let voice_pan = if self.config.voices > 1 {
                 (2.0 * index as f64 / (self.config.voices - 1) as f64 - 1.0) * self.config.spread
             } else {
                 0.0
             };
+            let voice_pan = values.get(Parameter::Pan).unwrap_or(voice_pan);
             let balance = if voice_pan == 0.0 {
                 [1.0; 2]
             } else {
@@ -1489,7 +1577,7 @@ impl SynthSlot {
             if self.config.saturation > 0.0 {
                 *signal = (*signal * self.config.saturation.max(1.0)).tanh();
             }
-            if self.config.filter && self.config.filter_mult == 0.0 {
+            if self.config.filter && !separate_filter {
                 *signal = synth_filter(
                     filter,
                     self.config,
@@ -1814,6 +1902,7 @@ pub struct Engine {
     harmony_octave: i32,
     signals: crate::signals::SignalBank,
     patterns: crate::live_patterns::Bank,
+    voice_controls: crate::voices::Bank,
     signal_error: bool,
     signal_routes: Box<[Option<(usize, SequenceTarget, f64)>]>,
 }
@@ -1877,6 +1966,7 @@ impl Engine {
             harmony_octave: 0,
             signals: crate::signals::SignalBank::new(sample_rate),
             patterns: crate::live_patterns::Bank::new(),
+            voice_controls: crate::voices::Bank::new(),
             signal_error: false,
             signal_routes: vec![None; crate::signals::MAX_SIGNALS].into_boxed_slice(),
         })
@@ -1897,6 +1987,7 @@ impl Engine {
         self.signal_routes.fill(None);
         self.signals.reset();
         self.patterns.reset();
+        self.voice_controls.reset();
         for synth in self.synths.iter_mut() {
             synth.pending = None;
             synth.voices.fill(Voice::default());
@@ -1952,7 +2043,10 @@ impl Engine {
                     | SequenceTarget::Tidal { .. }
             ) | (SequenceBody::Chords(_), SequenceTarget::Chord { .. })
                 | (SequenceBody::Harmony(_), SequenceTarget::Harmony)
-                | (SequenceBody::Values(_), SequenceTarget::Param { .. })
+                | (
+                    SequenceBody::Values(_),
+                    SequenceTarget::Param { .. } | SequenceTarget::Voice { .. }
+                )
         ) {
             return Err("Sequence body does not match its target");
         }
@@ -2085,6 +2179,69 @@ impl Engine {
     }
 
     #[inline(never)]
+    fn apply_voice_parameter(
+        &mut self,
+        id: usize,
+        voice: usize,
+        parameter: Parameter,
+        control: &Control,
+    ) -> Result<(), &'static str> {
+        SequenceTarget::Voice {
+            id,
+            voice,
+            parameter,
+        }
+        .validate()?;
+        if voice >= self.synths[id].config.voices {
+            return Err("Voice exceeds the instrument's configured count");
+        }
+        let target = SequenceTarget::Voice {
+            id,
+            voice,
+            parameter,
+        };
+        // Envelope sources use samples; the voice bank validates their converted output each frame.
+        if !parameter.voice_time() {
+            let (min, max) = parameter.voice_bounds()?;
+            match control {
+                Control::Signal(signal) => self.signals.bind_source(*signal, min, max)?,
+                Control::Pattern(pattern) => {
+                    if let Some(signal) = pattern.signal {
+                        self.signals.bind_source(signal, min, max)?;
+                    }
+                }
+                _ => {}
+            }
+        }
+        if let Control::Pattern(pattern) = control {
+            if pattern.note_triggered {
+                return Err("Voice sequences require timed property events");
+            }
+            self.patterns.bind(
+                target,
+                pattern.schedule.number,
+                pattern.binding,
+                (1, pattern.value_count),
+            )?;
+            return self.add_sequence(
+                target,
+                pattern.schedule,
+                SequenceBody::Values(ValueSequence::new(*pattern)),
+            );
+        }
+        if matches!(control, Control::Fade { .. }) {
+            self.control_sequences(target, None, SequenceAction::Stop, 0.0)?;
+        }
+        self.voice_controls
+            .set(id, voice, parameter, control, self.seconds)?;
+        match parameter {
+            Parameter::Cutoff => self.synths[id].voices[voice].cutoff_v = None,
+            Parameter::Q => self.synths[id].voices[voice].q_v = None,
+            _ => {}
+        }
+        Ok(())
+    }
+    #[inline(never)]
     fn apply_parameter(
         &mut self,
         id: usize,
@@ -2157,7 +2314,7 @@ impl Engine {
                     | Parameter::QV
             ) && !self.synths[id].config.filter_locked
             {
-                self.synths[id].config.filter = true;
+                self.synths[id].enable_filter(parameter);
             }
             let target = if index < 16 {
                 &mut self.synths[id].controls[index]
@@ -2338,6 +2495,7 @@ impl Engine {
             AudioCommand::Volume(volume) => self.volume = volume,
             AudioCommand::Create { id, config } => {
                 self.clear_sequences(SequenceTarget::Synth { id })?;
+                self.voice_controls.clear_synth(id);
                 self.extra_controls[id].fill(None);
                 self.synths[id].reset(config);
             }
@@ -2353,6 +2511,7 @@ impl Engine {
                     }
                     SynthSetting::Filter(filter) => {
                         synth.config.filter = filter;
+                        synth.filter_per_note = false;
                         if filter && synth.config.filter_model == 0 {
                             synth.config.filter_model = 3;
                         }
@@ -2366,9 +2525,23 @@ impl Engine {
                     SynthSetting::Spread(value)
                         if value.is_finite() && (0.0..=1.0).contains(&value) =>
                     {
-                        synth.config.spread = value
+                        synth.config.spread = value;
+                        self.voice_controls.clear_pan(id);
+                        for voice in 0..MAX_VOICES {
+                            self.control_sequences(
+                                SequenceTarget::Voice {
+                                    id,
+                                    voice,
+                                    parameter: Parameter::Pan,
+                                },
+                                None,
+                                SequenceAction::Stop,
+                                0.0,
+                            )?;
+                        }
                     }
                     SynthSetting::FilterModel(model) if model <= 4 => {
+                        synth.filter_per_note = false;
                         synth.config.filter_model = model;
                         synth.config.filter = model != 0;
                         synth.config.filter_locked = true;
@@ -2510,7 +2683,14 @@ impl Engine {
                 self.clear_sequences(SequenceTarget::Synth { id })?;
                 self.synths[id].reset(SynthConfig::default());
                 self.extra_controls[id].fill(None);
+                self.voice_controls.clear_synth(id);
             }
+            AudioCommand::VoiceParam {
+                id,
+                voice,
+                parameter,
+                ref control,
+            } => self.apply_voice_parameter(id, voice, parameter, control)?,
             AudioCommand::Param {
                 id,
                 effect,
@@ -2601,6 +2781,15 @@ impl Engine {
             return [0.0; 2];
         }
         let snapshot = self.signals.snapshot();
+        if self
+            .voice_controls
+            .tick(snapshot, self.whole_notes, self.seconds, self.bpm)
+            .is_err()
+        {
+            self.emergency_stop();
+            self.signal_error = true;
+            return [0.0; 2];
+        }
         for synth in self.synths.iter_mut() {
             for control in synth.controls.iter_mut().flatten() {
                 control.resolve_shared(snapshot, self.seconds);
@@ -2636,6 +2825,7 @@ impl Engine {
         let mut sends = [[0.0; 2]; MAX_EFFECTS];
         self.events.fill(None);
         let mut event_count = 0;
+        let mut voice_error = false;
         for index in &self.sequence_order[..self.sequence_count] {
             let sequence = self.sequences[*index]
                 .as_mut()
@@ -2675,39 +2865,64 @@ impl Engine {
                         },
                         self.bpm,
                         Some(&self.patterns),
-                    ) && let SequenceTarget::Param {
-                        id,
-                        effect,
-                        parameter,
-                    } = sequence.target
-                    {
-                        let control = Automation::constant(value);
-                        if effect {
-                            self.effects[id].set_control(parameter, control);
-                        } else {
-                            if matches!(
-                                parameter,
-                                Parameter::Cutoff
-                                    | Parameter::Q
-                                    | Parameter::FilterMult
-                                    | Parameter::CutoffV
-                                    | Parameter::QV
-                            ) && !self.synths[id].config.filter_locked
+                    ) {
+                        if let SequenceTarget::Voice {
+                            id,
+                            voice,
+                            parameter,
+                        } = sequence.target
+                        {
+                            if self
+                                .voice_controls
+                                .set_value(id, voice, parameter, value)
+                                .is_err()
                             {
-                                self.synths[id].config.filter = true;
+                                voice_error = true;
                             }
-                            let index = parameter.index(false);
-                            let target = if index < 16 {
-                                &mut self.synths[id].controls[index]
+                            match parameter {
+                                Parameter::Cutoff => self.synths[id].voices[voice].cutoff_v = None,
+                                Parameter::Q => self.synths[id].voices[voice].q_v = None,
+                                _ => {}
+                            }
+                        } else if let SequenceTarget::Param {
+                            id,
+                            effect,
+                            parameter,
+                        } = sequence.target
+                        {
+                            let control = Automation::constant(value);
+                            if effect {
+                                self.effects[id].set_control(parameter, control);
                             } else {
-                                &mut self.extra_controls[id][index - 16]
-                            };
-                            *target = Some(control);
+                                if matches!(
+                                    parameter,
+                                    Parameter::Cutoff
+                                        | Parameter::Q
+                                        | Parameter::FilterMult
+                                        | Parameter::CutoffV
+                                        | Parameter::QV
+                                ) && !self.synths[id].config.filter_locked
+                                {
+                                    self.synths[id].enable_filter(parameter);
+                                }
+                                let index = parameter.index(false);
+                                let target = if index < 16 {
+                                    &mut self.synths[id].controls[index]
+                                } else {
+                                    &mut self.extra_controls[id][index - 16]
+                                };
+                                *target = Some(control);
+                            }
                         }
                     }
                 }
                 _ => {}
             }
+        }
+        if voice_error {
+            self.emergency_stop();
+            self.signal_error = true;
+            return [0.0; 2];
         }
         let pitch = Pitch {
             root: self.root,
@@ -2997,8 +3212,8 @@ impl Engine {
                 self.seconds,
                 self.sample_rate,
                 self.bpm,
-                modulation,
-                frequency_modulated,
+                (modulation, frequency_modulated),
+                self.voice_controls.rows(id),
             );
             synth.routes.send(signal, &mut sends, &mut mix);
         }
@@ -3083,7 +3298,7 @@ impl Engine {
                         | Parameter::QV
                 ) && !self.synths[id].config.filter_locked
                 {
-                    self.synths[id].config.filter = true;
+                    self.synths[id].enable_filter(parameter);
                 }
                 let index = parameter.index(false);
                 let target = if index < 16 {
@@ -3101,13 +3316,259 @@ impl Engine {
             &mut self.extra_controls[id],
         );
         let gate = gate.unwrap_or(self.synths[id].config.hold);
-        self.synths[id].trigger(degree, kind, gate, pitch, velocity);
+        let values = self.voice_controls.values(id, self.synths[id].next_voice);
+        self.synths[id].trigger(degree, kind, gate, pitch, velocity, values);
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    fn t14_update(engine: &mut Engine, runtime: &mut crate::scripting::Runtime, source: &str) {
+        for command in runtime.evaluate(source).unwrap().audio {
+            engine.apply(command).unwrap();
+        }
+    }
+    #[test]
+    fn t14_voice_edits_preserve_other_notes_and_parent_envelope_snapshots() {
+        let mut runtime = crate::scripting::Runtime::new().unwrap();
+        runtime.set_sample_rate(8000).unwrap();
+        let mut engine = Engine::new(8000).unwrap();
+        t14_update(
+            &mut engine,
+            &mut runtime,
+            "var s=Synth({maxVoices:2,attack:.01,decay:1});s.chord([0,2]);",
+        );
+        for _ in 0..80 {
+            engine.next_frame();
+        }
+        let other = engine.synths[0].voices[1];
+        t14_update(
+            &mut engine,
+            &mut runtime,
+            "s.decay=.2;s.voices[0].decay=4000;s.voices[0].cutoff=.3;s.voices[0].Q=.7;s.voices[0].frequency=700;",
+        );
+        engine.next_frame();
+        assert_eq!(engine.synths[0].voices[0].envelope.unwrap()[1], 0.5);
+        assert_eq!(engine.synths[0].voices[1].envelope, other.envelope);
+        assert_eq!(engine.synths[0].voices[1].frequency, other.frequency);
+        assert_eq!(engine.synths[0].voices[1].filter, other.filter);
+        assert_eq!(engine.synths[0].voices[0].frequency, 700.0);
+        assert!(engine.synths[0].voices[1].age > other.age);
+        assert!(
+            engine.synths[0].voices[0]
+                .filter
+                .iter()
+                .any(|value| *value != 0.0)
+        );
+    }
+    #[test]
+    fn t14_voice_pan_is_independent_and_spread_restores_native_positions() {
+        let mut engine = engine_with_rate(
+            "var s=Synth({maxVoices:2,decay:1,gain:.3});s.voices[0].pan=0;s.note(0);",
+            8000,
+        );
+        for _ in 0..20 {
+            let frame = engine.next_frame();
+            assert!(frame[1].abs() < 1e-12);
+        }
+        assert!(engine.next_frame()[0].abs() > 1e-4);
+        engine
+            .apply(AudioCommand::VoiceParam {
+                id: 0,
+                voice: 1,
+                parameter: Parameter::Pan,
+                control: Control::Value(1.0),
+            })
+            .unwrap();
+        engine
+            .apply(AudioCommand::SynthSetting {
+                id: 0,
+                setting: SynthSetting::Spread(0.25),
+            })
+            .unwrap();
+        assert_eq!(engine.voice_controls.values(0, 0).get(Parameter::Pan), None);
+        let [left, right] = engine.next_frame();
+        assert!(left.abs() > right.abs() && right.abs() > 1e-4);
+        engine
+            .apply(AudioCommand::Param {
+                id: 0,
+                effect: false,
+                parameter: Parameter::Pan,
+                control: Control::Value(1.0),
+            })
+            .unwrap();
+        assert!(engine.next_frame()[0].abs() < 1e-12);
+    }
+    #[test]
+    fn t14_raw_voice_times_follow_device_rate_not_tempo() {
+        for rate in [8000, 48000, 96000] {
+            let mut runtime = crate::scripting::Runtime::new().unwrap();
+            runtime.set_sample_rate(rate).unwrap();
+            let mut engine = Engine::new(rate).unwrap();
+            t14_update(
+                &mut engine,
+                &mut runtime,
+                "var s=Synth({maxVoices:2,attack:Clock.ms(5),decay:1,useADSR:true});s.voices[0].decay=Clock.sampleRate/2;\
+                 s.voices[0].sustain=Clock.sampleRate/4;s.chord([0,2]);",
+            );
+            engine.next_frame();
+            assert_eq!(engine.synths[0].voices[0].envelope.unwrap()[1], 0.5);
+            assert!((engine.synths[0].voices[0].gate - 0.755).abs() < 1e-8);
+            let gate = engine.synths[0].voices[1].gate;
+            t14_update(
+                &mut engine,
+                &mut runtime,
+                "Clock.bpm=240;s.decay=.2;s.sustainTime=.1;",
+            );
+            engine.next_frame();
+            assert_eq!(engine.synths[0].voices[1].gate, gate);
+            assert_eq!(engine.synths[0].voices[0].envelope.unwrap()[1], 0.5);
+        }
+    }
+    #[test]
+    fn t14_per_note_filter_values_win_on_allocation_until_voice_edits() {
+        let mut runtime = crate::scripting::Runtime::new().unwrap();
+        runtime.set_sample_rate(8000).unwrap();
+        let mut engine = Engine::new(8000).unwrap();
+        t14_update(
+            &mut engine,
+            &mut runtime,
+            "var s=Synth({maxVoices:2,decay:1});s.voices[0].cutoff=.2;s.cutoffV=.8;s.QV=.6;s.chord([0,2]);",
+        );
+        engine.next_frame();
+        assert_eq!(engine.synths[0].voices[0].cutoff_v, Some(0.8));
+        assert_eq!(engine.synths[0].voices[1].cutoff_v, Some(0.8));
+        t14_update(
+            &mut engine,
+            &mut runtime,
+            "s.voices[0].cutoff=.3;s.voices[0].Q=.4;",
+        );
+        engine.next_frame();
+        assert_eq!(engine.synths[0].voices[0].cutoff_v, None);
+        assert_eq!(engine.synths[0].voices[0].q_v, None);
+        assert_eq!(engine.synths[0].voices[1].q_v, Some(0.6));
+        t14_update(&mut engine, &mut runtime, "s.cutoffV=.7;s.note(3);");
+        engine.next_frame();
+        assert_eq!(engine.synths[0].voices[0].cutoff_v, Some(0.7));
+        assert_eq!(engine.synths[0].voices[1].cutoff_v, Some(0.8));
+    }
+    #[test]
+    fn t14_enabling_per_note_filters_preserves_unfiltered_active_notes() {
+        let mut runtime = crate::scripting::Runtime::new().unwrap();
+        runtime.set_sample_rate(8000).unwrap();
+        let mut engine = Engine::new(8000).unwrap();
+        t14_update(
+            &mut engine,
+            &mut runtime,
+            "var s=Synth[2]({decay:1});s.note(0);",
+        );
+        for _ in 0..80 {
+            engine.next_frame();
+        }
+        t14_update(&mut engine, &mut runtime, "s.cutoffV=.3;s.QV=.7;s.note(2);");
+        for _ in 0..80 {
+            engine.next_frame();
+        }
+        assert_eq!(engine.synths[0].voices[0].filter, [0.0; 4]);
+        assert!(
+            engine.synths[0].voices[1]
+                .filter
+                .iter()
+                .any(|value| *value != 0.0)
+        );
+        t14_update(&mut engine, &mut runtime, "s.cutoff=.4;");
+        engine.next_frame();
+        assert!(
+            engine.synths[0].voices[0]
+                .filter
+                .iter()
+                .any(|value| *value != 0.0)
+        );
+    }
+    #[test]
+    fn t14_voice_sequences_live_patterns_signals_fades_and_lifecycle() {
+        let mut runtime = crate::scripting::Runtime::new().unwrap();
+        runtime.set_sample_rate(8000).unwrap();
+        let mut engine = Engine::new(8000).unwrap();
+        t14_update(
+            &mut engine,
+            &mut runtime,
+            "var s=Synth[2]();var a=[0,1];s.voices[0].pan.seq(a,1/64);a.reverse();\
+            var g=gen(4000);s.voices[1].decay=g;",
+        );
+        engine.next_frame();
+        assert_eq!(
+            engine.voice_controls.values(0, 0).get(Parameter::Pan),
+            Some(1.0)
+        );
+        assert_eq!(
+            engine.voice_controls.values(0, 1).get(Parameter::Decay),
+            Some(0.5)
+        );
+        t14_update(
+            &mut engine,
+            &mut runtime,
+            "g.p0=2000;s.stop();if(s.voices[0].pan[0].isRunning)throw Error('still running');\
+            s.voices[0].pan[0].start();s.spread(.5);if(s.voices[0].pan[0].isRunning)throw Error('spread did not stop');\
+            if(Number(s.voices[0].pan)!==.25)throw Error('stale pan');",
+        );
+        engine.next_frame();
+        assert_eq!(engine.voice_controls.values(0, 0).get(Parameter::Pan), None);
+        assert_eq!(
+            engine.voice_controls.values(0, 1).get(Parameter::Decay),
+            Some(0.25)
+        );
+        t14_update(
+            &mut engine,
+            &mut runtime,
+            "s.voices[0].pan[0].start();s.voices[0].pan.fade(0,1,Clock.ms(10));",
+        );
+        for _ in 0..81 {
+            engine.next_frame();
+        }
+        assert_eq!(
+            engine.voice_controls.values(0, 0).get(Parameter::Pan),
+            Some(1.0)
+        );
+        t14_update(
+            &mut engine,
+            &mut runtime,
+            "s.voices[0].pan[0].clear();var v=s.voices[0];s.dispose();\
+            var rejected=false;try{v.pan=.5;}catch(e){rejected=true;}if(!rejected)throw Error('stale voice');\
+            var s=Synth[2]();",
+        );
+        assert_eq!(engine.voice_controls.values(0, 0).get(Parameter::Pan), None);
+        assert_eq!(engine.sequence_count, 0);
+    }
+    #[test]
+    fn t14_voice_handles_and_counts_are_bounded_and_read_only() {
+        let mut runtime = crate::scripting::Runtime::new().unwrap();
+        runtime.evaluate("var s=PolySynth({maxVoices:8});if(s.voices!==s.voices||s.voices.length!==8||!Object.isFrozen(s.voices))\
+            throw Error('unstable voices');s.voices.forEach((v,i)=>v.pan=i/7);").unwrap();
+        for source in [
+            "s.maxVoices=9;",
+            "s.voices=[];",
+            "s.voices.push({});",
+            "s.voices[0].unknown=1;",
+            "s.voices[0].pan=2;",
+            "s.voices[0].decay=1000001;",
+            "PolySynth({maxVoices:20});",
+        ] {
+            assert!(runtime.evaluate(source).is_err(), "{source}");
+        }
+        let mut engine = engine_with_rate("Synth[1]().spread(1);", 8000);
+        assert!(
+            engine
+                .apply(AudioCommand::VoiceParam {
+                    id: 0,
+                    voice: 1,
+                    parameter: Parameter::Gain,
+                    control: Control::Value(0.5)
+                })
+                .is_err()
+        );
+    }
     #[test]
     fn direct_and_continuous_pitch_sequences_preserve_values_rests_and_theory_bypass() {
         let mut engine = engine_with_rate(

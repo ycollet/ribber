@@ -151,6 +151,14 @@ pub enum ScriptCommand {
         id: usize,
         setting: SynthSetting,
     },
+    VoiceParam {
+        id: usize,
+        voice: usize,
+        parameter: Parameter,
+        control: RawControl,
+        #[serde(default)]
+        compatibility: Compatibility,
+    },
     Sample {
         id: usize,
         path: PathBuf,
@@ -1400,6 +1408,30 @@ impl Program {
                         effect,
                         parameter,
                         control: control.compile(min, max)?,
+                    })
+                }
+                ScriptCommand::VoiceParam {
+                    id: slot,
+                    voice,
+                    parameter,
+                    control,
+                    compatibility,
+                } => {
+                    id(slot, MAX_SYNTHS, "Voice instrument")?;
+                    id(voice, crate::engine::MAX_VOICES, "Voice")?;
+                    let (min, mut max) = parameter.voice_bounds().map_err(str::to_owned)?;
+                    if matches!(parameter, Parameter::Saturation) {
+                        max = compatibility.saturation_limit();
+                    }
+                    let control = control.compile(min, max)?;
+                    if matches!(&control,Control::Pattern(pattern) if pattern.note_triggered) {
+                        return Err("Voice sequences require timed property events".into());
+                    }
+                    Some(AudioCommand::VoiceParam {
+                        id: slot,
+                        voice,
+                        parameter,
+                        control,
                     })
                 }
                 ScriptCommand::Effect { id: slot, config } => {

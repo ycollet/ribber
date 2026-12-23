@@ -562,6 +562,61 @@ mod tests {
     }
 
     #[test]
+    fn t14_maximum_voice_controls_and_sequences_fit_the_small_audio_stack() {
+        let mut runtime = Runtime::new().unwrap();
+        runtime.set_sample_rate(8000).unwrap();
+        let mut batches = Vec::new();
+        let mut add = |source: &str| {
+            let program = runtime.evaluate(source).unwrap();
+            batches.push(Arc::new(CommandBatch::new(&program.audio).unwrap()));
+        };
+        add("var s=[];var p=gen(.5),g=gen(.02),d=gen(4000);\
+            for(var i=0;i<16;i++)s.push(Synth[8]({gain:.02,decay:1}));");
+        for start in (0..16).step_by(2) {
+            add(&format!(
+                "for(var i={start};i<{};i++)s[i].voices.forEach(v=>{{v.pan=p;v.gain=g;v.decay=d;v.cutoff=p;}});",
+                start + 2
+            ));
+        }
+        for start in [0, 4] {
+            add(&format!(
+                "for(var i={start};i<{};i++)s[i].voices.forEach(v=>v.pan.seq([0,1],1/64));",
+                start + 4
+            ));
+        }
+        add("s.forEach(s=>s.chord([0,1,2,3,4,5,6,7]));");
+        let (mut producer, mut consumer) = RingBuffer::new(16);
+        for batch in &batches {
+            producer.push(batch.clone()).unwrap();
+        }
+        let mut engine = Box::new(Engine::new(8000).unwrap());
+        std::thread::Builder::new()
+            .name("audio-t14-voices".into())
+            .stack_size(128 * 1024)
+            .spawn(move || {
+                let shared = Shared::default();
+                while consumer.slots() > 0 {
+                    consume(&mut consumer, &mut engine, &shared, &mut 0);
+                }
+                assert!(!shared.command_error.load(Ordering::Acquire));
+                let mut peak = 0.0_f32;
+                for _ in 0..2000 {
+                    for value in engine.next_frame() {
+                        assert!(value.is_finite());
+                        peak = peak.max(value.abs());
+                    }
+                }
+                assert!(peak > 1e-6);
+                assert!(!engine.take_signal_error());
+                engine.reset();
+                assert_eq!(engine.next_frame(), [0.0; 2]);
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+        assert!(batches.iter().all(|batch| Arc::strong_count(batch) == 1));
+    }
+    #[test]
     fn maximum_batch_fits_an_audio_thread_stack_and_is_reclaimed_by_the_owner() {
         let (mut producer, mut consumer) = RingBuffer::new(4);
         let commands = vec![AudioCommand::Tempo(150.0); crate::engine::MAX_COMMANDS];

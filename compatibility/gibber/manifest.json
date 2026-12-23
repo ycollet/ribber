@@ -43,6 +43,8 @@
     { "path": "playground/examples/tidal.js", "git_blob": "073ec99b170c6750a7bbf47933110b86ee4f9b3e", "kind": "tutorial", "validation": { "outcome": "unsupported", "diagnostic": "not a callable function", "source_line": 82 } }
   ],
   "annotations": [
+    { "path": "playground/examples/polyphony.js", "kind": "semantic_gap", "tasks": ["T14", "T15"], "detail": "Addressable native voices and sample-based envelopes work. Eight voices remain the limit. Hex still blocks whole-file execution." },
+    { "path": "playground/examples/temporalrecursion.js", "kind": "semantic_gap", "tasks": ["T14", "T29"], "detail": "The Soundfont example requests twenty voices. Native instruments reject counts above eight. Soundfont needs separate implementation and assets." },
     { "path": "playground/examples/pattern.js", "kind": "semantic_gap", "tasks": ["T13"], "detail": "Native transformations preserve array identity and event phase. Worker arrays show manual edits, not scheduled native progress. Slots one to seven hold snapshots." },
     { "path": "playground/examples/random.js", "kind": "semantic_gap", "tasks": ["T12"], "detail": "Seeded native random patterns work. Impossible uniqueness requests fail instead of silently allowing repeats. Native pulsewidth bounds remain unchanged." },
     { "path": "playground/examples/arp.js", "kind": "semantic_gap", "tasks": ["T11"], "detail": "Mutable graphs work. Native note degrees remain bounded to 28. The final amplitude sequence reaches 32." },
@@ -70,6 +72,9 @@
     { "path": "playground/examples/multithreaded.js", "kind": "unsupported_integration", "tasks": ["T26"], "detail": "AudioWorkletProcessor, window, alert, and arbitrary audio-thread callbacks need native alternatives." }
   ],
   "cases": [
+    { "id": "polyphonic-voice-controls", "path": "playground/examples/polyphony.js", "ranges": [[18,22],[45,69]], "coverage": "supported", "validation": { "outcome": "pass" }, "oracle": { "kind": "voice_controls", "pans": [-1,-0.5,0,0.5], "decay_seconds": 0.8571428571428571 } },
+    { "id": "polyphonic-spread-resets-voices", "path": "playground/examples/polyphony.js", "ranges": [[18,22],[72,79]], "coverage": "supported", "validation": { "outcome": "pass" }, "oracle": { "kind": "voice_controls", "pans": [0,0,0,0], "spread": 0.25 } },
+    { "id": "polyphonic-constructor-voice-count", "path": "playground/examples/polyphony.js", "ranges": [[124,134]], "coverage": "supported", "validation": { "outcome": "pass" }, "oracle": { "kind": "audio" } },
     { "id": "live-euclid-transformations", "path": "playground/examples/pattern.js", "ranges": [[24,37]], "coverage": "supported", "validation": { "outcome": "pass" }, "oracle": { "kind": "audio" } },
     { "id": "live-transpose-and-reset", "path": "playground/examples/pattern.js", "ranges": [[44,51]], "coverage": "supported", "validation": { "outcome": "pass" }, "oracle": { "kind": "audio" } },
     { "id": "live-transformation-catalog", "path": "playground/examples/pattern.js", "ranges": [[57,102]], "coverage": "supported", "validation": { "outcome": "pass" }, "oracle": { "kind": "audio" } },

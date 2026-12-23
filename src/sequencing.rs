@@ -31,6 +31,11 @@ impl Schedule {
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(tag = "kind", rename_all = "lowercase", deny_unknown_fields)]
 pub enum SequenceTarget {
+    Voice {
+        id: usize,
+        voice: usize,
+        parameter: Parameter,
+    },
     Pattern {
         id: u16,
         operation: crate::live_patterns::Kind,
@@ -86,7 +91,7 @@ impl SequenceTarget {
             Self::Synth { id } => matches!(target,
                 Self::Note { id: other } | Self::Notef { id: other } | Self::Notec { id: other } | Self::Trigger { id: other } |
                 Self::Chord { id: other } | Self::Tidal { id: other } |
-                Self::Param { id: other, effect: false, .. } if id == other),
+                Self::Param { id: other, effect: false, .. } | Self::Voice{id:other,..} if id == other),
             Self::Effect { id } => matches!(target,
                 Self::Param { id: other, effect: true, .. } if id == other),
             Self::Shape { id } => matches!(target, Self::Graphic { id: other, .. } if id == other),
@@ -96,6 +101,16 @@ impl SequenceTarget {
 
     pub fn validate(self) -> Result<(), &'static str> {
         match self {
+            Self::Voice {
+                id,
+                voice,
+                parameter,
+            } => {
+                if id >= MAX_SYNTHS || voice >= crate::engine::MAX_VOICES {
+                    return Err("Voice target is outside the native slots");
+                }
+                parameter.voice_bounds().map(|_| ())
+            }
             Self::Pattern { id, .. } if usize::from(id) >= crate::live_patterns::MAX_PATTERNS => {
                 Err("Pattern target is outside the native slots")
             }

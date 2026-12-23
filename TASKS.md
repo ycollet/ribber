@@ -418,14 +418,18 @@ See [live patterns](DOCUMENTATION.md#live-patterns) for worker snapshots, lifecy
 
 ### T14: Expose polyphonic voices and per-note controls
 
-- [ ] Add `maxVoices`, `.voices`, `.spread()`, and per-voice pan/control updates.
+- [x] Add `maxVoices`, `.voices`, `.spread()`, and per-voice pan/control updates.
 - [x] Add `loudnessV`, `cutoffV`, and `QV` with actual per-note behavior.
-- [ ] Distinguish bus controls from individual voice controls and their time units.
-- [ ] Review capacity limits for examples requesting more than eight voices.
+- [x] Distinguish bus controls from individual voice controls and their time units.
+- [x] Review capacity limits for examples requesting more than eight voices.
 
 **Example:** `perc.voices.forEach((voice, i) => voice.pan = i * .25)`.
 Basic bounded polyphony and chord sequencing already work.
 T04 now captures `loudnessV`, `cutoffV`, and `QV` separately for each new voice.
+T14 adds stable voice controls, sample-based envelopes, timed sequences, signals, and fades.
+Spread restores individual pans and stops their pan sequences.
+Native instruments still reject counts above eight, including the twenty-voice Soundfont request.
+The unchanged polyphony tutorial selections now cover voice controls, spread resets, and constructor-only counts.
 **Acceptance:** per-note changes affect allocated voices without changing unrelated active notes.
 **Evidence:** [polyphony.js], [intro.js], [temporalrecursion.js].
 **Dependencies:** T02-T06, T08.

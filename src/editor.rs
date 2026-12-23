@@ -152,6 +152,11 @@ pub const COMPLETIONS: &[&str] = &[
 const MEMBERS: &[&str] = &[
     "spread(0.975)",
     "maxVoices",
+    "voices",
+    "voices[0].pan",
+    "voices[0].decay",
+    "voices[0].cutoff",
+    "voices[0].Q",
     "octave",
     "waveform",
     "pulsewidth",
