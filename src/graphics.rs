@@ -14,12 +14,13 @@ use crate::geometry::Uniform;
 
 pub(crate) const FRAME_INTERVAL: Duration = Duration::from_millis(33);
 
-fn preview_size(size: egui::Vec2, pixels_per_point: f32, quality: u32) -> [u32; 2] {
+fn preview_size(size: egui::Vec2, pixels_per_point: f32, quality: u32, fractal: bool) -> [u32; 2] {
     let physical = size * pixels_per_point;
-    let limit = match quality {
-        1 => 384.0,
-        2 => 640.0,
-        _ => 960.0,
+    let tier = quality.clamp(1, 3) as usize - 1;
+    let limit = if fractal {
+        [256.0, 384.0, 512.0][tier]
+    } else {
+        [384.0, 640.0, 960.0][tier]
     };
     let scale = (limit / physical.x.max(physical.y)).min(1.0);
     [
@@ -415,7 +416,12 @@ pub fn show(
         rect,
         SceneCallback {
             uniform: scene.uniform(if scene.visible { time } else { 0.0 }, size.x / size.y)?,
-            size: preview_size(size, ui.ctx().pixels_per_point(), scene.camera.quality),
+            size: preview_size(
+                size,
+                ui.ctx().pixels_per_point(),
+                scene.camera.quality,
+                scene.uses_fractal_budget(),
+            ),
             ctx: ui.ctx().clone(),
             rendered_frames,
         },
@@ -541,6 +547,227 @@ mod tests {
         read_pixels(device, queue, encoder, &texture)
     }
 
+    fn test_scene(source: &str) -> Scene {
+        let program = crate::scripting::Runtime::new()
+            .unwrap()
+            .evaluate(source)
+            .unwrap();
+        let mut world = crate::geometry::World::default();
+        for command in program.graphics {
+            world.apply_at(command, 0.0, 0.0).unwrap();
+        }
+        world.scene
+    }
+
+    fn sample_graph_distances(
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        resources: &GraphicsResources,
+        scene: &Scene,
+        points: &[[f32; 4]],
+    ) -> Vec<f32> {
+        let source = format!(
+            "{}\n{}",
+            include_str!("scene.wgsl"),
+            r#"
+@group(0) @binding(1) var<storage,read> sample_points:array<vec4<f32>>;
+@group(0) @binding(2) var<storage,read_write> sample_distances:array<f32>;
+@compute @workgroup_size(1)
+fn sample_distance(@builtin(global_invocation_id) id:vec3<u32>) {
+    if id.x<arrayLength(&sample_points) {sample_distances[id.x]=graph_distance(sample_points[id.x].xyz);}
+}
+"#
+        );
+        let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("Geometric distance samples"),
+            source: wgpu::ShaderSource::Wgsl(source.into()),
+        });
+        let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: Some("Geometric distance samples"),
+            layout: None,
+            module: &module,
+            entry_point: Some("sample_distance"),
+            compilation_options: Default::default(),
+            cache: None,
+        });
+        let input = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("Geometric sample points"),
+            contents: bytemuck::cast_slice(points),
+            usage: wgpu::BufferUsages::STORAGE,
+        });
+        let size = points.len() as u64 * 4;
+        let output = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("Geometric sample distances"),
+            size,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+            mapped_at_creation: false,
+        });
+        let readback = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("Geometric sample readback"),
+            size,
+            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let bindings = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("Geometric sample bindings"),
+            layout: &pipeline.get_bind_group_layout(0),
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: resources.buffer.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: input.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: output.as_entire_binding(),
+                },
+            ],
+        });
+        queue.write_buffer(
+            &resources.buffer,
+            0,
+            bytemuck::bytes_of(&scene.uniform(0.0, 1.0).unwrap()),
+        );
+        let mut encoder = device.create_command_encoder(&Default::default());
+        {
+            let mut pass = encoder.begin_compute_pass(&Default::default());
+            pass.set_pipeline(&pipeline);
+            pass.set_bind_group(0, &bindings, &[]);
+            pass.dispatch_workgroups(points.len() as u32, 1, 1);
+        }
+        encoder.copy_buffer_to_buffer(&output, 0, &readback, 0, size);
+        read_buffer(device, queue, encoder, &readback)
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|bytes| f32::from_le_bytes(*bytes))
+            .collect()
+    }
+
+    #[test]
+    #[ignore = "requires a working native GPU"]
+    fn t18_native_gpu_distances_and_images_cover_each_geometry_family() {
+        pollster::block_on(async {
+            let (device, queue) = native_device().await;
+            let resources = GraphicsResources::new(&device, wgpu::TextureFormat::Rgba8Unorm);
+            let ground = render_test_scene(
+                &device,
+                &queue,
+                &resources,
+                &test_scene("Sphere().translate(10,10,10).render();"),
+            );
+            type DistanceCase<'a> = (&'a str, &'a [[f32; 4]], &'a [f32]);
+            let cases: &[DistanceCase<'_>] = &[
+                (
+                    "Plane().render();",
+                    &[
+                        [0.0, -1.0, 0.0, 0.0],
+                        [0.0, 0.0, 0.0, 0.0],
+                        [0.0, -2.0, 0.0, 0.0],
+                    ],
+                    &[0.0, 1.0, -1.0],
+                ),
+                (
+                    "Torus82(.5,.1).render();",
+                    &[
+                        [0.5, 0.0, 0.0, 0.0],
+                        [0.6, 0.0, 0.0, 0.0],
+                        [0.55, 0.05, 0.0, 0.0],
+                    ],
+                    &[-0.1, 0.0, -0.04547462],
+                ),
+                (
+                    "Twist(Box(.5,.3,.2),2).render();",
+                    &[
+                        [0.5, 0.0, 0.0, 0.0],
+                        [0.4605305, 0.2, -0.19470917, 0.0],
+                        [0.5526366, 0.2, -0.233651, 0.0],
+                    ],
+                    &[0.0, 0.0, 0.04545455],
+                ),
+                (
+                    "Repeat(Sphere(.1),.5).render();",
+                    &[
+                        [1.0, 0.0, 0.0, 0.0],
+                        [0.125, 0.0, 0.0, 0.0],
+                        [0.25, 0.0, 0.0, 0.0],
+                    ],
+                    &[-0.1, 0.025, 0.15],
+                ),
+                (
+                    "RoundUnion(Sphere(.5).translate(-.5),Sphere(.5).translate(.5),.2).render();",
+                    &[[0.0, 0.0, 0.0, 0.0]],
+                    &[-0.08284272],
+                ),
+                (
+                    "RoundIntersection(Sphere(.5).translate(-.25),Sphere(.5).translate(.25),.2).render();",
+                    &[[0.0, 0.4330127, 0.0, 0.0], [0.5, 0.0, 0.0, 0.0]],
+                    &[0.08284272, 0.25],
+                ),
+                (
+                    "StairsUnion2(Sphere(.5).translate(-.5),Sphere(.5).translate(.5),.5,5).render();",
+                    &[[0.0, 0.0, 0.0, 0.0], [0.5, 0.0, 0.0, 0.0]],
+                    &[-0.2, -0.5],
+                ),
+                (
+                    "Repeat(Twist(Box(.2,.3,.1).translate(.1),1),1).scale(2).translate(1).render();",
+                    &[[3.2, 0.0, 0.0, 0.0], [3.6, 0.0, 0.0, 0.0]],
+                    &[-0.18181819, 0.0],
+                ),
+                (
+                    "Twist(Repeat(Box(.2,.3,.1),1),1).render();",
+                    &[[1.0, 0.2, 0.0, 0.0]],
+                    &[0.04933466],
+                ),
+                (
+                    "Twist(RoundUnion(Sphere(.5).translate(-.5),Sphere(.5).translate(.5),.2),1).render();",
+                    &[[0.0, 0.0, 0.2, 0.0]],
+                    &[-0.0236434],
+                ),
+            ];
+            for (source, points, expected) in cases {
+                let scene = test_scene(source);
+                let samples = sample_graph_distances(&device, &queue, &resources, &scene, points);
+                for (actual, expected) in samples.iter().zip(*expected) {
+                    assert!(
+                        (actual - expected).abs() < 0.00002,
+                        "{source}: {actual} != {expected}"
+                    );
+                }
+                let image = render_test_scene(&device, &queue, &resources, &scene);
+                assert!(image != ground, "{source} must render visible geometry");
+            }
+            for source in [
+                "Julia().render('fractal.low');",
+                "Mandelbulb().render('fractal.low');",
+            ] {
+                let mut scene = test_scene(source);
+                let samples = sample_graph_distances(
+                    &device,
+                    &queue,
+                    &resources,
+                    &scene,
+                    &[[0.0; 4], [4.0, 0.0, 0.0, 0.0]],
+                );
+                assert!(samples.iter().all(|value| value.is_finite()));
+                assert!(
+                    samples[0] < 0.0 && samples[1] > 0.0,
+                    "{source}: {samples:?}"
+                );
+                let image = render_test_scene(&device, &queue, &resources, &scene);
+                assert!(image != ground, "{source} must render visible geometry");
+                scene.nodes[0].parameters[0] = 5.0;
+                assert!(
+                    image != render_test_scene(&device, &queue, &resources, &scene),
+                    "{source} fold must change pixels"
+                );
+            }
+        });
+    }
+
     #[test]
     fn ray_marching_shader_is_valid_wgsl() {
         for source in [include_str!("scene.wgsl"), include_str!("preview.wgsl")] {
@@ -602,17 +829,7 @@ mod tests {
         pollster::block_on(async {
             let (device, queue) = native_device().await;
             let mut resources = GraphicsResources::new(&device, wgpu::TextureFormat::Rgba8Unorm);
-            let scene = |source: &str| {
-                let program = crate::scripting::Runtime::new()
-                    .unwrap()
-                    .evaluate(source)
-                    .unwrap();
-                let mut world = crate::geometry::World::default();
-                for command in program.graphics {
-                    world.apply_at(command, 0.0, 0.0).unwrap();
-                }
-                world.scene
-            };
+            let scene = test_scene;
             let baseline = scene("Sphere().material('white').render();");
             let original = render_test_preview(&device, &queue, &mut resources, &baseline);
             for (setting, source) in [
@@ -723,11 +940,30 @@ mod tests {
 
     #[test]
     fn preview_resolution_is_bounded_at_high_dpi_and_preserves_aspect() {
-        assert_eq!(preview_size(egui::vec2(1000.0, 500.0), 2.0, 1), [384, 192]);
-        assert_eq!(preview_size(egui::vec2(1000.0, 500.0), 2.0, 2), [640, 320]);
-        assert_eq!(preview_size(egui::vec2(500.0, 1000.0), 2.0, 3), [480, 960]);
-        assert_eq!(preview_size(egui::vec2(100.0, 50.0), 1.0, 2), [100, 50]);
-        assert_eq!(preview_size(egui::vec2(1.0, 10000.0), 2.0, 2), [1, 640]);
+        assert_eq!(
+            preview_size(egui::vec2(1000.0, 500.0), 2.0, 1, false),
+            [384, 192]
+        );
+        assert_eq!(
+            preview_size(egui::vec2(1000.0, 500.0), 2.0, 2, false),
+            [640, 320]
+        );
+        assert_eq!(
+            preview_size(egui::vec2(500.0, 1000.0), 2.0, 3, false),
+            [480, 960]
+        );
+        assert_eq!(
+            preview_size(egui::vec2(100.0, 50.0), 1.0, 2, false),
+            [100, 50]
+        );
+        assert_eq!(
+            preview_size(egui::vec2(1.0, 10000.0), 2.0, 2, false),
+            [1, 640]
+        );
+        assert_eq!(
+            preview_size(egui::vec2(1000.0, 500.0), 2.0, 3, true),
+            [512, 256]
+        );
     }
 
     #[test]

@@ -63,8 +63,9 @@ function __ribberResetLighting() {
 }
 function __ribberQuality(value) {
   if(Number.isInteger(value)&&value>=1&&value<=3)return value;
-  const index=["low","med","high"].indexOf(value);
-  if(index<0)throw new RangeError("Render quality supports low, med, high, or integers 1 to 3");
+  const name=typeof value==="string"&&value.startsWith("fractal.")?value.slice(8):value;
+  const index=["low","med","high"].indexOf(name);
+  if(index<0)throw new RangeError("Render quality supports low, med, high, fractal.low/med/high, or integers 1 to 3");
   return index+1;
 }
 function __ribberInstallLighting(graphics) {

@@ -1611,6 +1611,8 @@ impl Runtime {
                 "\n",
                 include_str!("sampler.js"),
                 "\n",
+                include_str!("geometry.js"),
+                "\n",
                 include_str!("lighting.js")
             )))
             .map_err(|error| format!("Cannot initialize JavaScript: {error}"))?;

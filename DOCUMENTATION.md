@@ -1041,7 +1041,7 @@ Its range is -1000 through 1000 radians.
 Integers 1, 2, and 3 select the same levels.
 For example, `Sphere().render(3, false)` selects high quality and disables graphics animation.
 The optional second argument must be a boolean.
-Unsupported values, including `render(10)` and `render("fractal.low")`, fail explicitly.
+Unsupported values, including `render(10)` and `render("fractal.ultra")`, fail explicitly.
 Preview edges have limits of 384/640/960 physical pixels respectively.
 The preview preserves aspect ratio and caches its image between updates.
 It renders approximately 30 times per second at most, except when resized or shown/hidden.
@@ -1053,6 +1053,75 @@ The callback runs in the JavaScript worker approximately 30 times per second.
 Native graphics property sequencing uses the same musical clock as audio.
 Display and subprocess latency mean graphics are not sample-accurate.
 Pause freezes callbacks and musical animation.
+
+### Extended geometry and deformation
+
+Sphere radii range from .05 through four, including the original `Sphere(3)` fractal example.
+`Plane(normal,distance)` defines a plane using a normalized direction and signed offset.
+The default normal is `Vec3(0,1,0)`; the default distance is one.
+For example, `Plane(Vec3(0,1,0),1).render()` places the plane at height -1.
+Plane distances range from -20 through 20.
+Geometry transforms also move and rotate planes.
+`Torus82(radius,thickness)` uses a circular ring with a flattened, square-like cross-section.
+Its default radii are .5 and .1.
+For example, `Torus82([.8,.2]).material("red").render()` accepts an array containing both radii.
+
+`Twist(child,amount)` twists coordinates around the vertical axis.
+Its default amount is one; its range is -8 through eight.
+For example, `var twist = Twist(Box(.5,.3,.2)).render(); twist.amount = gen(2+cycle(.5)*2)` animates the twist.
+`Repeat(child,distance)` repeats a shape throughout space.
+Distance accepts one number or a vector with independent axis spacing.
+Spacing must remain between .05 and four.
+For example, `var repeat = Repeat(Sphere(.1),Vec3(.5,.6,.7)).render(); repeat.distance.x = .8` changes horizontal spacing.
+Repeat and Twist preserve their nesting order and their children's transforms.
+For example, `Repeat(Twist(Box(.2,.3,.1),2),1).render()` repeats an already twisted box.
+Their distance estimates use conservative steps to reduce missed surfaces.
+The renderer also handles cameras inside repeated shapes.
+
+`RoundUnion(a,b,c)` rounds the connection between two shapes.
+For example, `RoundUnion(Sphere().translate(-.5),Box().translate(.5),.2).render()` creates a rounded join.
+`RoundIntersection(a,b,c)` rounds their shared region.
+For example, `RoundIntersection(Sphere(),Box(.8),.1).render()` rounds the intersection.
+`StairsUnion2(...shapes,c,count)` creates stepped joins between two through sixteen shapes.
+For example, `StairsUnion2(Torus82(),Torus82().translate(.3),.5,15).render()` creates fifteen steps.
+Rounding defaults to .2 for rounded operations and ranges from zero through two.
+Stairs require an explicit integer count between one and 32.
+The `.c` property changes rounding: `var join = RoundUnion(Sphere(),Box()); join.c = .1`.
+
+Operations expose stable child handles.
+Binary operations provide `.a` and `.b`; unary operations provide `.a` and `.child`.
+For example, `var join = RoundUnion(Sphere(),Box()); join.b.rotate(30,1,0,0)` edits the existing box.
+Variadic operations form nested binary operations; they preserve each original shape handle.
+Amount, repeat distances, fold, and rounding support direct edits, native signals, and property sequences.
+For example, `twist.amount.seq([0,2],1/4)` sequences twist strength.
+Graphs retain the existing limits of 32 unique nodes, 64 expanded nodes, and sixteen nested levels.
+
+### Native fractals and quality presets
+
+`Julia(fold)` renders a three-dimensional quaternion Julia distance estimate.
+Its default fold is two; fold ranges from zero through sixteen.
+For example, `var julia = Julia().render("fractal.low"); julia.fold = gen(5+cycle(.05))` changes its coefficient.
+`Mandelbulb(fold)` renders a spherical-power fractal distance estimate.
+Its default fold is eight; fold ranges from one through sixteen.
+For example, `var bulb = Mandelbulb().render("fractal.med"); bulb.fold = 5` changes its power.
+These native fractals approximate Gibber's shapes; they do not reproduce its exact formulas.
+Iterations always remain bounded, including when shapes repeat or combine.
+
+Fractal presets reduce marching steps and preview size:
+Fractal geometry also applies these safety limits when you select ordinary quality names.
+
+| Preset | Maximum iterations | Marching steps | Maximum preview edge |
+| --- | --- | --- | --- |
+| `fractal.low` | 6 | 48 | 256 pixels |
+| `fractal.med` | 8 | 64 | 384 pixels |
+| `fractal.high` | 12 | 96 | 512 pixels |
+
+For example, `Mandelbulb().render("fractal.high",false)` selects a detailed, static preview.
+`Graphics.quality = "fractal.low"` selects the same bounded settings.
+Selecting ordinary quality removes the fractal preset: `julia.render("high")`.
+Textures remain T19 work; external sample loading remains T28 work.
+The unchanged graphics introduction and lighting tutorials now validate completely.
+The fractal demonstration's geometry selection works, but its Freesound request still blocks the complete script.
 
 ### Materials, lights, and fog
 

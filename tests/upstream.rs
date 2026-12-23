@@ -128,6 +128,11 @@ struct Case {
 #[derive(Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 enum Oracle {
+    Geometry {
+        kinds: Vec<u32>,
+        #[serde(default)]
+        samples: Vec<[f64; 2]>,
+    },
     SceneSettings {
         #[serde(default)]
         lights: Vec<ribber::lighting::Light>,
@@ -396,6 +401,53 @@ fn world(program: Program) -> World {
 
 fn assert_oracle(case: &Case, oracle: &Oracle, mut runtime: Runtime, program: Program) {
     match oracle {
+        Oracle::Geometry { kinds, samples } => {
+            let mut world = world(program);
+            let check_samples = !samples.is_empty();
+            let default = [[0.0, 0.0], [0.5, 0.0]];
+            let samples = if samples.is_empty() {
+                &default[..]
+            } else {
+                samples.as_slice()
+            };
+            for [seconds, expected] in samples {
+                let (commands, has_onframe) = runtime
+                    .frame(*seconds, *seconds / 2.0, 120.0, 0.8, true)
+                    .unwrap();
+                let update =
+                    Program::from_commands(commands, &root().join("examples"), has_onframe)
+                        .unwrap();
+                if has_onframe {
+                    assert!(
+                        !update.graphics.is_empty(),
+                        "{} must update its child",
+                        case.id
+                    );
+                }
+                for command in update.graphics {
+                    world.apply_at(command, *seconds / 2.0, *seconds).unwrap();
+                }
+                world.tick(*seconds / 2.0, *seconds).unwrap();
+                let uniform = world.scene.uniform(*seconds as f32, 1.0).unwrap();
+                assert_eq!(uniform.settings[0], kinds.len() as f32, "{}", case.id);
+                assert_eq!(
+                    uniform.nodes[..kinds.len()]
+                        .iter()
+                        .map(|node| node.shape[3] as u32)
+                        .collect::<Vec<_>>(),
+                    *kinds,
+                    "{}",
+                    case.id
+                );
+                if check_samples {
+                    assert!(
+                        (f64::from(uniform.nodes[0].shape[0]) - expected).abs() < 1e-6,
+                        "{} at {seconds}",
+                        case.id
+                    );
+                }
+            }
+        }
         Oracle::SceneSettings {
             lights,
             animate,

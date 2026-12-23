@@ -11,7 +11,7 @@ use crate::{
 
 pub const MAX_NODES: usize = 64;
 
-#[derive(Clone, Copy, Debug, Deserialize, Serialize)]
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
 pub enum GeometryKind {
     Sphere,
@@ -21,6 +21,15 @@ pub enum GeometryKind {
     Difference,
     Intersection,
     SmoothUnion,
+    Plane,
+    Torus82,
+    Twist,
+    Repeat,
+    RoundUnion,
+    RoundIntersection,
+    StairsUnion,
+    Julia,
+    Mandelbulb,
 }
 
 impl GeometryKind {
@@ -33,10 +42,31 @@ impl GeometryKind {
             Self::Difference => 4.0,
             Self::Intersection => 5.0,
             Self::SmoothUnion => 6.0,
+            Self::Plane => 7.0,
+            Self::Torus82 => 8.0,
+            Self::Twist => 9.0,
+            Self::Repeat => 10.0,
+            Self::RoundUnion => 11.0,
+            Self::RoundIntersection => 12.0,
+            Self::StairsUnion => 13.0,
+            Self::Julia => 14.0,
+            Self::Mandelbulb => 15.0,
         }
     }
     fn primitive(self) -> bool {
-        matches!(self, Self::Sphere | Self::Box | Self::Torus)
+        matches!(
+            self,
+            Self::Sphere
+                | Self::Box
+                | Self::Torus
+                | Self::Plane
+                | Self::Torus82
+                | Self::Julia
+                | Self::Mandelbulb
+        )
+    }
+    fn domain(self) -> bool {
+        matches!(self, Self::Twist | Self::Repeat)
     }
 }
 
@@ -54,6 +84,8 @@ pub struct GeometryNode {
     pub emission: f32,
     #[serde(default)]
     pub material: crate::lighting::Material,
+    #[serde(default)]
+    pub offset: f32,
     pub children: Vec<u32>,
 }
 
@@ -82,25 +114,60 @@ impl GeometryNode {
             return Err("Geometry rotation must be a normalized quaternion".into());
         }
         for value in self.parameters {
-            bounded(value, 0.0, 2.0, "Geometry parameter")?;
+            bounded(value, -20.0, 32.0, "Geometry parameter")?;
         }
         match self.kind {
-            GeometryKind::Sphere => bounded(self.parameters[0], 0.05, 2.0, "Sphere radius")?,
+            GeometryKind::Sphere => bounded(self.parameters[0], 0.05, 4.0, "Sphere radius")?,
             GeometryKind::Box => {
                 for size in self.parameters {
                     bounded(size, 0.05, 2.0, "Box half-size")?;
                 }
             }
-            GeometryKind::Torus => {
+            GeometryKind::Torus | GeometryKind::Torus82 => {
                 bounded(self.parameters[0], 0.05, 2.0, "Torus radius")?;
                 bounded(self.parameters[1], 0.02, 1.0, "Torus thickness")?;
             }
             GeometryKind::SmoothUnion => bounded(self.parameters[0], 0.01, 2.0, "CSG smoothing")?,
+            GeometryKind::RoundUnion
+            | GeometryKind::RoundIntersection
+            | GeometryKind::StairsUnion => bounded(self.parameters[0], 0.0, 2.0, "CSG rounding")?,
+            GeometryKind::Twist => bounded(self.parameters[0], -8.0, 8.0, "Twist amount")?,
+            GeometryKind::Repeat => {
+                for value in self.parameters {
+                    bounded(value, 0.0, 4.0, "Repeat distance")?;
+                    if value > 0.0 && value < 0.05 {
+                        return Err("Repeat distance must be zero or at least 0.05".into());
+                    }
+                }
+            }
+            GeometryKind::Julia => bounded(self.parameters[0], 0.0, 16.0, "Julia fold")?,
+            GeometryKind::Mandelbulb => bounded(self.parameters[0], 1.0, 16.0, "Mandelbulb fold")?,
+            GeometryKind::Plane => {
+                bounded(self.offset, -20.0, 20.0, "Plane distance")?;
+                if (Vec3::from_array(self.parameters).length_squared() - 1.0).abs() > 0.001 {
+                    return Err("Plane normal must be normalized".into());
+                }
+            }
             _ => {}
         }
-        if self.children.len() != if self.kind.primitive() { 0 } else { 2 } {
+        if matches!(self.kind, GeometryKind::StairsUnion) {
+            bounded(self.parameters[1], 1.0, 32.0, "Stair count")?;
+            if self.parameters[1].fract() != 0.0 {
+                return Err("Stair count must be an integer".into());
+            }
+        }
+        if self.children.len()
+            != if self.kind.primitive() {
+                0
+            } else if self.kind.domain() {
+                1
+            } else {
+                2
+            }
+        {
             return Err(
-                "Primitive geometry requires no children; CSG operations require two".into(),
+                "Primitives require no children, domain operations one, and CSG operations two"
+                    .into(),
             );
         }
         Ok(())
@@ -116,6 +183,7 @@ pub struct Camera {
     pub fog: f32,
     pub quality: u32,
     pub rotation: f32,
+    pub fractal: bool,
 }
 
 impl Default for Camera {
@@ -127,6 +195,7 @@ impl Default for Camera {
             fog: 0.025,
             quality: 2,
             rotation: 0.0,
+            fractal: false,
         }
     }
 }
@@ -203,6 +272,13 @@ pub struct Scene {
     root: Option<u32>,
 }
 
+#[derive(Clone, Copy)]
+struct DomainTransform {
+    matrix: Mat4,
+    scale: f32,
+    link: u32,
+}
+
 impl Default for Scene {
     fn default() -> Self {
         Self {
@@ -220,6 +296,14 @@ impl Default for Scene {
 }
 
 impl Scene {
+    pub(crate) fn uses_fractal_budget(&self) -> bool {
+        self.camera.fractal
+            || self
+                .nodes
+                .iter()
+                .any(|node| matches!(node.kind, GeometryKind::Julia | GeometryKind::Mandelbulb))
+    }
+
     pub fn from_nodes(root: u32, nodes: Vec<GeometryNode>) -> Result<Self, String> {
         if nodes.is_empty() || nodes.len() > 32 {
             return Err("Scenes require 1 to 32 unique nodes".into());
@@ -253,7 +337,7 @@ impl Scene {
     fn compile(
         &self,
         id: u32,
-        parent: Mat4,
+        parent: DomainTransform,
         depth: usize,
         output: &mut Uniform,
         count: &mut usize,
@@ -271,11 +355,22 @@ impl Scene {
             Quat::from_array(node.rotation),
             Vec3::from_array(node.position),
         );
-        let transform = parent * local;
-        let scale = transform.x_axis.truncate().length();
+        let transform = parent.matrix * local;
+        let scale = transform.x_axis.truncate().length() * parent.scale;
         bounded(scale, 0.0001, 10000.0, "Combined geometry scale")?;
-        for child in &node.children {
-            self.compile(*child, transform, depth + 1, output, count)?;
+        if !node.kind.domain() {
+            for child in &node.children {
+                self.compile(
+                    *child,
+                    DomainTransform {
+                        matrix: transform,
+                        ..parent
+                    },
+                    depth + 1,
+                    output,
+                    count,
+                )?;
+            }
         }
         if *count == MAX_NODES {
             return Err("Expanded CSG graph exceeds 64 nodes".into());
@@ -289,7 +384,16 @@ impl Scene {
                 node.kind.code(),
             ],
             color: [node.color[0], node.color[1], node.color[2], node.roughness],
-            extra: [scale, node.parameters[0], node.emission, 0.0],
+            extra: [
+                scale,
+                if matches!(node.kind, GeometryKind::Plane) {
+                    node.offset
+                } else {
+                    node.parameters[0]
+                },
+                node.emission,
+                parent.link as f32,
+            ],
             ambient: Vec3::from_array(node.material.ambient)
                 .extend(node.material.mode as f32)
                 .to_array(),
@@ -304,6 +408,21 @@ impl Scene {
                 .to_array(),
         };
         *count += 1;
+        if node.kind.domain() {
+            // Emit deformations first so children can reference their coordinate chain.
+            let link = *count as u32;
+            self.compile(
+                node.children[0],
+                DomainTransform {
+                    matrix: Mat4::IDENTITY,
+                    scale,
+                    link,
+                },
+                depth + 1,
+                output,
+                count,
+            )?;
+        }
         Ok(())
     }
     pub fn uniform(&self, time: f32, aspect: f32) -> Result<Uniform, String> {
@@ -317,13 +436,13 @@ impl Scene {
         let lens = (self.camera.fov.to_radians() * 0.5).tan();
         let mut output = Uniform::zeroed();
         output.eye = Vec3::from_array(self.camera.position)
-            .extend(1.0)
+            .extend([6.0, 8.0, 12.0][self.camera.quality as usize - 1])
             .to_array();
         output.forward = forward
-            .extend(match self.camera.quality {
-                1 => 48.0,
-                2 => 96.0,
-                _ => 192.0,
+            .extend(if self.uses_fractal_budget() {
+                [48.0, 64.0, 96.0][self.camera.quality as usize - 1]
+            } else {
+                [48.0, 96.0, 192.0][self.camera.quality as usize - 1]
             })
             .to_array();
         output.right = (right * lens * aspect).extend(0.0).to_array();
@@ -356,7 +475,17 @@ impl Scene {
         }
         let mut count = 0;
         if let Some(root) = self.root {
-            self.compile(root, Mat4::IDENTITY, 0, &mut output, &mut count)?;
+            self.compile(
+                root,
+                DomainTransform {
+                    matrix: Mat4::IDENTITY,
+                    scale: 1.0,
+                    link: 0,
+                },
+                0,
+                &mut output,
+                &mut count,
+            )?;
         } else if self.visible {
             bounded(self.radius, 0.05, 2.0, "Sphere radius")?;
             output.nodes[0] = GpuNode {
@@ -384,20 +513,46 @@ pub enum GraphicParameter {
     Y,
     Z,
     Rotation,
+    Amount,
+    DistanceX,
+    DistanceY,
+    DistanceZ,
+    Fold,
+    C,
 }
 
 impl GraphicParameter {
     pub fn bounds(self) -> (f64, f64) {
         match self {
-            Self::Radius | Self::Size => (0.05, 2.0),
+            Self::Radius => (0.05, 4.0),
+            Self::Size => (0.05, 2.0),
             Self::X | Self::Y | Self::Z => (-10.0, 10.0),
             Self::Rotation => (-36000.0, 36000.0),
+            Self::Amount => (-8.0, 8.0),
+            Self::DistanceX | Self::DistanceY | Self::DistanceZ => (0.05, 4.0),
+            Self::Fold => (0.0, 16.0),
+            Self::C => (0.0, 2.0),
         }
     }
     fn apply(self, node: &mut GeometryNode, value: f64) -> Result<(), String> {
         let value = value as f32;
         match self {
-            Self::Radius if matches!(node.kind, GeometryKind::Sphere | GeometryKind::Torus) => {
+            Self::Radius
+                if matches!(
+                    node.kind,
+                    GeometryKind::Sphere | GeometryKind::Torus | GeometryKind::Torus82
+                ) =>
+            {
+                bounded(
+                    value,
+                    0.05,
+                    if matches!(node.kind, GeometryKind::Sphere) {
+                        4.0
+                    } else {
+                        2.0
+                    },
+                    "Radius",
+                )?;
                 node.parameters[0] = value
             }
             Self::Size if matches!(node.kind, GeometryKind::Box) => node.parameters = [value; 3],
@@ -405,6 +560,40 @@ impl GraphicParameter {
             Self::Y => node.position[1] = value,
             Self::Z => node.position[2] = value,
             Self::Rotation => node.rotation = Quat::from_rotation_y(value.to_radians()).to_array(),
+            Self::Amount if matches!(node.kind, GeometryKind::Twist) => node.parameters[0] = value,
+            Self::DistanceX | Self::DistanceY | Self::DistanceZ
+                if matches!(node.kind, GeometryKind::Repeat) =>
+            {
+                let index = match self {
+                    Self::DistanceX => 0,
+                    Self::DistanceY => 1,
+                    _ => 2,
+                };
+                node.parameters[index] = value;
+            }
+            Self::Fold if matches!(node.kind, GeometryKind::Julia | GeometryKind::Mandelbulb) => {
+                bounded(
+                    value,
+                    if matches!(node.kind, GeometryKind::Julia) {
+                        0.0
+                    } else {
+                        1.0
+                    },
+                    16.0,
+                    "Fractal fold",
+                )?;
+                node.parameters[0] = value;
+            }
+            Self::C
+                if matches!(
+                    node.kind,
+                    GeometryKind::RoundUnion
+                        | GeometryKind::RoundIntersection
+                        | GeometryKind::StairsUnion
+                ) =>
+            {
+                node.parameters[0] = value
+            }
             _ => return Err("Graphics property is incompatible with its geometry".into()),
         }
         Ok(())
@@ -419,6 +608,9 @@ impl GraphicParameter {
                 .to_euler(glam::EulerRot::YXZ)
                 .0
                 .to_degrees(),
+            Self::Amount | Self::Fold | Self::C | Self::DistanceX => node.parameters[0],
+            Self::DistanceY => node.parameters[1],
+            Self::DistanceZ => node.parameters[2],
         })
     }
 }
@@ -905,7 +1097,7 @@ mod tests {
     use super::*;
     use crate::scripting::Runtime;
 
-    fn t17_apply(runtime: &mut Runtime, world: &mut World, source: &str, seconds: f64) {
+    fn apply_graphics(runtime: &mut Runtime, world: &mut World, source: &str, seconds: f64) {
         let program = runtime.evaluate(source).unwrap();
         for command in program.graphics {
             world.apply_at(command, seconds / 2.0, seconds).unwrap();
@@ -913,10 +1105,155 @@ mod tests {
     }
 
     #[test]
+    fn t18_domain_links_controls_and_child_handles_survive_live_scene_edits() {
+        let mut runtime = Runtime::new().unwrap();
+        let mut world = World::default();
+        apply_graphics(
+            &mut runtime,
+            &mut world,
+            "leaf=Box(.4);twist=Twist(leaf,1);repeat=Repeat(twist,Vec3(.5,.6,.7));\
+             ru=RoundUnion(repeat,Julia(2),.1).render('fractal.med');",
+            0.0,
+        );
+        let uniform = world.scene.uniform(0.0, 1.0).unwrap();
+        assert_eq!(uniform.settings[0], 5.0);
+        assert_eq!(
+            uniform.nodes[..5]
+                .iter()
+                .map(|node| node.shape[3] as u32)
+                .collect::<Vec<_>>(),
+            [10, 9, 1, 14, 11]
+        );
+        assert_eq!(
+            uniform.nodes[..5]
+                .iter()
+                .map(|node| node.extra[3] as u32)
+                .collect::<Vec<_>>(),
+            [0, 1, 2, 0, 0]
+        );
+        apply_graphics(
+            &mut runtime,
+            &mut world,
+            "if(ru.a!==repeat||repeat.child!==twist||twist.a!==leaf)throw new Error('Lost child identity');\
+             repeat.distance.x=.8;twist.amount=3;ru.c=.2;ru.b.fold=5;ru.a.child.child.size=.2;",
+            0.5,
+        );
+        for (kind, expected) in [
+            (GeometryKind::Twist, 3.0),
+            (GeometryKind::Julia, 5.0),
+            (GeometryKind::RoundUnion, 0.2),
+            (GeometryKind::Box, 0.2),
+        ] {
+            let actual = world
+                .scene
+                .nodes
+                .iter()
+                .find(|node| node.kind == kind)
+                .unwrap();
+            assert_eq!(actual.parameters[0], expected);
+        }
+        apply_graphics(
+            &mut runtime,
+            &mut world,
+            "twist.amount.seq([0,2],1/4);repeat.distance.z=gen(.8+cycle(.5)*.1);ru.b.fold.seq([2,3],1/4);ru.c.seq([.1,.2],1/4);",
+            0.0,
+        );
+        world.tick(0.0, 0.0).unwrap();
+        world.tick(0.25, 0.5).unwrap();
+        let find = |kind| {
+            world
+                .scene
+                .nodes
+                .iter()
+                .find(|node| node.kind == kind)
+                .unwrap()
+                .parameters
+        };
+        assert_eq!(find(GeometryKind::Twist)[0], 2.0);
+        assert_eq!(find(GeometryKind::Julia)[0], 3.0);
+        assert_eq!(find(GeometryKind::RoundUnion)[0], 0.2);
+        assert!((find(GeometryKind::Repeat)[2] - 0.9).abs() < 1e-6);
+        assert_eq!(
+            world.scene.uniform(0.5, 1.0).unwrap().nodes[2].extra[3],
+            2.0
+        );
+    }
+
+    #[test]
+    fn t18_fractal_presets_bound_iterations_steps_and_reset_to_native_quality() {
+        let mut runtime = Runtime::new().unwrap();
+        let mut world = World::default();
+        for (preset, steps, iterations) in
+            [("low", 48.0, 6.0), ("med", 64.0, 8.0), ("high", 96.0, 12.0)]
+        {
+            apply_graphics(
+                &mut runtime,
+                &mut world,
+                &format!("Julia().render('fractal.{preset}');"),
+                0.0,
+            );
+            runtime
+                .evaluate(&format!(
+                    "if(Graphics.quality!=='fractal.{preset}')throw new Error('Wrong preset');"
+                ))
+                .unwrap();
+            assert!(world.scene.camera.fractal);
+            let uniform = world.scene.uniform(0.0, 1.0).unwrap();
+            assert_eq!(uniform.forward[3], steps);
+            assert_eq!(uniform.eye[3], iterations);
+        }
+        apply_graphics(&mut runtime, &mut world, "Sphere(3).render('high');", 0.0);
+        assert!(!world.scene.camera.fractal);
+        assert_eq!(world.scene.uniform(0.0, 1.0).unwrap().forward[3], 192.0);
+        assert_eq!(world.scene.radius, 3.0);
+        apply_graphics(&mut runtime, &mut world, "Julia().render('high');", 0.0);
+        assert!(!world.scene.camera.fractal);
+        assert_eq!(world.scene.uniform(0.0, 1.0).unwrap().forward[3], 96.0);
+    }
+
+    #[test]
+    fn t18_geometry_bounds_and_domain_depth_are_validated_before_rendering() {
+        for source in [
+            "Plane(Vec3(0));",
+            "Plane(Vec3(1),21);",
+            "Torus82([.5]);",
+            "Twist(Box(),9);",
+            "Repeat(Sphere(),Vec3(.01));",
+            "Mandelbulb(.5);",
+            "Julia(17);",
+            "Mandelbulb().fold=0;",
+            "RoundUnion(Sphere(),1);",
+            "RoundIntersection(Sphere(),Sphere(),-1);",
+            "StairsUnion2(Sphere(),Sphere(),.5,0);",
+            "StairsUnion2(Sphere(),Sphere(),.5,1.5);",
+            "Twist(Box()).amount.seq([9],1/4);",
+            "Repeat(Sphere()).distance.w=1;",
+            "Sphere(4.01);",
+            "Julia().render('fractal.ultra');",
+            "let shape=Sphere();for(let i=0;i<17;i++)shape=Twist(shape);shape.render();",
+        ] {
+            assert!(
+                Runtime::new().unwrap().evaluate(source).is_err(),
+                "{source}"
+            );
+        }
+        let program = Runtime::new()
+            .unwrap()
+            .evaluate(
+                "let shape=Sphere();for(let i=0;i<16;i++)shape=Twist(shape,0);shape.render();",
+            )
+            .unwrap();
+        assert_eq!(
+            program.scene.unwrap().uniform(0.0, 1.0).unwrap().settings[0],
+            17.0
+        );
+    }
+
+    #[test]
     fn t17_material_lights_fog_quality_and_camera_reach_native_uniforms() {
         let mut runtime = Runtime::new().unwrap();
         let mut world = World::default();
-        t17_apply(
+        apply_graphics(
             &mut runtime,
             &mut world,
             "var mat=Material('phong',Vec3(.05),Vec3(.5),Vec3(1),8,Vec3(1,50,5));\
@@ -937,7 +1274,7 @@ mod tests {
         assert_eq!(uniform.nodes[0].ambient, [0.05, 0.05, 0.05, 2.0]);
         assert_eq!(uniform.nodes[0].fresnel, [1.0, 50.0, 5.0, 0.0]);
         assert_eq!(uniform.nodes[1].ambient[3], 1.0);
-        t17_apply(
+        apply_graphics(
             &mut runtime,
             &mut world,
             "Graphics.clear();Sphere().material('yellow').render('low');",
@@ -968,14 +1305,14 @@ mod tests {
         }
         world.tick(0.0, 0.0).unwrap();
         let size = world.scene.nodes[0].parameters[0];
-        t17_apply(&mut runtime, &mut world, "Graphics.animate=false;", 2.0);
+        apply_graphics(&mut runtime, &mut world, "Graphics.animate=false;", 2.0);
         let (commands, _) = runtime.frame(4.0, 2.0, 120.0, 0.8, true).unwrap();
         assert!(commands.is_empty());
         world.tick(2.0, 4.0).unwrap();
         assert_eq!(world.scene.nodes[0].parameters[0], size);
         assert_eq!(world.scene.uniform(100.0, 1.0).unwrap().settings[2], 2.0);
         assert!((0..8000).any(|_| engine.next_sample().abs() > 0.001));
-        t17_apply(&mut runtime, &mut world, "Graphics.animate=true;", 4.0);
+        apply_graphics(&mut runtime, &mut world, "Graphics.animate=true;", 4.0);
         let (commands, frame) = runtime.frame(4.0, 2.0, 120.0, 0.8, true).unwrap();
         let program =
             crate::scripting::Program::from_commands(commands, std::path::Path::new("."), frame)
@@ -991,7 +1328,7 @@ mod tests {
     fn t17_graphics_stop_and_clear_preserve_audio_and_retire_effect_handles() {
         let mut runtime = Runtime::new().unwrap();
         let mut world = World::default();
-        t17_apply(
+        apply_graphics(
             &mut runtime,
             &mut world,
             "var b=Box().render();b.size.seq([.5,1],1/4);\
@@ -1007,7 +1344,7 @@ mod tests {
         }
         assert!(!world.scene.settings.animate);
         assert!(world.sequences.iter().all(|entry| !entry.2.running));
-        t17_apply(
+        apply_graphics(
             &mut runtime,
             &mut world,
             "Graphics.animate=true;b.size[0].start();",
@@ -1035,7 +1372,7 @@ mod tests {
             "Material('phong',Vec3(.1),Vec3(.5),Vec3(1),257);",
             "Material('phong',Vec3(.1),Vec3(.5),Vec3(1),8,Vec3(2,50,5));",
             "Sphere().material('unknown');",
-            "Sphere().render('fractal.low');",
+            "Sphere().render('fractal.ultra');",
             "Sphere().render(10,false);",
             "Sphere().render('high',1);",
             "Background(Vec3(-1));",
@@ -1310,6 +1647,7 @@ mod tests {
             emission: 0.0,
             children: vec![0, 0],
             material: crate::lighting::Material::default(),
+            offset: 0.0,
         };
         assert!(Scene::from_nodes(0, vec![node.clone()]).is_err());
         node.children = vec![1, 2];

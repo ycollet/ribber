@@ -48,47 +48,129 @@ struct Surface {
 // Native graph validation limits depth to 16, so postfix evaluation needs 17 slots.
 const MAX_STACK: u32 = 17u;
 
+fn is_primitive(kind:u32)->bool {
+    return kind<3u || kind==7u || kind==8u || kind>=14u;
+}
+
+fn fractal_distance(point:vec3<f32>,fold:f32,kind:u32)->f32 {
+    var orbit=vec4<f32>(point,0.0);
+    var derivative=1.0;
+    var radius=max(length(orbit),0.000001);
+    let constant=vec4<f32>(-0.35,0.55*cos(fold),0.25*sin(fold),0.15*cos(fold*0.5));
+    for(var index=0u;index<12u;index+=1u) {
+        if index>=u32(scene.eye.w) || radius>4.0 {break;}
+        if kind==14u {
+            derivative*=max(2.0*radius,0.000001);
+            orbit=vec4<f32>(orbit.x*orbit.x-dot(orbit.yzw,orbit.yzw),2.0*orbit.x*orbit.yzw)+constant;
+        } else {
+            let theta=acos(clamp(orbit.z/radius,-1.0,1.0))*fold;
+            let phi=atan2(orbit.y,orbit.x)*fold;
+            let powered=pow(radius,fold);
+            derivative=fold*pow(radius,fold-1.0)*derivative+1.0;
+            orbit=vec4<f32>(powered*vec3<f32>(sin(theta)*cos(phi),sin(theta)*sin(phi),cos(theta))+point,0.0);
+        }
+        radius=max(length(orbit),0.000001);
+    }
+    return 0.5*radius*log(radius)/max(derivative,0.000001);
+}
+
+fn domain_point(node:Node,point:vec3<f32>)->vec4<f32> {
+    var links:array<u32,16>;
+    var count=0u;
+    // Reserve zero so geometry without deformations skips coordinate mapping.
+    var link=u32(node.extra.w);
+    for(var index=0u;index<16u;index+=1u) {
+        if link==0u {break;}
+        links[count]=link-1u;count+=1u;
+        link=u32(scene.nodes[link-1u].extra.w);
+    }
+    var mapped=point;
+    var correction=1.0;
+    for(var index=count;index>0u;index-=1u) {
+        let domain=scene.nodes[links[index-1u]];
+        mapped=(domain.inverse*vec4<f32>(mapped,1.0)).xyz;
+        if u32(domain.shape.w)==9u {
+            let angle=domain.shape.x*mapped.y;
+            let radius=length(mapped.xz);
+            mapped=vec3<f32>(cos(angle)*mapped.x-sin(angle)*mapped.z,mapped.y,sin(angle)*mapped.x+cos(angle)*mapped.z);
+            correction/=1.0+abs(domain.shape.x)*radius;
+        } else {
+            for(var axis=0u;axis<3u;axis+=1u) {
+                let spacing=domain.shape[axis];
+                if spacing>0.0 {mapped[axis]-=spacing*floor(mapped[axis]/spacing+0.5);}
+            }
+        }
+    }
+    return vec4<f32>(mapped,correction);
+}
+
 fn primitive_distance(node:Node,point:vec3<f32>)->f32 {
-    let local=(node.inverse*vec4<f32>(point,1.0)).xyz;
+    let mapped=domain_point(node,point);
+    let local=(node.inverse*vec4<f32>(mapped.xyz,1.0)).xyz;
     var distance=length(local)-node.shape.x;
     let kind=u32(node.shape.w);
     if kind==1u {
         let delta=abs(local)-node.shape.xyz;
         distance=length(max(delta,vec3<f32>(0.0)))+min(max(delta.x,max(delta.y,delta.z)),0.0);
     }
-    if kind==2u {
-        distance=length(vec2<f32>(length(local.xz)-node.shape.x,local.y))-node.shape.y;
+    if kind==2u || kind==8u {
+        let ring=vec2<f32>(length(local.xz)-node.shape.x,local.y);
+        distance=length(ring)-node.shape.y;
+        if kind==8u {distance=pow(dot(pow(abs(ring),vec2<f32>(8.0)),vec2<f32>(1.0)),0.125)-node.shape.y;}
     }
-    return distance*node.extra.x;
+    if kind==7u {distance=dot(local,node.shape.xyz)+node.extra.y;}
+    if kind>=14u {distance=fractal_distance(local,node.shape.x,kind);}
+    return distance*node.extra.x*mapped.w;
 }
 
-fn distance_only(point:vec3<f32>)->f32 {
+fn rounding_radius(node:Node,point:vec3<f32>)->f32 {
+    return node.extra.y*node.extra.x*domain_point(node,point).w;
+}
+
+fn combine_distance(kind:u32,a:f32,b:f32,radius:f32,stairs:f32)->f32 {
+    if kind==4u {return max(a,-b);}
+    if kind==5u {return max(a,b);}
+    if kind==6u {
+        let k=max(radius,0.0001);
+        let blend=clamp(0.5+0.5*(b-a)/k,0.0,1.0);
+        return mix(b,a,blend)-k*blend*(1.0-blend);
+    }
+    if kind==11u {return max(radius,min(a,b))-length(max(vec2<f32>(radius-a,radius-b),vec2<f32>(0.0)));}
+    if kind==12u {return min(-radius,max(a,b))+length(max(vec2<f32>(radius+a,radius+b),vec2<f32>(0.0)));}
+    if kind==13u && radius>0.000001 {
+        let step=radius/stairs;
+        let shifted=b-radius;
+        let phase=shifted-a+step;
+        let wrapped=phase-2.0*step*floor(phase/(2.0*step));
+        return min(min(a,b),0.5*(shifted+a+abs(wrapped-step)));
+    }
+    return min(a,b);
+}
+
+fn graph_distance(point:vec3<f32>)->f32 {
     var stack:array<f32,MAX_STACK>;
     var count=0u;
     for(var index=0u;index<u32(scene.settings.x);index+=1u) {
         let node=scene.nodes[index];
         let kind=u32(node.shape.w);
-        if kind<3u {
+        if kind==9u || kind==10u {continue;}
+        if is_primitive(kind) {
             stack[count]=primitive_distance(node,point);
             count+=1u;
         } else {
             let b=stack[count-1u];
             let a=stack[count-2u];
             count-=1u;
-            var combined=min(a,b);
-            if kind==4u {combined=max(a,-b);}
-            else if kind==5u {combined=max(a,b);}
-            else if kind==6u {
-                let k=max(node.extra.y*node.extra.x,0.0001);
-                let blend=clamp(0.5+0.5*(b-a)/k,0.0,1.0);
-                combined=mix(b,a,blend)-k*blend*(1.0-blend);
-            }
-            stack[count-1u]=combined;
+            stack[count-1u]=combine_distance(kind,a,b,rounding_radius(node,point),node.shape.y);
         }
     }
     var distance=100.0;
     if count>0u {distance=stack[count-1u];}
-    return min(distance,point.y+1.5);
+    return distance;
+}
+
+fn distance_only(point:vec3<f32>)->f32 {
+    return min(graph_distance(point),point.y+1.5);
 }
 
 fn surface(point:vec3<f32>)->Surface {
@@ -97,7 +179,8 @@ fn surface(point:vec3<f32>)->Surface {
     for(var index=0u;index<u32(scene.settings.x);index+=1u) {
         let node=scene.nodes[index];
         let kind=u32(node.shape.w);
-        if kind<3u {
+        if kind==9u || kind==10u {continue;}
+        if is_primitive(kind) {
             stack[count]=Surface(primitive_distance(node,point),node.color,node.extra.z,index);
             count+=1u;
         } else {
@@ -105,20 +188,18 @@ fn surface(point:vec3<f32>)->Surface {
             let a=stack[count-2u];
             count-=1u;
             var combined=a;
-            if kind==3u {
+            if kind==3u || kind==11u || kind==13u {
                 if b.distance<a.distance {combined=b;}
-            } else if kind==4u {
-                combined.distance=max(a.distance,-b.distance);
-            } else if kind==5u {
+            } else if kind==5u || kind==12u {
                 if b.distance>a.distance {combined=b;}
-            } else {
-                let k=max(node.extra.y*node.extra.x,0.0001);
+            } else if kind==6u {
+                let k=max(rounding_radius(node,point),0.0001);
                 let blend=clamp(0.5+0.5*(b.distance-a.distance)/k,0.0,1.0);
-                combined.distance=mix(b.distance,a.distance,blend)-k*blend*(1.0-blend);
                 combined.material=mix(b.material,a.material,blend);
                 combined.emission=mix(b.emission,a.emission,blend);
                 if blend<0.5 {combined.node_index=b.node_index;}
             }
+            combined.distance=combine_distance(kind,a.distance,b.distance,rounding_radius(node,point),node.shape.y);
             stack[count-1u]=combined;
         }
     }
@@ -142,8 +223,8 @@ fn fragment(input:VertexOutput)->@location(0) vec4<f32> {
     for(var step=0u;step<192u;step+=1u) {
         if step>=u32(scene.forward.w){break;}
         let distance=distance_only(origin+ray*travel);
-        if distance<0.001 {hit=true;break;}
-        travel+=distance;
+        if abs(distance)<0.001 {hit=true;break;}
+        travel+=abs(distance);
         if travel>30.0 {break;}
     }
     if !hit {return vec4<f32>(background,1.0);}

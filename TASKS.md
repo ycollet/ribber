@@ -492,7 +492,7 @@ Loading and decoding must remain outside audio callbacks.
 Native materials approximate Gibber lighting, with up to eight point lights and bounded Fresnel controls.
 Blur and depth-threshold inversion process the cached preview.
 Animation controls freeze graphics independently from audio.
-Quality accepts low/med/high or integers one through three; other presets fail explicitly.
+Basic quality accepts low/med/high or integers one through three; T18 adds bounded fractal presets.
 **Acceptance:** settings visibly affect the scene and do not silently ignore render arguments.
 **Verification:** native uniform checks, animation/audio lifecycle tests, unchanged tutorial selections, and GPU pixel comparisons.
 Plane and fractal geometry remain T18 work; postprocessing sequencing remains T20 work.
@@ -501,14 +501,20 @@ Plane and fractal geometry remain T18 work; postprocessing sequencing remains T2
 
 ### T18: Add missing geometry and deformation families
 
-- [ ] Add `Plane`, `Torus82`, `Twist`, and `Repeat`.
-- [ ] Add `RoundUnion`, `RoundIntersection`, and `StairsUnion2`.
-- [ ] Add Julia/Mandelbulb fractals and bounded fractal render settings.
-- [ ] Expose `.amount`, `.distance.x/y/z`, `.fold`, `.c`, and referenced child handles.
+- [x] Add `Plane`, `Torus82`, `Twist`, and `Repeat`.
+- [x] Add `RoundUnion`, `RoundIntersection`, and `StairsUnion2`.
+- [x] Add Julia/Mandelbulb fractals and bounded fractal render settings.
+- [x] Expose `.amount`, `.distance.x/y/z`, `.fold`, `.c`, and referenced child handles.
 
 **Example:** `Repeat(Sphere(.1), .25).render()`.
 Basic sphere/box/torus shapes, transforms, and constructive solid geometry already exist.
+Native domain links preserve nested Repeat/Twist transformations without expanding geometry into repeated copies.
+Fractals use bounded native distance estimates and explicit low/med/high fractal presets.
+Child handles, direct edits, signals, and property sequences preserve live geometry identity.
 **Acceptance:** each new distance function has geometric tests and a bounded native rendering case.
+**Verification:** GPU distance samples and images cover every new family, including nested deformations.
+Unchanged graphics introduction and lighting tutorials validate completely.
+Texture-dependent scripts remain T19 work; remote samples remain T28 work.
 **Evidence:** [graphics.intro.js], [fractal_fun.js], [mapping.js], [meld.js].
 **Dependencies:** T17, T20.
 

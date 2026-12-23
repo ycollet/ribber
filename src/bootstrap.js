@@ -1826,7 +1826,7 @@ function __ribberShape(kind,parameters,children=[]) {
     render(quality,animate){
       const level=quality===undefined?null:__ribberQuality(quality);
       if(animate!==undefined&&typeof animate!=="boolean")throw new TypeError("Render animation requires a boolean");
-      if(level!==null){__ribberCamera.quality=level;__ribberCommitCamera();}
+      if(level!==null){__ribberCamera.quality=level;__ribberCamera.fractal=typeof quality==="string"&&quality.startsWith("fractal.");__ribberCommitCamera();}
       if(animate!==undefined)Graphics.animate=animate;
       __ribberRoot=shape;__ribberCommitScene();return shape;
     },
@@ -1852,14 +1852,26 @@ function __ribberShape(kind,parameters,children=[]) {
       apply(shape);__ribberCommitScene();return shape;
     }
   };
-  function property(object,name,initial,min,max,change) {
+  function property(object,name,initial,min,max,change,targetName=name) {
     __ribberProperty(object,name,initial,min,max,control=>{
       if(control.kind==="value"){change(control.value);__ribberCommitScene();}
-      __ribberCommands.push({op:"graphicparam",id:node.id,property:name,control});
-    },false,{kind:"graphic",id:node.id,property:name});
+      __ribberCommands.push({op:"graphicparam",id:node.id,property:targetName,control});
+    },false,{kind:"graphic",id:node.id,property:targetName});
   }
-  if(kind==="sphere"||kind==="torus")property(shape,"radius",parameters[0],0.05,2,n=>{node.parameters[0]=n;});
+  if(["sphere","torus","torus82"].includes(kind))property(shape,"radius",parameters[0],0.05,kind==="sphere"?4:2,n=>{node.parameters[0]=n;});
   if(kind==="box")property(shape,"size",parameters[0],0.05,2,n=>{node.parameters=[n,n,n];});
+  if(kind==="twist")property(shape,"amount",parameters[0],-8,8,n=>{node.parameters[0]=n;});
+  if(kind==="repeat") {
+    shape.distance={};
+    for(const [index,name] of ["x","y","z"].entries())
+      property(shape.distance,name,parameters[index],.05,4,n=>{node.parameters[index]=n;},"distance"+name);
+    shape.distance=__ribberGuard(shape.distance,"repeat distance");
+  }
+  if(["julia","mandelbulb"].includes(kind))property(shape,"fold",parameters[0],kind==="julia"?0:1,16,n=>{node.parameters[0]=n;});
+  if(["roundunion","roundintersection","stairsunion"].includes(kind))property(shape,"c",parameters[0],0,2,n=>{node.parameters[0]=n;});
+  if(children.length)shape.a=children[0];
+  if(children.length===2)shape.b=children[1];
+  if(children.length===1)shape.child=children[0];
   shape.position={};
   shape.stop=()=>{__ribberStopSequences({kind:"shape",id:node.id});return shape;};
   for(const [index,name] of ["x","y","z"].entries())property(shape.position,name,0,-10,10,n=>{node.position[index]=n;});
@@ -1868,7 +1880,7 @@ function __ribberShape(kind,parameters,children=[]) {
   shape=__ribberGuard(shape,"geometry");
   return shape;
 }
-function Sphere(radius=1){__ribberNumber(radius,"radius",0.05,2);return __ribberShape("sphere",[radius,0,0]);}
+function Sphere(radius=1){__ribberNumber(radius,"radius",0.05,4);return __ribberShape("sphere",[radius,0,0]);}
 function Box(x=1,y=x,z=x){[x,y,z].forEach(n=>__ribberNumber(n,"box half-size",0.05,2));return __ribberShape("box",[x,y,z]);}
 function Torus(radius=0.8,thickness=0.2){__ribberNumber(radius,"radius",0.05,2);__ribberNumber(thickness,"thickness",0.02,1);return __ribberShape("torus",[radius,thickness,0]);}
 function __ribberCombine(kind,a,b,smoothing=0.2){
@@ -1885,7 +1897,7 @@ function Union2(...shapes) {
   return shapes.slice(1).reduce((a,b)=>Union(a,b),shapes[0]);
 }
 
-var __ribberCamera={position:[0,0,5],target:[0,0,0],fov:50,fog:0.025,quality:2,rotation:0};
+var __ribberCamera={position:[0,0,5],target:[0,0,0],fov:50,fog:0.025,quality:2,rotation:0,fractal:false};
 function __ribberCommitCamera(){__ribberCommands.push({op:"camera",camera:{...__ribberCamera,position:__ribberCamera.position.slice(),target:__ribberCamera.target.slice()}});}
 var Graphics={camera:{pos:{},lookAt(x=0,y=0,z=0){__ribberCamera.target=[x,y,z].map(n=>__ribberNumber(n,"camera target",-20,20));__ribberCommitCamera();}}};
 Graphics.clear=()=>{
@@ -1904,8 +1916,8 @@ Object.defineProperty(Graphics.camera,"rotation",{get:()=>__ribberCamera.rotatio
   __ribberCamera.rotation=__ribberNumber(value,"camera rotation",-1000,1000);__ribberCommitCamera();
 }});
 Object.defineProperty(Graphics,"fog",{get:()=>__ribberCamera.fog,set:value=>{__ribberCamera.fog=__ribberNumber(value,"fog",0,1);__ribberCommitCamera();}});
-Object.defineProperty(Graphics,"quality",{get:()=>["low","med","high"][__ribberCamera.quality-1],set:value=>{
-  __ribberCamera.quality=__ribberQuality(value);__ribberCommitCamera();
+Object.defineProperty(Graphics,"quality",{get:()=>(__ribberCamera.fractal?"fractal.":"")+["low","med","high"][__ribberCamera.quality-1],set:value=>{
+  __ribberCamera.quality=__ribberQuality(value);__ribberCamera.fractal=typeof value==="string"&&value.startsWith("fractal.");__ribberCommitCamera();
 }});
 __ribberInstallLighting(Graphics);
 
@@ -1943,7 +1955,8 @@ for(const [name,maximum] of Object.entries({Synth:2,Monosynth:2,FM:2,PolySynth:2
   Sine:1,Pluck:1,Conga:1,PolyConga:1,Kick:2,Snare:2,Hat:1,Drums:1,Sampler:2,
   Delay:2,Reverb:2,Freeverb:2,Filter:1,Distortion:2,BitCrusher:1,Bus2:2,Pattern:1,Euclid:3,lfo:5,sine:3,gen:1,cycle:1,beats:1,
   phasor:3,accum:3,noise:0,sah:3,btof:1,btos:1,stob:1,mstos:1,btoms:1,ms:1,samples:1,time:1,Material:6,Vec3:3,Light:2,Background:1,Fog:2,Blur:1,Invert:1,Sphere:1,Box:3,
-  Torus:2,Union:2,Difference:2,Intersection:2,SmoothUnion:3,rndf:4,rndi:4,Rndf:4,Rndi:4})) {
+  Torus:2,Torus82:2,Plane:2,Twist:2,Repeat:2,Julia:1,Mandelbulb:1,RoundUnion:3,RoundIntersection:3,StairsUnion2:18,
+  Union:2,Difference:2,Intersection:2,SmoothUnion:3,rndf:4,rndi:4,Rndf:4,Rndi:4})) {
   globalThis[name]=__ribberArity(globalThis[name],name,maximum);
 }
 for(const name of ["Synth","Monosynth","FM","PolySynth","PolyFM","PolyMono","Sine","Pluck","Conga","PolyConga"]) {
