@@ -933,6 +933,40 @@ mod tests {
     }
 
     #[test]
+    fn t21_tidal_programs_fit_the_small_audio_stack_at_sequence_capacity() {
+        let mut runtime = Runtime::new().unwrap();
+        let mut engine = Box::new(Engine::new(8000).unwrap());
+        for command in runtime
+            .evaluate("var synths=[];for(var i=0;i<16;i++)synths.push(Synth());")
+            .unwrap()
+            .audio
+        {
+            engine.apply(command).unwrap();
+        }
+        let program=runtime.evaluate("for(var i=0;i<16;i++){synths[i].note.tidal('0*64');\
+            synths[i].gain.tidal('.1 .2*63');synths[i].pan.tidal('.1 .2*63');synths[i].cutoff.tidal('.1 .2*63');}").unwrap();
+        let batch = Arc::new(CommandBatch::new(&program.audio).unwrap());
+        let (mut producer, mut consumer) = RingBuffer::new(4);
+        producer.push(batch.clone()).unwrap();
+        std::thread::Builder::new()
+            .stack_size(128 * 1024)
+            .spawn(move || {
+                let shared = Shared::default();
+                consume(&mut consumer, &mut engine, &shared, &mut 0);
+                assert!(!shared.command_error.load(Ordering::Acquire));
+                for _ in 0..1000 {
+                    assert!(engine.next_frame().iter().all(|sample| sample.is_finite()));
+                }
+                engine.reset();
+                assert_eq!(engine.next_frame(), [0.0; 2]);
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+        assert_eq!(Arc::strong_count(&batch), 1);
+    }
+
+    #[test]
     fn urgent_stop_bypasses_full_queue_and_discards_stale_batches() {
         let (mut producer, mut consumer) = RingBuffer::new(4);
         let program = Runtime::new()

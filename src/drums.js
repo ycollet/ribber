@@ -66,9 +66,10 @@ function __ribberKit(options,electronic) {
       drums.__check();
       if(typeof pattern!=="string")throw new TypeError(name+".tidal expects a pattern string");
       __ribberCheckCommands(voices.length);
+      const seed=__ribberNextSeed();
       voices.forEach((voice,drum)=>{
         __ribberRegisterSequence(voice.note.tidal,{kind:"tidal",id:voice.__id},{number:0,delay:0});
-        __ribberCommands.push({op:"drumtidal",id:voice.__id,drum,kit_size:voices.length,pattern,duration});
+        __ribberCommands.push({op:"drumtidal",id:voice.__id,drum,kit_size:voices.length,pattern,duration,seed});
       });
       return drums;
     },

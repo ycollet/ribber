@@ -14,7 +14,6 @@ use crate::{
     },
     geometry::{Camera, GeometryNode, GraphicParameter, GraphicsCommand, Scene},
     music::{PitchKind, Scale, Tuning, parse_root},
-    patterns,
     sampler::load_sample,
     sequencing::{Schedule, SequenceAction, SequenceTarget},
     signals::{self, RawSignal, Signal},
@@ -35,6 +34,17 @@ pub struct Program {
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(tag = "kind", rename_all = "lowercase", deny_unknown_fields)]
 pub enum RawControl {
+    Tidal {
+        source: String,
+        duration: f64,
+        seed: u32,
+        #[serde(default)]
+        musical_time: bool,
+        #[serde(default = "unit_scale")]
+        scale: f64,
+        #[serde(default)]
+        bias: f64,
+    },
     Value {
         value: f64,
     },
@@ -71,6 +81,10 @@ pub enum RawControl {
         to: f64,
         seconds: f64,
     },
+}
+
+fn unit_scale() -> f64 {
+    1.0
 }
 
 #[derive(Clone, Deserialize, Serialize)]
@@ -269,6 +283,10 @@ pub enum ScriptCommand {
         duration: f64,
         #[serde(default)]
         compatibility: Compatibility,
+        #[serde(default)]
+        seed: u32,
+        #[serde(default)]
+        trigger: bool,
     },
     DrumTidal {
         id: usize,
@@ -277,6 +295,8 @@ pub enum ScriptCommand {
         duration: f64,
         #[serde(default = "default_drum_kit_size")]
         kit_size: usize,
+        #[serde(default)]
+        seed: u32,
     },
     Stop {
         id: usize,
@@ -359,6 +379,55 @@ fn id(value: usize, max: usize, name: &str) -> Result<(), String> {
 impl RawControl {
     pub fn compile(self, min: f64, max: f64) -> Result<Control, String> {
         match self {
+            Self::Tidal {
+                source,
+                duration,
+                seed,
+                musical_time,
+                scale,
+                bias,
+            } => {
+                if !scale.is_finite() || scale <= 0.0 || !bias.is_finite() {
+                    return Err(
+                        "Tidal value mappings require a finite positive scale and finite bias"
+                            .into(),
+                    );
+                }
+                let (low, high) = if musical_time {
+                    (min * 400.0 / 240.0, max * 20.0 / 240.0)
+                } else {
+                    (min, max)
+                };
+                let bounds = ((low - bias) / scale, (high - bias) / scale);
+                let mut tidal = crate::tidal::Program::compile(
+                    &source,
+                    duration,
+                    bounds,
+                    false,
+                    None,
+                    seed,
+                    musical_time,
+                )?;
+                tidal.map_values(scale, bias, (low, high))?;
+                let mut control = Self::Pattern {
+                    values: vec![Some(0.0f64.clamp(min, max))],
+                    durations: vec![duration],
+                    whole_notes: vec![],
+                    schedule: Schedule::default(),
+                    signal: None,
+                    signals: vec![],
+                    signal_indices: vec![],
+                    note_triggered: false,
+                    random: Box::default(),
+                    binding: Box::default(),
+                    gates: vec![],
+                }
+                .compile(min, max)?;
+                if let Control::Pattern(pattern) = &mut control {
+                    pattern.tidal = Some(tidal);
+                }
+                Ok(control)
+            }
             Self::Value { value } => {
                 range(value, min, max, "Property")?;
                 Ok(Control::Value(value))
@@ -461,6 +530,7 @@ impl RawControl {
                     },
                 )?;
                 let mut pattern = ValuePattern {
+                    tidal: None,
                     values: [0.0; MAX_PATTERN],
                     value_count: values.len(),
                     durations: [0.0; MAX_PATTERN],
@@ -595,6 +665,7 @@ fn sequence(
         )?;
     }
     let mut pattern = Sequence {
+        tidal: None,
         notes: [None; MAX_PATTERN],
         note_count: values.len(),
         durations: [0.0; MAX_PATTERN],
@@ -1237,29 +1308,38 @@ impl Program {
                     pattern,
                     duration,
                     compatibility,
+                    seed,
+                    trigger,
                 } => {
                     id(slot, MAX_SYNTHS, "Synth")?;
-                    let (values, durations) = patterns::tidal_with_limit(
-                        &pattern,
-                        duration,
-                        compatibility.degree_limit() as i32,
+                    let bounds = if trigger {
+                        (0.0, compatibility.trigger_limit())
+                    } else {
+                        let limit = compatibility.degree_limit();
+                        (-limit, limit)
+                    };
+                    let tidal = crate::tidal::Program::compile(
+                        &pattern, duration, bounds, !trigger, None, seed, false,
                     )?;
+                    let mut pattern = sequence(
+                        vec![Some(0.0)],
+                        vec![duration],
+                        vec![],
+                        None,
+                        vec![],
+                        compatibility,
+                        PitchKind::Degree,
+                    )?;
+                    pattern.tidal = Some(tidal);
                     Some(AudioCommand::Sequence {
                         id: slot,
                         schedule: Schedule::default(),
-                        target: SequenceTarget::Tidal { id: slot },
-                        pattern: sequence(
-                            values
-                                .into_iter()
-                                .map(|value| value.map(f64::from))
-                                .collect(),
-                            durations,
-                            Vec::new(),
-                            None,
-                            Vec::new(),
-                            compatibility,
-                            PitchKind::Degree,
-                        )?,
+                        target: if trigger {
+                            SequenceTarget::Trigger { id: slot }
+                        } else {
+                            SequenceTarget::Tidal { id: slot }
+                        },
+                        pattern,
                     })
                 }
                 ScriptCommand::DrumTidal {
@@ -1268,26 +1348,33 @@ impl Program {
                     pattern,
                     duration,
                     kit_size,
+                    seed,
                 } => {
                     id(slot, MAX_SYNTHS, "Synth")?;
-                    let (values, durations) =
-                        patterns::drum_tidal_with_kit(&pattern, duration, drum, kit_size)?;
+                    let tidal = crate::tidal::Program::compile(
+                        &pattern,
+                        duration,
+                        (-28.0, 28.0),
+                        true,
+                        Some((drum, kit_size)),
+                        seed,
+                        false,
+                    )?;
+                    let mut pattern = sequence(
+                        vec![Some(0.0)],
+                        vec![duration],
+                        vec![],
+                        None,
+                        vec![],
+                        Compatibility::Native,
+                        PitchKind::Degree,
+                    )?;
+                    pattern.tidal = Some(tidal);
                     Some(AudioCommand::Sequence {
                         id: slot,
                         schedule: Schedule::default(),
                         target: SequenceTarget::Tidal { id: slot },
-                        pattern: sequence(
-                            values
-                                .into_iter()
-                                .map(|value| value.map(f64::from))
-                                .collect(),
-                            durations,
-                            Vec::new(),
-                            None,
-                            Vec::new(),
-                            Compatibility::Native,
-                            PitchKind::Degree,
-                        )?,
+                        pattern,
                     })
                 }
                 ScriptCommand::Stop { id: slot } => {
@@ -1567,6 +1654,44 @@ impl Runtime {
             .runtime_limits_mut()
             .set_loop_iteration_limit(10_000);
         context.runtime_limits_mut().set_recursion_limit(128);
+        context
+            .register_global_builtin_callable(
+                js_string!("__ribberValidateTidal"),
+                4,
+                NativeFunction::from_fn_ptr(|_, args, context| {
+                    let source = args
+                        .first()
+                        .ok_or_else(|| {
+                            JsNativeError::typ().with_message("Tidal source is required")
+                        })?
+                        .to_string(context)?
+                        .to_std_string_escaped();
+                    let number = |index: usize, context: &mut Context| {
+                        args.get(index)
+                            .ok_or_else(|| {
+                                JsNativeError::typ()
+                                    .with_message("Tidal bounds and duration are required")
+                                    .into()
+                            })
+                            .and_then(|value| value.to_number(context))
+                    };
+                    let min = number(1, context)?;
+                    let max = number(2, context)?;
+                    let duration = number(3, context)?;
+                    crate::tidal::Program::compile(
+                        &source,
+                        duration,
+                        (min, max),
+                        false,
+                        None,
+                        0,
+                        false,
+                    )
+                    .map_err(|error| JsNativeError::range().with_message(error))?;
+                    Ok(JsValue::undefined())
+                }),
+            )
+            .map_err(|error| format!("Cannot initialize Tidal validation: {error}"))?;
         context
             .register_global_builtin_callable(
                 js_string!("__ribberSignalBounds"),
@@ -2666,6 +2791,38 @@ mod tests {
             .unwrap();
         assert!(rendered.scene.unwrap().visible);
     }
+    #[test]
+    fn t21_invalid_tidal_controls_preserve_existing_sequence_handles() {
+        assert!(
+            RawControl::Tidal {
+                source: "-2.3333333333333335".into(),
+                duration: 1.0,
+                seed: 0,
+                musical_time: false,
+                scale: 0.3,
+                bias: 0.7
+            }
+            .compile(0.0, 0.0)
+            .is_err()
+        );
+        Runtime::new().unwrap().evaluate(
+            "var s=Synth();s.pan.tidal('0 .5');var old=s.pan[0];\
+             for(var duration of ['1',0,Infinity,NaN]){\
+               var rejected=false;try{s.pan.tidal('0',duration);}catch(e){rejected=true;}\
+               if(!rejected||s.pan[0]!==old||!old.isRunning)throw Error('invalid duration changed a handle');\
+             }\
+             var h=Hat();h.trigger.tidal('.5 .25');var previous=h.trigger[0];\
+             var rejected=false;try{h.trigger.tidal('2');}catch(e){rejected=true;}\
+             if(!rejected||h.trigger[0]!==previous||!previous.isRunning)throw Error('invalid trigger changed a handle');"
+        ).unwrap();
+        let error = Runtime::new()
+            .unwrap()
+            .evaluate("Synth().cutoff.tidal('.45 .95 .325 1.5');")
+            .err()
+            .unwrap();
+        assert!(error.contains("Tidal value 1.5 exceeds [0, 1]"));
+    }
+
     #[test]
     fn patterns_euclid_tidal_presets_and_console_are_available() {
         let program=Runtime::new().unwrap().evaluate("Theory.root='F#3';Theory.mode='dorian';var s=Synth[4]('bassPad');s.note.seq(Pattern([0,2,4]).reverse().rotate(1),Euclid(3,8));console.log('ready',Theory.root);s.note.tidal('0 [2 4] ~ <7 9>');").unwrap();

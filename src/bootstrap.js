@@ -81,6 +81,7 @@ function __ribberPan(control) {
   const signal=expression=>({op:"sub",left:{op:"mul",left:expression,right:{op:"constant",value:2}},
     right:{op:"constant",value:1}});
   switch(control.kind) {
+    case "tidal":return {...control,scale:(control.scale??1)*2,bias:(control.bias??0)*2-1};
     case "value": return {...control,value:control.value*2-1};
     case "lfo": return {...control,modulation:{...control.modulation,
       amplitude:control.modulation.amplitude*2,offset:control.modulation.offset*2-1}};
@@ -103,6 +104,7 @@ function __ribberSetting(object,name,initial,validate,send) {
 function __ribberScaleControl(control,scale) {
   const signal=expression=>({op:"mul",left:expression,right:{op:"constant",value:scale}});
   switch(control.kind) {
+    case "tidal":return {...control,scale:(control.scale??1)*scale,bias:(control.bias??0)*scale};
     case "value":return {...control,value:control.value*scale};
     case "lfo":return {...control,modulation:{...control.modulation,
       amplitude:control.modulation.amplitude*scale,offset:control.modulation.offset*scale}};
@@ -461,6 +463,21 @@ function __ribberProperty(object, name, initial, min, max, send, musicalTime=fal
     return __ribberPublic(object);
   };
   number.seq.stop=__ribberArity(()=>{if(object.__check)object.__check();__ribberStopSequences(target);return __ribberPublic(object);},name+".seq.stop",0);
+  // Build wrappers only when used to preserve worker deadlines for large kits.
+  Object.defineProperty(number,"tidal",{configurable:true,get(){
+    const tidal=__ribberArity((source,duration=1)=>{
+      if(!target||!["param","graphic","voice"].includes(target.kind))throw new TypeError("Tidal requires an audio or graphics property");
+      if(typeof source!=="string")throw new TypeError("Tidal expects a pattern string");
+      if(object.__check)object.__check();
+      duration=__ribberNumber(duration,"Tidal cycle duration",1/64,16);
+      __ribberValidateTidal(source,musicalTime?min*400/240:min,musicalTime?max*20/240:max,duration);
+      __ribberRegisterSequence(number,target,{number:0,delay:0});
+      send(mapControl({kind:"tidal",source,duration,seed:__ribberNextSeed(),musical_time:musicalTime}));
+      return __ribberPublic(object);
+    },name+".tidal",2);
+    Object.defineProperty(number,"tidal",{value:tidal});
+    return tidal;
+  }});
   number.fade = (from=object.__compatibility==="upstream"?0:null,
     to=object.__compatibility==="upstream"?1:null,duration=object.__compatibility==="upstream"?4:1,...extra) => {
     if(extra.length && !(extra.length===1 && extra[0]===0)) {
@@ -1321,7 +1338,7 @@ function __ribberSynth(preset={},options,convertTime=true,name="Synth",catalog=_
   };
   note.tidal=__ribberArity((pattern,duration=1)=>{
     check();__ribberRegisterSequence(note.tidal,{kind:"tidal",id},{number:0,delay:0});
-    __ribberCommands.push({op:"tidal",id,pattern,duration,compatibility});return synth;
+    __ribberCommands.push({op:"tidal",id,pattern,duration,compatibility,seed:__ribberNextSeed()});return synth;
   },"note.tidal",2);
   function chord(values) {
     check(); values=__ribberArray(values,"chord").map(degree);
@@ -1564,6 +1581,14 @@ function __ribberTrigger(synth) {
     return synth;
   };
   trigger.seq.stop=__ribberArity(()=>{synth.__check();__ribberStopSequences({kind:"trigger",id:synth.__id});return synth;},"trigger.seq.stop",0);
+  trigger.tidal=__ribberArity((pattern,duration=1)=>{
+    if(typeof pattern!=="string")throw new TypeError("trigger.tidal expects a pattern string");
+    duration=__ribberNumber(duration,"Tidal cycle duration",1/64,16);
+    __ribberValidateTidal(pattern,0,limits.trigger,duration);
+    synth.__check();__ribberRegisterSequence(trigger,{kind:"trigger",id:synth.__id},{number:0,delay:0});
+    __ribberCommands.push({op:"tidal",id:synth.__id,pattern,duration,compatibility,trigger:true,seed:__ribberNextSeed()});
+    return synth;
+  },"trigger.tidal",2);
   __ribberTarget(synth).trigger=__ribberMethod(trigger,"trigger",1);
   return synth;
 }

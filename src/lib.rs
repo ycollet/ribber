@@ -17,5 +17,6 @@ pub mod scripting;
 pub mod sequencing;
 pub mod signals;
 pub mod texture;
+pub mod tidal;
 mod voices;
 pub mod worker;

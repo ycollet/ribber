@@ -556,11 +556,11 @@ Numeric quality accepts one through three; unsupported values fail explicitly.
 
 ### T21: Expand the Tidal-style pattern language
 
-- [ ] Add `/` slowing, embedded Euclidean rhythms, random `|` branches, and `?` probability.
-- [ ] Support repetition counts used by examples, including `24`.
-- [ ] Add fractional property/trigger patterns; T15 supplies the missing drum tokens.
-- [ ] Preserve nested alternation, subdivision, repetition, rests, and parallel drum branches.
-- [ ] Report out-of-range controls explicitly, including the tutorial's cutoff value `1.5`.
+- [x] Add `/` slowing, embedded Euclidean rhythms, random `|` branches, and `?` probability.
+- [x] Support repetition counts used by examples, including `24`.
+- [x] Add fractional property/trigger patterns; T15 supplies the missing drum tokens.
+- [x] Preserve nested alternation, subdivision, repetition, rests, and parallel drum branches.
+- [x] Report out-of-range controls explicitly, including the tutorial's cutoff value `1.5`.
 
 **Example:** `drums.tidal('[kd, ch(3,8)] [sd, kd(5,9)]')`.
 **Acceptance:** event traces match musical positions without unbounded pattern expansion.
@@ -576,26 +576,34 @@ It provides pattern parsing and time-based event queries.
 Neither library currently loads directly into Ribber.
 This proposal requires investigation, not immediate replacement of the native parser.
 
-- [ ] Compare extending Rust's parser with bundling `tidal.pegjs` inside the existing JavaScript worker.
-- [ ] Identify the parser version used by the pinned Gibber bundle before choosing a dependency revision.
-- [ ] Test the generated parser and its dependencies under Boa without browser globals or Node.js.
-- [ ] Define an adapter from queried pattern events to bounded native audio commands.
-- [ ] Preserve rational event times until conversion into native sample positions.
-- [ ] Define bounded query windows, event limits, look-ahead scheduling, and explicit overload errors.
-- [ ] Test tempo changes, pause/resume, pattern replacement, and clear/reset without duplicate or missed events.
-- [ ] Preserve existing `.tidal(...)` calls and avoid colliding with Ribber's `Pattern(values)` helper.
-- [ ] Compare upstream example event traces against both implementations before selecting a default.
-- [ ] Evaluate TidalJS's pattern-only layer separately if broader transformations are needed.
-- [ ] Keep Rust responsible for sound generation and final scheduling; do not run JavaScript in audio callbacks.
-- [ ] Bundle any accepted library locally; do not add automatic downloads or arbitrary library loading.
-- [ ] Verify licenses for the selected revisions, generated bundles, and dependencies; include required notices.
+- [x] Compare extending Rust's parser with bundling `tidal.pegjs` inside the existing JavaScript worker.
+- [x] Identify the parser version used by the pinned Gibber bundle before choosing a dependency revision.
+- [x] Test the generated parser and its dependencies under Boa without browser globals or Node.js.
+- [x] Define an adapter from queried pattern events to bounded native audio commands.
+- [x] Preserve rational event times until conversion into native sample positions.
+- [x] Define bounded query windows, event limits, look-ahead scheduling, and explicit overload errors.
+- [x] Test tempo changes, pause/resume, pattern replacement, and clear/reset without duplicate or missed events.
+- [x] Preserve existing `.tidal(...)` calls and avoid colliding with Ribber's `Pattern(values)` helper.
+- [x] Compare upstream example event traces against both implementations before selecting a default.
+- [x] Evaluate TidalJS's pattern-only layer separately if broader transformations are needed.
+- [x] Keep Rust responsible for sound generation and final scheduling; do not run JavaScript in audio callbacks.
+- [x] Bundle any accepted library locally; do not add automatic downloads or arbitrary library loading.
+- [x] Verify licenses for the selected revisions, generated bundles, and dependencies; include required notices.
 
 **Proposed example:** `TidalPattern('[0 [1 2]*4 <5 6 7> 8]').query(0, 1)`.
 `TidalPattern` would be a new binding, not an existing Ribber function.
 Both projects declare MIT licensing; verify the complete selected dependency set before distribution.
 **Acceptance:** supported patterns produce correct native event traces offline, without browser audio or a Node.js runtime.
 Integration must preserve worker deadlines, resource bounds, and existing native-pattern behavior.
-**Decision:** choose Rust expansion, a bundled parser adapter, or an optional compatibility backend after the comparison.
+**Decision:** use the independent, bounded MIT-licensed Rust compiler and native cycle queries.
+Pinned Gibber module 265 contains Strudel code without a recoverable semantic version or independent license record.
+The legacy JavaScript bundle needs a utility repair.
+TidalJS's pattern-only layer works under Boa.
+Neither reference engine ships with Ribber.
+See [the documented comparison](DOCUMENTATION.md#javascript-engine-investigation) for revisions, traces, limits, and license findings.
+**Verification:** native sample traces, shared stochastic drum choices, lifecycle tests, and unchanged tutorial selections.
+All 64 sequences fit the existing 128 KiB audio-thread stack.
+The complete introduction validates; the Tidal tutorial explicitly rejects cutoff 1.5 at line 83.
 
 ### T22: Add audio analysis and audiovisual mapping
 

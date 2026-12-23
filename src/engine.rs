@@ -218,6 +218,7 @@ impl Modulation {
 
 #[derive(Clone, Copy, Debug)]
 pub struct Sequence {
+    pub tidal: Option<crate::tidal::Program>,
     pub notes: [Option<f64>; MAX_PATTERN],
     pub note_count: usize,
     pub durations: [f64; MAX_PATTERN],
@@ -283,6 +284,7 @@ pub struct HarmonyPattern {
 
 #[derive(Clone, Copy, Debug)]
 pub struct ValuePattern {
+    pub tidal: Option<crate::tidal::Program>,
     pub values: [f64; MAX_PATTERN],
     pub value_count: usize,
     pub durations: [f64; MAX_PATTERN],
@@ -813,6 +815,7 @@ impl CommandBatch {
 
 #[derive(Clone, Copy)]
 struct RunningSequence {
+    tidal: crate::tidal::Cursor,
     pattern: Sequence,
     note_index: usize,
     duration_index: usize,
@@ -2154,6 +2157,7 @@ impl Engine {
             target,
             schedule,
             SequenceBody::Notes(RunningSequence {
+                tidal: crate::tidal::Cursor::default(),
                 pattern: *pattern,
                 note_index: 0,
                 duration_index: 0,
@@ -3019,6 +3023,26 @@ impl Engine {
                             sequence.target,
                             SequenceTarget::Trigger { .. } | SequenceTarget::Step { .. }
                         );
+                        if let Some(program) = &notes.pattern.tidal {
+                            let step = notes.tidal.next(program);
+                            if let Some(value) =
+                                step.value.filter(|value| !velocity_target || *value > 0.0)
+                            {
+                                let mut degrees = [0.0; MAX_VOICES];
+                                degrees[0] = if velocity_target { 0.0 } else { value };
+                                self.events[event_count] = Some(NoteEvent {
+                                    id,
+                                    degrees,
+                                    kind: PitchKind::Degree,
+                                    count: 1,
+                                    gate: Some(step.span * 240.0 / self.bpm * 0.8),
+                                    velocity: if velocity_target { value } else { 1.0 },
+                                });
+                                event_count += 1;
+                            }
+                            sequence.clock.next_at += step.duration;
+                            continue;
+                        }
                         let (duration, gate) = self.patterns.duration(
                             notes.pattern.binding.timings,
                             &mut notes.random,
@@ -3375,6 +3399,191 @@ impl Engine {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn t21_native_tidal_events_match_pinned_positions_and_fractional_controls() {
+        let mut engine = engine_with_rate(
+            "var s=Synth[8]();s.note.tidal('0 [2 4] ~ <7 9>*2');\
+            s.pan.tidal('0 .5 .99');var h=Hat();h.trigger.tidal('<.5 .35*3 [.5 .25] [.75 .25 .5 .25]>');",
+            8000,
+        );
+        let mut events = Vec::new();
+        let mut hats = Vec::new();
+        for frame in 0..32000 {
+            engine.next_frame();
+            for voice in &engine.synths[0].voices[..8] {
+                if voice.active && (voice.age - 1.0 / 8000.0).abs() < 1e-10 {
+                    events.push((frame, voice.frequency));
+                }
+            }
+            let voice = &engine.synths[1].voices[0];
+            if voice.active && (voice.age - 1.0 / 8000.0).abs() < 1e-10 {
+                hats.push((frame, voice.velocity));
+            }
+        }
+        let expected = [
+            (0, 0),
+            (4000, 2),
+            (6000, 4),
+            (12000, 7),
+            (14000, 9),
+            (16000, 0),
+            (20000, 2),
+            (22000, 4),
+            (28000, 7),
+            (30000, 9),
+        ];
+        assert_eq!(events.len(), expected.len());
+        for ((frame, frequency), (expected_frame, degree)) in events.into_iter().zip(expected) {
+            assert_eq!(frame, expected_frame);
+            assert!(
+                (frequency
+                    - engine
+                        .tuning
+                        .frequency(engine.root, engine.scale, degree, 0))
+                .abs()
+                    < 1e-6
+            );
+        }
+        assert_eq!(
+            hats,
+            [(0, 0.5), (16000, 0.35), (21334, 0.35), (26667, 0.35)]
+        );
+        assert!(
+            (engine.synths[0].controls[1]
+                .as_mut()
+                .unwrap()
+                .value(0.0, 0.0)
+                - 0.99)
+                .abs()
+                < 1e-6
+        );
+    }
+
+    #[test]
+    fn t21_tempo_transport_replacement_and_clear_keep_native_pattern_phase() {
+        let mut runtime = crate::scripting::Runtime::new().unwrap();
+        let mut engine = Engine::new(8000).unwrap();
+        for command in runtime
+            .evaluate("var s=Synth[8]();s.note.tidal('0 2 4 5');")
+            .unwrap()
+            .audio
+        {
+            engine.apply(command).unwrap();
+        }
+
+        for _ in 0..8000 {
+            engine.next_frame();
+        }
+        let position = engine.whole_notes;
+        engine.apply(AudioCommand::Transport(false)).unwrap();
+        for _ in 0..1250 {
+            assert_eq!(engine.next_frame(), [0.0; 2]);
+        }
+        assert_eq!(engine.whole_notes, position);
+        engine.apply(AudioCommand::Tempo(240.0)).unwrap();
+        engine.apply(AudioCommand::Transport(true)).unwrap();
+        let mut events = Vec::new();
+        for frame in 0..4000 {
+            engine.next_frame();
+            for voice in &engine.synths[0].voices[..8] {
+                if voice.active && (voice.age - 1.0 / 8000.0).abs() < 1e-10 {
+                    events.push(frame);
+                }
+            }
+        }
+        assert_eq!(events, [0, 2000]);
+        for command in runtime.evaluate("s.note.tidal('7 9');").unwrap().audio {
+            engine.apply(command).unwrap();
+        }
+        engine.next_frame();
+        assert_eq!(
+            engine
+                .sequences
+                .iter()
+                .flatten()
+                .filter(|sequence| matches!(sequence.target, SequenceTarget::Tidal { .. }))
+                .count(),
+            1
+        );
+        let voice = &engine.synths[0].voices[engine.synths[0].next_voice.wrapping_sub(1) % 8];
+        assert!(
+            (voice.frequency - engine.tuning.frequency(engine.root, engine.scale, 7, 0)).abs()
+                < 1e-6
+        );
+        for command in runtime.evaluate("s.note.tidal[0].stop();").unwrap().audio {
+            engine.apply(command).unwrap();
+        }
+        assert!(
+            !engine
+                .sequences
+                .iter()
+                .flatten()
+                .next()
+                .unwrap()
+                .clock
+                .running
+        );
+        for command in runtime
+            .evaluate("s.note.tidal[0].start();s.note.tidal[0].clear();Gibber.clear();")
+            .unwrap()
+            .audio
+        {
+            engine.apply(command).unwrap();
+        }
+        assert!(engine.sequences.iter().all(Option::is_none));
+        assert_eq!(engine.next_frame(), [0.0; 2]);
+    }
+
+    #[test]
+    fn t21_property_tidal_preserves_upstream_pan_voice_samples_and_musical_time() {
+        let mut runtime = crate::scripting::Runtime::new().unwrap();
+        runtime.set_sample_rate(8000).unwrap();
+        let mut engine = Engine::new(8000).unwrap();
+        for command in runtime
+            .evaluate(
+                "Gibber.compatibility='upstream';var s=Synth();\
+            s.pan.tidal('0 .5 .99');s.decay.tidal('.05 .1');s.voices[0].attack.tidal('80 160');",
+            )
+            .unwrap()
+            .audio
+        {
+            engine.apply(command).unwrap();
+        }
+        engine.next_frame();
+        assert_eq!(
+            engine.synths[0].controls[1]
+                .as_mut()
+                .unwrap()
+                .value(0.0, 0.0),
+            -1.0
+        );
+        assert!((engine.synths[0].config.decay - 0.1).abs() < 1e-10);
+        assert_eq!(
+            engine.voice_controls.values(0, 0).get(Parameter::Attack),
+            Some(0.01)
+        );
+        for _ in 1..8001 {
+            engine.next_frame();
+        }
+        assert_eq!(
+            engine.synths[0].controls[1]
+                .as_mut()
+                .unwrap()
+                .value(0.0, 0.0),
+            0.0
+        );
+        assert!((engine.synths[0].config.decay - 0.2).abs() < 1e-10);
+        assert_eq!(
+            engine.voice_controls.values(0, 0).get(Parameter::Attack),
+            Some(0.02)
+        );
+        engine.apply(AudioCommand::Tempo(240.0)).unwrap();
+        for _ in 0..4001 {
+            engine.next_frame();
+        }
+        assert!((engine.synths[0].config.decay - 0.05).abs() < 1e-10);
+    }
+
     #[test]
     fn t15_steps_play_independent_note_lengths_and_accent_strengths() {
         let mut engine = engine_with_rate(

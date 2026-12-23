@@ -1363,6 +1363,46 @@ mod tests {
     }
 
     #[test]
+    fn t21_fractional_tidal_controls_update_shared_textures_and_survive_snapshots() {
+        let mut runtime = Runtime::new().unwrap();
+        let mut world = World::default();
+        apply_graphics(
+            &mut runtime,
+            &mut world,
+            "s=Sphere().texture('checkers').render();\
+                s.radius.tidal('.5 .75');s.texture.scale.tidal('1 2 [4 10]*2 50');\
+                camera.pos.z.tidal('5 6');Blur().amount.tidal('0 .5');",
+            0.0,
+        );
+        world.tick(0.0, 0.0).unwrap();
+        assert_eq!(world.scene.nodes[0].parameters[0], 0.5);
+        assert_eq!(world.scene.textures[0].unwrap().scale, 1.0);
+        world.tick(0.5, 1.0).unwrap();
+        assert_eq!(world.scene.nodes[0].parameters[0], 0.75);
+        assert_eq!(world.scene.textures[0].unwrap().scale, 4.0);
+        assert_eq!(world.scene.camera.position[2], 6.0);
+        assert_eq!(world.scene.settings.blur, 0.5);
+        apply_graphics(
+            &mut runtime,
+            &mut world,
+            "Background(Vec3(.2));s.rotate(30);",
+            1.0,
+        );
+        assert_eq!(world.scene.nodes[0].parameters[0], 0.75);
+        assert_eq!(world.scene.textures[0].unwrap().scale, 4.0);
+        apply_graphics(&mut runtime, &mut world, "s.radius[0].stop();", 1.0);
+        world.tick(1.0, 2.0).unwrap();
+        assert_eq!(world.scene.nodes[0].parameters[0], 0.75);
+        apply_graphics(
+            &mut runtime,
+            &mut world,
+            "s.radius[0].start();s.radius[0].clear();Graphics.clear();",
+            2.0,
+        );
+        assert!(!world.scene.visible);
+    }
+
+    #[test]
     fn t20_scene_sequences_signals_and_edits_survive_snapshots_and_animation_freeze() {
         let mut runtime = Runtime::new().unwrap();
         let mut world = World::default();

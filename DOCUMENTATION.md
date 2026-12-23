@@ -401,10 +401,137 @@ For example, `synth.loudnessV.seq([0,1])` mutes every other note without removin
 Sample-selection generators follow the same note-triggered rules.
 For example, `drums.pick.seq(gen(beats(4)*drums.length), null)` samples the bank index before each trigger.
 
-The Tidal-style parser supports integer notes, `~` rests, `[]` subdivisions, `<>` alternation, and `*` repetition.
-Pattern expansion has fixed limits.
-For example, `melody.note.tidal("0 ~ [2 4]", 1/4)` combines notes, a rest, and a subdivision.
-It is not full TidalCycles or Gibber's complete pattern language.
+### Tidal-style patterns
+
+Rust compiles mini-notation once and queries bounded musical cycles.
+JavaScript never runs inside audio callbacks.
+This implements selected Gibber examples, not full TidalCycles compatibility.
+
+| Feature | Example |
+| --- | --- |
+| Integer notes, rests, and subdivisions | `synth.note.tidal("0 ~ [2 4]")` |
+| Nested alternation | `synth.note.tidal("<<0 1> 2>")` |
+| Repetition, including 24 | `drums.tidal("<kd*16 kd*24> sd")` |
+| Slowing | `drums.tidal("kd/2")` |
+| Embedded Euclidean rhythms | `drums.tidal("[kd, ch(3,8)] [sd, kd(5,9)]")` |
+| Rotated Euclidean rhythms | `drums.tidal("ch(3,8,1)")` |
+| Random branches | `drums.tidal("[kd*4 | sd*8]")` |
+| Event removal probability | `drums.tidal("[kd?0.2]*16")` |
+| Fractional trigger strengths | `Hat().trigger.tidal(".5 .25")` |
+| Fractional properties | `synth.pan.tidal("0 .5 .99")` |
+| Native graphics properties | `sphere.texture.scale.tidal("1 2 [4 10]*2 50")` |
+
+The optional second argument sets cycle length in whole notes.
+For example, `synth.note.tidal("0 2",1/2)` repeats every half note.
+Fast alternation follows queried musical time, rather than repeating the current alternative.
+For example, `<7 9>*2` plays 7 and then 9 within each cycle.
+Commas combine drum branches, including root-level electronic drum patterns.
+For example, `EDrums().tidal("[kd*4 | kd*8], ch*4")` combines independent branches.
+Scalar property patterns do not support simultaneous values.
+
+`?` removes half the events by default; `?0.2` removes twenty percent.
+Write probability numbers directly after the operator.
+For example, `0? 2` keeps 2 independent from the preceding probability.
+Random choices use captured native seeds.
+All tracks of one drum pattern share decisions.
+For example, `Drums().tidal("[kd | sd]*8")` chooses exactly one instrument per step.
+Probability uses musical onsets, so slowing and acceleration do not reroll duplicated events.
+For example, `0/2?0.5*2` applies one removal decision to each resulting onset.
+These seeds do not reproduce upstream JavaScript random streams.
+
+Property values use their existing limits.
+For example, `synth.cutoff.tidal(".45 .95 .325 1.5")` explicitly rejects 1.5.
+Properties measured in whole notes convert values using the current native tempo.
+For example, `synth.decay.tidal(".05 .1")` follows tempo changes.
+Zero trigger strength means silence; zero property values remain ordinary values.
+
+Sequences retain existing stop, start, clear, and replacement behavior.
+For example, `synth.pan[0].stop().start().clear()` controls its property pattern.
+Note patterns retain `synth.note.tidal[0]`; trigger patterns use `hat.trigger[0]`.
+Transport pause preserves pattern phase, and tempo changes preserve musical positions.
+For example, `Clock.bpm=240` speeds up an already running pattern.
+
+#### Native query bounds
+
+Each query covers one logical cycle and emits at most 64 events.
+Native cursors query the next onset without speculative look-ahead.
+Fractional positions stay rational until native scheduling converts durations to its musical clock.
+Rational positions store an integer numerator and denominator.
+For example, `0(3,8)` starts at zero, three eighths, and three quarters.
+Queries retain onsets; existing voices and scalar values continue across later windows.
+For example, `0/2` does not create a second onset during its second cycle.
+The audio engine delivers each due onset on the first matching sample.
+Graphics processes at most 64 overdue cursor steps per frame and resumes remaining work on later frames.
+For example, delayed graphics frames remain bounded instead of expanding every missed cycle.
+
+Sources allow 2048 bytes, 64 compiled nodes, and 16 nesting levels.
+Counts range from 1 through 64; deterministic periods cannot exceed 16 cycles.
+Cycle lengths range from 1/64 through 16 whole notes.
+Each subdivision must remain at least 1/1024 whole notes.
+The combined onset grid follows the same spacing limit across every possible branch.
+For example, `kd(1,64,1), kd(1,63,1)` rejects an excessively fine shared grid.
+This conservative check can reject individually safe branches with incompatible subdivisions.
+Rational resolution cannot exceed 65536 subdivisions per logical cycle.
+Queries allow at most 4096 node and slot visits, including silent Euclidean patterns.
+Compilation reports excessive events, periods, nesting, resolution, or query work explicitly.
+For example, `synth.note.tidal("0*64*64")` fails before audio scheduling.
+For example, `synth.note.tidal("0(0,64)/16*64")` exceeds the query work limit despite producing no sound.
+Slowed notes retain their stretched gate timing without retriggering at cycle boundaries.
+Notes use the existing eighty-percent native gate duration.
+For example, `0/2` triggers once every two cycles.
+
+#### JavaScript engine investigation
+
+The default remains the independent MIT-licensed Rust implementation.
+No JavaScript pattern engine ships, loads, or downloads automatically.
+`Pattern(values)` remains unchanged; the proposed `TidalPattern` binding does not exist.
+
+The pinned Gibber revision is `f4ec1cce11134ca793eb82b2d73d600b5834f4b2`.
+Browserify packages JavaScript modules into a single file.
+Module 265 contains a self-contained Strudel mini-notation engine, not the older `tidal.pegjs` backend.
+No semantic package version could be recovered for that module.
+SHA-256 is a cryptographic fingerprint of file contents.
+The complete pinned bundle has SHA-256 `60c6c18c4a3599d1b0777d6b9ba7febef15391c1976d1fca888149f0f1b50957`.
+That revision and module number identify the tested reference without guessing a package version.
+
+| Reference | Revision | Boa result |
+| --- | --- | --- |
+| Pinned Gibber module 265 | Gibber revision above | Queries run with CommonJS exports and an explicit `String.prototype.substr` compatibility function |
+| `gibber-cc/tidal.pegjs` 0.0.1 | `d7616d423a9c2c4d3a149079aab4fe5e46dd7683` | Verbatim bundle fails parsing; a utility-only regular-expression repair enables queries |
+| `hexplus/tidaljs` 1.0.0 | `c56240fab0597341f57b72b756721e3db905d792` | Pattern-only initialization and queries run without browser audio or Node |
+
+The investigation used Boa's 10000-iteration and 128-recursion limits.
+CommonJS is a module format that supplies export objects.
+For example, TidalJS evaluated `sound("bd [sn sn]").query(0,1)` without initializing audio.
+The legacy bundle includes `fraction.js`, `bjork`, seeded randomness, and Node utility code.
+Its package entry also references a missing generated parser file.
+Bundling only its standalone distribution avoids those imports, but still requires the documented utility repair.
+
+All three queried references agree on subdivisions, fast alternation, and the tested Euclidean onset positions.
+For example, `0 [2 4] ~ <7 9>*2` produces onsets at `0,1/4,3/8,3/4,7/8` each cycle.
+Rust matches those positions and verifies their native sample delivery.
+All three references also match the unchanged tutorial's `0 [1 2]*2 <4 3>*2 5` pattern.
+For example, its second and third notes start at one quarter and five sixteenths.
+The legacy engine reports a shortened whole span for `0/2`.
+Pinned Gibber, TidalJS, and Rust retain its two-cycle span.
+Rust also verifies shared stochastic drum choices, probability boundaries, and nested repetition.
+Random output streams differ between implementations; they do not promise identical random traces.
+
+A future queried-event adapter would normalize values and rational whole/part arcs before publishing native commands.
+It would reject more than 64 events per cycle and restrict query windows to one cycle.
+For example, an event at `3/8` becomes a native onset at three eighths of the configured cycle.
+No browser audio layer or JavaScript callback would participate in final scheduling.
+This proposal does not introduce an arbitrary library-loading interface.
+
+Both investigated JavaScript packages declare MIT, but declarations alone do not establish every generated bundle's provenance.
+The Strudel project declares AGPL-3.0; the pinned vendored module lacks a recoverable independent license record.
+Therefore, Ribber does not redistribute these reference sources or adopt their transitive dependencies.
+The selected implementation uses Ribber's existing MIT license and introduces no third-party engine notices.
+Research copies remained outside the repository.
+The ignored `tests/tidal_reference.rs` harness requires explicitly supplied local sources and probe expressions.
+For example, set `RIBBER_TIDAL_REFERENCE` and `RIBBER_TIDAL_PROBE` before running that ignored test.
+Run `cargo test --test tidal_reference -- --ignored --nocapture` to evaluate an explicitly supplied local reference.
+`RIBBER_TIDAL_FIX_LEGACY=1` explicitly enables the investigation-only compatibility repairs.
 
 ### Random values and patterns
 
@@ -845,8 +972,8 @@ Brackets subdivide time; commas combine parallel patterns.
 For example, `drums.tidal("kd [oh, cp]")` plays open hat and clap together on the second step.
 The kit's `.fx` collection applies shared effects to its instruments.
 For example, `drums.fx.add(Reverb("space"))` adds a shared reverb.
-Fractional trigger/property Tidal and advanced operators remain separate work.
-For example, `hat.trigger.tidal(".5 .25")` remains unsupported.
+Fractional trigger/property Tidal and the documented bounded operators run on the native clock.
+For example, `hat.trigger.tidal(".5 .25")` alternates native trigger strengths.
 
 #### Hexadecimal rhythms
 

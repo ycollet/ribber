@@ -237,6 +237,7 @@ impl SequenceClock {
 
 #[derive(Clone, Copy, Debug)]
 pub struct ValueSequence {
+    tidal: crate::tidal::Cursor,
     pub pattern: ValuePattern,
     index: usize,
     rhythm: usize,
@@ -255,6 +256,7 @@ impl ValueSequence {
     }
     pub fn new(pattern: ValuePattern) -> Self {
         Self {
+            tidal: crate::tidal::Cursor::default(),
             pattern,
             index: 0,
             rhythm: 0,
@@ -384,6 +386,24 @@ impl ValueSequence {
         self.advance(seconds);
         if self.pattern.note_triggered || !clock.due(position, seconds, bpm, grid) {
             return None;
+        }
+        if let Some(program) = &self.pattern.tidal {
+            let mut value = None;
+            for _ in 0..MAX_PATTERN {
+                if position + 1e-10 < clock.next_at {
+                    break;
+                }
+                let step = self.tidal.next(program);
+                if let Some(current) = step.value {
+                    value = Some(if program.musical_time {
+                        current * 240.0 / bpm
+                    } else {
+                        current
+                    });
+                }
+                clock.next_at += step.duration;
+            }
+            return value;
         }
         let cycle: f64 = self.pattern.durations[..self.pattern.duration_count]
             .iter()
