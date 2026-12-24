@@ -5,6 +5,27 @@ fn cli() -> Command {
 }
 
 #[test]
+fn native_video_examples_validate_through_the_isolated_cli_worker() {
+    for name in ["native-p5.js", "native-hydra.js"] {
+        let output = cli()
+            .arg("check")
+            .arg(
+                std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                    .join("examples")
+                    .join(name),
+            )
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{name}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(String::from_utf8_lossy(&output.stdout).contains("graphics update: true"));
+    }
+}
+
+#[test]
 fn demo_checks_and_renders_real_audio_without_a_device() {
     let directory = tempfile::tempdir().unwrap();
     let script = directory.path().join("demo.js");

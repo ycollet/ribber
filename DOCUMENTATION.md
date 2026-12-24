@@ -1655,6 +1655,150 @@ The unchanged console tutorial validates with native console behavior tests.
 
 ## Graphics and animation
 
+### Bounded native two-dimensional drawing and video
+
+`use('p5')` and `use('hydra')` enable bundled native alternatives.
+They do not download or execute the browser libraries.
+Unknown names and URLs fail without network access.
+For example, `use('https://example.org/library.js')` reports an unsupported extension.
+Loading finishes immediately and remains valid until graphics or session clearing.
+`use('hydra').then(init => init())` preserves the tutorial's loading syntax.
+The ready handle calls `.then` synchronously in the isolated worker; it is not a downloading promise.
+
+#### Drawing
+
+Native p5 supports `background`, `fill`, `rect`, and `translate`.
+Colors accept one grayscale value or three red, green, and blue values within `[0,255]`.
+For example, `background(0); fill(255,0,0)` selects a black background and red rectangles.
+`rect(x,y,width,height)` requires nonnegative sizes.
+For example, `rect(100,100,50,50)` draws a fifty-unit square.
+`translate(x,y)` accumulates until the next drawing frame.
+For example, `translate(20,30); rect(0,0,50,50)` moves that square to `(20,30)`.
+Static drawings persist until `background` clears their rectangles.
+For example, `background(64)` clears the drawing with a gray background.
+Coordinates and sizes must remain within `[-16384,16384]`.
+
+The logical canvas is always 800 units wide and 600 units high.
+`width` and `height` expose those fixed dimensions.
+Loading p5 requires these names to be free and preserves existing script variables.
+For example, `var width=3; use('p5')` reports a name conflict instead of overwriting `width`.
+Graphics clearing releases the canvas dimension names.
+Coordinates start at the top-left corner and stretch to fill the native preview.
+For example, `rect(width/2-50,height/2-50,100,100)` centers a square.
+
+Drawing callbacks compile into the shared bounded native interpreter.
+They never execute JavaScript during native rendering.
+Use explicit numeric captures for mutable state:
+
+```javascript
+use('p5');
+P5.draw((x) => {
+  background(0);
+  fill(255,0,0);
+  rect(x += 5,100,50,50);
+  if (x > width) x = 0;
+}, {x:0});
+```
+
+`draw = () => rect(100,100,50,50)` provides a shortcut without captures.
+Callbacks support numeric expressions, supported math, local declarations, conditionals, and numeric captured arrays or objects.
+See [native callback syntax and limits](#bounded-native-callbacks).
+Native drawing reserves two state values for the canvas dimensions.
+Ordinary closure variables, captured instruments, shared globals, console calls, loops, and browser APIs remain excluded.
+For example, `x=0; draw=()=>rect(x++,100,50,50)` requires rewriting with explicit captures.
+
+Each native graphics update runs the drawing callback once.
+Update timing follows editor repaints, not audio samples or the monitor's refresh rate.
+Use `time` for rate-independent animation.
+For example, `draw=()=>rect(200+Math.sin(time)*100,100,50,50)` follows native elapsed seconds.
+Each frame clears rectangles and resets translation, while preserving fill and background colors.
+Replacing `P5.draw` replaces its captured state.
+`draw=null` stops the callback and keeps its last frame.
+Invalid calculations or drawing commands cancel the callback and retain the last valid frame.
+Redefine the callback after a runtime failure.
+Unrelated native audio keeps running.
+For example, a callback drawing a negative rectangle width reports an error without stopping a playing synth.
+
+#### Video synthesis
+
+Hydra-style chains compile into native graphics programs.
+They approximate the browser library's appearance rather than reproducing its shaders.
+
+| Operation | Native behavior | Example |
+| --- | --- | --- |
+| `osc(frequency=60,speed=.1,offset=0)` | Colored horizontal waves | `osc(10,.1,1).out()` |
+| `noise(scale=10,speed=.1)` | Animated smooth noise | `noise(8,.1).out()` |
+| `.kaleid(segments=4)` | Fold coordinates into repeated wedges | `osc(10).kaleid(4).out()` |
+| `.modulate(graph,amount=.1)` | Offset coordinates using another graph | `osc(10).modulate(noise(8)).out()` |
+| `.out()` | Replace the single native video output | `osc().out()` |
+
+Call `use('hydra')` before these examples.
+Numeric parameters also accept native `gen` signals and bounded numeric callbacks.
+For example, `osc(() => 10 + Math.sin(time)*2).out()` updates frequency without calling JavaScript during rendering.
+Video parameter callbacks cannot use ordinary closures or share native audio callback globals.
+Loading Hydra preserves `gen(noise())` audio behavior.
+
+Use `.follow` for continuous instrument analysis instead of capturing browser instrument objects:
+
+```javascript
+use('hydra');
+var k=Kick().trigger.seq(.5,1/4);
+osc(100,.1,1).kaleid(k.follow(25,2)).out();
+```
+
+`FFT.follow(index,multiplier=1,offset=0)` supplies a live native frequency band.
+Start frequency analysis before creating band handles.
+For example, `FFT.start(); osc(FFT.follow(0,20,2)).modulate(noise(FFT.follow(2,500))).out()` connects two bands.
+These handles capture the active analysis configuration's version.
+Stale or missing snapshots use the offset, clipped to the target's bounds.
+Recreate the graph after changing the analysis configuration.
+For example, `FFT.windowSize=1024; osc(FFT.follow(0,20,2)).out()` attaches the new configuration.
+Closures reading `k.__out` or `FFT.low` remain unsupported; use follow handles instead.
+
+Parameters clip to their native bounds after signal, callback, or analysis sampling.
+Oscillator frequency supports `[-1000,1000]`; speed and color offset support `[-16,16]`.
+Noise scale supports `[.01,1000]`, kaleidoscope segments `[1,64]`, and modulation amount `[0,10]`.
+For example, a silent frequency band supplying noise scale clips to `.01`.
+Invalid numeric callbacks stop the video graph and retain its last valid frame.
+Library users can read coalesced runtime errors with `world.take_video_error()`.
+Native audio remains independent.
+
+#### Limits and lifecycle
+
+Static drawings support 32 rectangles.
+Drawing callbacks support 32 drawing commands and 128 native instructions per update.
+For example, a thirty-third static `rect` call fails before command submission.
+Video graphs support sixteen stored nodes, 32 expanded node visits, and sixteen numeric parameter callbacks.
+Expanded visits count shared branches each time the renderer evaluates them.
+These limits also reject malformed links and cycles.
+For example, adding sixteen kaleidoscope operations after one oscillator exceeds the stored-node limit.
+Existing native callback limits also apply to callback source, stack, state, and nesting.
+Graphics quality settings continue to limit preview resolution.
+These limits bound work but do not guarantee every device can sustain the largest graph.
+
+One preview displays either drawing, video, or the underlying three-dimensional scene.
+A p5 command replaces video playback; `.out()` replaces a drawing callback.
+`hush()` clears video without clearing audio and reveals any underlying native scene.
+`Graphics.clear()` and `Gibber.clear()` reclaim video programs and invalidate graph handles.
+For example, `var h=osc(); Graphics.clear(); use('hydra'); h.out()` reports a cleared handle.
+`Graphics.animate=false` freezes native graphics updates.
+For example, `Graphics.animate=true` resumes updates without replacing captured drawing state.
+
+Browser canvas access, images, fonts, stroke drawing, camera capture, microphone capture, and external shaders remain excluded.
+Multiple outputs, browser feedback buffers, and unsupported Hydra operations fail clearly.
+For example, `osc().out(1)` rejects a second output instead of silently ignoring it.
+The pinned p5 tutorial still requires explicit captures for `x`.
+The pinned Hydra tutorial first exceeds native drum velocity bounds.
+Supported unchanged selections have native behavior tests; browser-oriented closure examples remain explicit negative cases.
+Open either standalone example from the terminal:
+
+```bash
+cargo run -- --file examples/native-p5.js
+cargo run -- --file examples/native-hydra.js
+```
+
+### Native three-dimensional graphics
+
 ```javascript
 Gibber.clear();
 var shape = Difference(Box(0.7), Sphere(0.85));

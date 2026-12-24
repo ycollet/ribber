@@ -2,6 +2,7 @@ var __ribberAnalysisSnapshot={values:Array(24).fill(0),versions:Array(24).fill(0
 var __ribberAnalysisVersion=0;
 const __ribberAnalysisSources=new WeakMap();
 const __ribberAnalysisOutputs=new WeakMap();
+const __ribberAnalysisBands=new WeakMap();
 function __ribberAnalysisWindow(value) {
   value=__ribberNumber(value,"analysis window",64,8192);
   if(!Number.isInteger(value) || (value & (value-1))!==0)
@@ -121,6 +122,15 @@ var FFT=(()=>{
   const value=index=>edges && index<edges.length && version===__ribberAnalysisSnapshot.fft_version ?
     __ribberAnalysisSnapshot.bands[index] : 0;
   const fft={
+    follow(index,multiplier=1,offset=0){
+      if(arguments.length<1 || arguments.length>3 || !Number.isInteger(index) || !edges || index<0 || index>=edges.length)
+        throw new RangeError("FFT.follow requires an active band index and optional multiplier/offset");
+      multiplier=__ribberNumber(multiplier,"FFT multiplier",-10000,10000);
+      offset=__ribberNumber(offset,"FFT offset",-10000,10000);
+      const source=Object.freeze({});
+      __ribberAnalysisBands.set(source,{index,version,multiplier,offset});
+      return source;
+    },
     start(bands=null){return configure(bands===null?[150,1400,Clock.__sampleRate/2]:bands,window);},
     stop(){__ribberCommands.push({op:"fftstop"});version=0;edges=null;return FFT;},
     __clear(){window=512;version=0;edges=null;}

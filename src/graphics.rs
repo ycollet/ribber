@@ -656,6 +656,45 @@ fn sample_distance(@builtin(global_invocation_id) id:vec3<u32>) {
 
     #[test]
     #[ignore = "requires a working native GPU"]
+    fn t27_native_gpu_draws_p5_and_hydra_without_a_browser() {
+        pollster::block_on(async {
+            let (device, queue) = native_device().await;
+            let resources = GraphicsResources::new(&device, wgpu::TextureFormat::Rgba8Unorm);
+            let canvas =
+                test_scene("use('p5');background(0);fill(255,0,0);draw=()=>rect(350,250,100,100);");
+            let pixels = render_test_scene(&device, &queue, &resources, &canvas);
+            let center = (32 * 64 + 32) * 4;
+            assert_eq!(&pixels[center..center + 3], &[255, 0, 0]);
+            assert_eq!(&pixels[..3], &[0, 0, 0]);
+            let plain = test_scene("use('hydra');osc(10,.1,1).out();");
+            let original = render_test_scene(&device, &queue, &resources, &plain);
+            for source in [
+                "use('hydra');osc(10,.1,1).kaleid(4).out();",
+                "use('hydra');noise(8,.1).out();",
+                "use('hydra');osc(10,.1,1).modulate(noise(8,.1)).out();",
+            ] {
+                let scene = test_scene(source);
+                let image = render_test_scene(&device, &queue, &resources, &scene);
+                assert_ne!(image, original, "{source}");
+                assert!(
+                    image
+                        .as_chunks::<4>()
+                        .0
+                        .iter()
+                        .any(|v| v[..3] != image[..3])
+                );
+            }
+            let mut animated = test_world("use('hydra');osc(10,.1,1).out();");
+            animated.tick(0.5, 1.0).unwrap();
+            assert_ne!(
+                render_test_scene(&device, &queue, &resources, &animated.scene),
+                original
+            );
+        });
+    }
+
+    #[test]
+    #[ignore = "requires a working native GPU"]
     fn t19_native_gpu_textures_properties_and_bounded_bumps_change_pixels() {
         pollster::block_on(async {
             let (device, queue) = native_device().await;

@@ -44,6 +44,7 @@ struct Compiler<'a> {
     symbols: BTreeMap<String, Reference>,
     globals: Vec<String>,
     filter: bool,
+    drawing: bool,
     expressions: usize,
     statement_depth: usize,
     readonly: BTreeSet<u8>,
@@ -320,6 +321,11 @@ impl Compiler<'_> {
             Expression::Call(call)=> {
                 let name=call.function().to_interned_string(self.interner);
                 let args=call.args();
+                if self.drawing && let Some(kind)=crate::video::DrawKind::named(&name) {
+                    if !kind.arity(args.len()) {return Err("Invalid native drawing arity".into());}
+                    for arg in args {self.expression(arg,depth+1)?;}
+                    return self.emit(Op::Draw(kind,args.len() as u8));
+                }
                 let math=match name.as_str() {
                     "Math.sin"=>Some((Math::Sin,1,1)),"Math.cos"=>Some((Math::Cos,1,1)),
                     "abs"|"Math.abs"=>Some((Math::Abs,1,1)),
@@ -342,6 +348,7 @@ impl Compiler<'_> {
                     for arg in args{self.expression(arg,depth+1)?;}
                     return self.emit(Op::Log(args.len() as u8));
                 }
+                if self.drawing{return Err("Native drawing cannot call instruments or arbitrary functions".into());}
                 if self.filter{return Err("Pattern filters cannot call instruments or arbitrary functions".into());}
                 let Expression::PropertyAccess(PropertyAccess::Simple(access))=call.function() else {
                     return Err("Unsupported callback call".into());
@@ -476,6 +483,20 @@ pub fn compile(
     globals: Vec<String>,
     filter: bool,
 ) -> Result<Compiled, String> {
+    compile_mode(source, captures, globals, filter, false)
+}
+
+pub fn compile_drawing(source: &str, captures: &[Capture]) -> Result<Compiled, String> {
+    compile_mode(source, captures, Vec::new(), false, true)
+}
+
+fn compile_mode(
+    source: &str,
+    captures: &[Capture],
+    globals: Vec<String>,
+    filter: bool,
+    drawing: bool,
+) -> Result<Compiled, String> {
     if source.len() > 16384 || captures.len() > 16 || globals.len() > MAX_STATE {
         return Err(
             "Callbacks allow 16 KiB of source, sixteen captures, and 64 global names".into(),
@@ -496,6 +517,7 @@ pub fn compile(
         symbols: BTreeMap::new(),
         globals,
         filter,
+        drawing,
         expressions: 0,
         statement_depth: 0,
         readonly: BTreeSet::new(),
@@ -548,6 +570,18 @@ pub fn compile(
                     .collect::<Vec<_>>();
                 compiler.symbols.extend(aliases);
             }
+        }
+    }
+    if drawing {
+        for (name, value) in [("width", 800.0), ("height", 600.0)] {
+            if compiler.symbols.contains_key(name) {
+                return Err("Drawing dimensions cannot be captured or shadowed".into());
+            }
+            let reference = compiler.scalar(value)?;
+            if let Reference::Local(id) = reference {
+                compiler.readonly.insert(id);
+            }
+            compiler.symbols.insert(name.into(), reference);
         }
     }
     compiler.items(body.statements())?;

@@ -31,7 +31,7 @@ function __ribberCallbackState(value,depth=0,budget={values:0,fields:0}) {
   }
   throw new TypeError("Callback captures require numeric state or native instruments");
 }
-function __ribberCompileNative(callback,captures={},filter=false) {
+function __ribberCompileNative(callback,captures={},filter=false,video=false) {
   if(typeof callback!=="function")throw new TypeError("Native callbacks require a function");
   __ribberObject(captures,"callback captures");
   const entries=Object.entries(captures);
@@ -40,8 +40,8 @@ function __ribberCompileNative(callback,captures={},filter=false) {
   const state=entries.map(([name,value])=>({name,value:__ribberCallbackState(value,0,budget)}));
   const compiled=JSON.parse(__ribberCompileCallback(
     Function.prototype.toString.call(__ribberTarget(callback)),
-    JSON.stringify(state),JSON.stringify(__ribberCallbackGlobals),filter));
-  __ribberCallbackGlobals=compiled.globals;
+    JSON.stringify(state),JSON.stringify(video?[]:__ribberCallbackGlobals),filter,video==="drawing"));
+  if(!video)__ribberCallbackGlobals=compiled.globals;
   return compiled.program;
 }
 function __ribberDefineCallback(callback,name,captures={},recurring=false,filter=false) {

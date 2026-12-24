@@ -128,6 +128,11 @@ struct Case {
 #[derive(Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 enum Oracle {
+    Video {
+        mode: u8,
+        rectangles: usize,
+        nodes: usize,
+    },
     Callbacks {
         frames: usize,
         calls: u64,
@@ -438,6 +443,21 @@ fn world(program: Program) -> World {
 
 fn assert_oracle(case: &Case, oracle: &Oracle, mut runtime: Runtime, program: Program) {
     match oracle {
+        Oracle::Video {
+            mode,
+            rectangles,
+            nodes,
+        } => {
+            assert!(!program.has_onframe);
+            let mut world = world(program);
+            world.tick(0.0, 0.0).unwrap();
+            let video = world.scene.uniform(0.0, 1.0).unwrap().video;
+            assert_eq!(video.settings[0], f32::from(*mode), "{}", case.id);
+            assert_eq!(video.settings[1], *rectangles as f32, "{}", case.id);
+            if *mode == 2 {
+                assert_eq!(video.settings[2] + 1.0, *nodes as f32, "{}", case.id);
+            }
+        }
         Oracle::Callbacks {
             frames,
             calls,
@@ -1025,6 +1045,17 @@ fn assert_oracle(case: &Case, oracle: &Oracle, mut runtime: Runtime, program: Pr
 fn isolated_tutorial_cases_check_native_behavior_and_expose_known_gaps() {
     for case in manifest().cases {
         assert_case(&case);
+    }
+}
+
+#[test]
+fn unchanged_video_selections_verify_native_rendering_and_retained_gaps() {
+    for case in manifest()
+        .cases
+        .iter()
+        .filter(|case| case.id.starts_with("native-video-"))
+    {
+        assert_case(case);
     }
 }
 

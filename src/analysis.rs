@@ -94,14 +94,7 @@ pub struct Mapping {
 impl Mapping {
     pub fn validate(self) -> Result<(), &'static str> {
         self.source.validate()?;
-        if !self.multiplier.is_finite()
-            || !self.offset.is_finite()
-            || self.multiplier.abs() > 10_000.0
-            || self.offset.abs() > 10_000.0
-        {
-            return Err("Mapping coefficients must be finite and between -10000 and 10000");
-        }
-        Ok(())
+        validate_coefficients(self.multiplier, self.offset)
     }
     pub fn value(self, snapshot: Option<Snapshot>, bounds: (f64, f64)) -> f64 {
         let amplitude = snapshot.map_or(0.0, |snapshot| snapshot.value(self.source));
@@ -109,6 +102,39 @@ impl Mapping {
     }
 }
 
+fn validate_coefficients(multiplier: f64, offset: f64) -> Result<(), &'static str> {
+    if !multiplier.is_finite()
+        || !offset.is_finite()
+        || multiplier.abs() > 10000.0
+        || offset.abs() > 10000.0
+    {
+        return Err("Mapping coefficients must be finite and between -10000 and 10000");
+    }
+    Ok(())
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct BandMapping {
+    pub index: usize,
+    pub version: u64,
+    pub multiplier: f64,
+    pub offset: f64,
+}
+impl BandMapping {
+    pub fn validate(self) -> Result<(), &'static str> {
+        if self.index >= MAX_BANDS || !(1..=9_007_199_254_740_991).contains(&self.version) {
+            return Err("FFT mappings require a live band configuration");
+        }
+        validate_coefficients(self.multiplier, self.offset)
+    }
+    pub fn value(self, snapshot: Option<Snapshot>, bounds: (f64, f64)) -> f64 {
+        let value = snapshot
+            .filter(|s| s.fft_version == self.version)
+            .map_or(0.0, |s| s.bands.get(self.index).copied().unwrap_or(0.0));
+        (value * self.multiplier + self.offset).clamp(bounds.0, bounds.1)
+    }
+}
 struct Envelope {
     energies: Box<[f64]>,
     window: usize,

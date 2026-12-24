@@ -13,6 +13,8 @@ pub const MAX_NODES: usize = 64;
 pub(crate) const SHADER: &str = concat!(
     include_str!("texture.wgsl"),
     "\n",
+    include_str!("video.wgsl"),
+    "\n",
     include_str!("scene.wgsl")
 );
 
@@ -288,6 +290,7 @@ pub struct Uniform {
     pub textures: [GpuTexture; crate::texture::MAX_TEXTURES],
     pub bumps: [[f32; 4]; MAX_NODES / 4],
     pub nodes: [GpuNode; MAX_NODES],
+    pub video: crate::video::Uniform,
 }
 
 #[derive(Clone, Debug)]
@@ -299,6 +302,7 @@ pub struct Scene {
     pub camera: Camera,
     pub settings: Box<crate::lighting::Settings>,
     pub textures: Box<[Option<crate::texture::Texture>; crate::texture::MAX_TEXTURES]>,
+    pub video: crate::video::Canvas,
     animation_time: f32,
     pub nodes: Vec<GeometryNode>,
     root: Option<u32>,
@@ -321,6 +325,7 @@ impl Default for Scene {
             camera: Camera::default(),
             settings: Box::default(),
             textures: Box::new([None; crate::texture::MAX_TEXTURES]),
+            video: Default::default(),
             animation_time: 0.0,
             nodes: Vec::new(),
             root: None,
@@ -548,6 +553,7 @@ impl Scene {
         let up = right.cross(forward);
         let lens = (self.camera.fov.to_radians() * 0.5).tan();
         let mut output = Uniform::zeroed();
+        output.video = *self.video.uniform;
         output.eye = Vec3::from_array(self.camera.position)
             .extend([6.0, 8.0, 12.0][self.camera.quality as usize - 1])
             .to_array();
@@ -810,6 +816,10 @@ impl GraphicParameter {
 
 #[derive(Clone, Debug)]
 pub enum GraphicsCommand {
+    VideoDraw(crate::video::Draw),
+    VideoDrawing(Option<std::sync::Arc<crate::callbacks::Program>>),
+    VideoGraph(crate::video::Graph),
+    VideoClear,
     AudioMap {
         id: u32,
         parameter: GraphicParameter,
@@ -889,6 +899,9 @@ pub struct World {
     signal_routes: Vec<(usize, u32, GraphicParameter, f64)>,
     analysis_snapshot: Option<crate::analysis::Snapshot>,
     audio_maps: Vec<(u32, GraphicParameter, crate::analysis::Mapping, bool)>,
+    video: crate::video::State,
+    video_error: Option<String>,
+    video_underlay_visible: bool,
 }
 
 impl World {
@@ -926,6 +939,34 @@ impl World {
     ) -> Result<(), String> {
         self.seconds = seconds;
         match command {
+            GraphicsCommand::VideoDraw(draw) => {
+                let old_mode = self.scene.video.uniform.settings[0];
+                let old_visible = self.scene.visible;
+                self.scene.video.apply(draw)?;
+                self.video.draw(None)?;
+                if old_mode < 0.5 {
+                    self.video_underlay_visible = old_visible;
+                }
+                self.video_error = None;
+                self.scene.visible = true;
+            }
+            GraphicsCommand::VideoDrawing(program) => {
+                self.video.draw(program)?;
+                self.video_error = None;
+            }
+            GraphicsCommand::VideoGraph(graph) => {
+                self.video.graph(graph)?;
+                self.video_error = None;
+            }
+            GraphicsCommand::VideoClear => {
+                if self.scene.video.uniform.settings[0] > 0.5 {
+                    self.scene.visible = self.video_underlay_visible;
+                }
+                self.video.clear();
+                self.scene.video = Default::default();
+                self.video_error = None;
+                self.video_underlay_visible = false;
+            }
             GraphicsCommand::TextureCreate { id, texture } => {
                 let slot = crate::texture::slot(id)?;
                 texture.validate()?;
@@ -944,6 +985,7 @@ impl World {
                 self.restore_controls(&values)?;
             }
             GraphicsCommand::Stop => {
+                self.video.stop();
                 for (_, _, clock, _) in &mut self.sequences {
                     clock.running = false;
                 }
@@ -1083,11 +1125,16 @@ impl World {
             }
             GraphicsCommand::Quantize(grid) => self.quantize = grid,
             GraphicsCommand::Scene(mut scene) => {
+                if self.scene.video.uniform.settings[0] > 0.5 {
+                    self.video_underlay_visible = scene.visible;
+                    scene.visible = true;
+                }
                 let values = self.controlled_values();
                 scene.camera = self.scene.camera;
                 scene.settings = self.scene.settings.clone();
                 scene.animation_time = self.scene.animation_time;
                 scene.textures = self.scene.textures.clone();
+                scene.video = self.scene.video.clone();
                 for node in &scene.nodes {
                     for id in node.texture.iter().chain(&node.bump) {
                         if scene.textures[crate::texture::slot(*id)?].is_none() {
@@ -1099,6 +1146,10 @@ impl World {
                 self.restore_controls(&values)?;
             }
             GraphicsCommand::Clear => {
+                self.video.clear();
+                self.scene.video = Default::default();
+                self.video_error = None;
+                self.video_underlay_visible = false;
                 self.audio_maps.clear();
                 *self.scene.settings = Default::default();
                 self.scene.animation_time = 0.0;
@@ -1434,11 +1485,35 @@ impl World {
             }
         }
         self.scene.sync_preview();
+        let old_mode = self.scene.video.uniform.settings[0];
+        let old_visible = self.scene.visible;
+        if let Err(error) = self.video.tick(
+            &mut self.scene.video,
+            crate::signals::SignalTime {
+                position,
+                seconds,
+                quantize: self.quantize,
+            },
+            bpm,
+            snapshot,
+            self.analysis_snapshot,
+        ) {
+            self.video_error = Some(error);
+        }
+        if self.scene.video.uniform.settings[0] > 0.5 {
+            if old_mode < 0.5 {
+                self.video_underlay_visible = old_visible;
+            }
+            self.scene.visible = true;
+        }
         self.scene.uniform(seconds as f32, 1.0)?;
         Ok(())
     }
     pub fn set_signal_snapshot(&mut self, snapshot: Option<crate::signals::SignalSnapshot>) {
         self.signal_snapshot = snapshot;
+    }
+    pub fn take_video_error(&mut self) -> Option<String> {
+        self.video_error.take()
     }
     pub fn set_analysis_snapshot(&mut self, snapshot: Option<crate::analysis::Snapshot>) {
         self.analysis_snapshot = snapshot;

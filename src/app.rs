@@ -373,6 +373,21 @@ impl App {
             self.execution_timing = timing;
         }
     }
+    fn tick_graphics(&mut self, clock: ClockSnapshot) {
+        self.world.set_analysis_snapshot(clock.analysis);
+        self.world
+            .set_signal_snapshot(self.audio.as_ref().and_then(AudioOutput::signal_snapshot));
+        if let Err(error) = self
+            .world
+            .tick_with_tempo(clock.position, clock.seconds, clock.bpm)
+        {
+            self.failed(error);
+            return;
+        }
+        if let Some(error) = self.world.take_video_error() {
+            self.log(true, format!("Native video: {error}"));
+        }
+    }
     fn stage(
         &self,
         graphics: &[crate::geometry::GraphicsCommand],
@@ -969,15 +984,7 @@ impl eframe::App for App {
         {
             self.console.samples(snapshot);
         }
-        self.world.set_analysis_snapshot(clock.analysis);
-        self.world
-            .set_signal_snapshot(self.audio.as_ref().and_then(AudioOutput::signal_snapshot));
-        if let Err(error) = self
-            .world
-            .tick_with_tempo(clock.position, clock.seconds, clock.bpm)
-        {
-            self.failed(error);
-        }
+        self.tick_graphics(clock);
         if self
             .worker
             .as_ref()
@@ -1272,6 +1279,25 @@ impl eframe::App for App {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn native_video_runtime_errors_do_not_reset_the_live_session() {
+        let ctx = egui::Context::default();
+        let mut app = app(&ctx);
+        let mut runtime = crate::scripting::Runtime::new().unwrap();
+        let initial = runtime.evaluate("Sphere().render();").unwrap();
+        app.world = app
+            .stage(&initial.graphics, ClockSnapshot::default())
+            .unwrap();
+        let bad = runtime
+            .evaluate("use('p5');background(0);rect(0,0,10,10);draw=()=>rect(0,0,-1,1);")
+            .unwrap();
+        app.world = app.stage(&bad.graphics, ClockSnapshot::default()).unwrap();
+        app.tick_graphics(ClockSnapshot::default());
+        assert_eq!(app.world.scene.nodes.len(), 1);
+        assert_eq!(app.world.scene.video.uniform.settings[1], 1.0);
+        assert!(app.world.take_video_error().is_none());
+    }
 
     fn app(ctx: &egui::Context) -> App {
         App {

@@ -149,6 +149,16 @@ pub enum ScriptCommand {
         id: u32,
         texture: crate::texture::Texture,
     },
+    VideoDraw {
+        draw: crate::video::Draw,
+    },
+    VideoDrawing {
+        program: Option<crate::callbacks::Raw>,
+    },
+    VideoGraph {
+        graph: crate::video::RawGraph,
+    },
+    VideoClear,
     SceneSettings {
         settings: crate::lighting::Settings,
     },
@@ -844,6 +854,16 @@ impl Program {
                     recurring,
                     run,
                 } => {
+                    if program
+                        .code
+                        .iter()
+                        .any(|op| matches!(op, crate::callbacks::Op::Draw(..)))
+                    {
+                        return Err(
+                            "Drawing instructions belong to native video, not audio callbacks"
+                                .into(),
+                        );
+                    }
                     if id >= crate::callbacks::MAX_CALLBACKS
                         && !(run && id == crate::callbacks::MAX_CALLBACKS)
                     {
@@ -1807,6 +1827,32 @@ impl Program {
                     program.graphics.push(GraphicsCommand::Settings(settings));
                     None
                 }
+                ScriptCommand::VideoDraw { draw } => {
+                    draw.validate()?;
+                    program.graphics.push(GraphicsCommand::VideoDraw(draw));
+                    None
+                }
+                ScriptCommand::VideoDrawing { program: raw } => {
+                    let drawing = raw
+                        .as_ref()
+                        .map(|raw| crate::video::validate_program(raw, true))
+                        .transpose()?
+                        .map(Arc::new);
+                    program
+                        .graphics
+                        .push(GraphicsCommand::VideoDrawing(drawing));
+                    None
+                }
+                ScriptCommand::VideoGraph { graph } => {
+                    program
+                        .graphics
+                        .push(GraphicsCommand::VideoGraph(graph.compile()?));
+                    None
+                }
+                ScriptCommand::VideoClear => {
+                    program.graphics.push(GraphicsCommand::VideoClear);
+                    None
+                }
                 ScriptCommand::TextureCreate { id, texture } => {
                     crate::texture::slot(id)?;
                     texture.validate()?;
@@ -1939,12 +1985,16 @@ impl Runtime {
                             })?;
                     let globals = serde_json::from_str(&text(2, context)?)
                         .map_err(|error| JsNativeError::typ().with_message(error.to_string()))?;
-                    let compiled = crate::callbacks::compile(
-                        &source,
-                        &captures,
-                        globals,
-                        args.get(3).is_some_and(JsValue::to_boolean),
-                    )
+                    let compiled = if args.get(4).is_some_and(JsValue::to_boolean) {
+                        crate::callbacks::compile_drawing(&source, &captures)
+                    } else {
+                        crate::callbacks::compile(
+                            &source,
+                            &captures,
+                            globals,
+                            args.get(3).is_some_and(JsValue::to_boolean),
+                        )
+                    }
                     .map_err(|error| JsNativeError::typ().with_message(error))?;
                     let json = serde_json::to_string(&compiled)
                         .map_err(|error| JsNativeError::typ().with_message(error.to_string()))?;
@@ -2101,7 +2151,9 @@ impl Runtime {
                 "\n",
                 include_str!("texture.js"),
                 "\n",
-                include_str!("lighting.js")
+                include_str!("lighting.js"),
+                "\n",
+                include_str!("video.js")
             )))
             .map_err(|error| format!("Cannot initialize JavaScript: {error}"))?;
         Ok(Self {

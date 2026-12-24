@@ -2097,6 +2097,7 @@ Graphics.clear=()=>{
   __ribberSignals.forEach(signal=>signal.__forget(null));
   __ribberRoot=null;__ribberCommands.push({op:"graphicclear"});
   __ribberResetLighting();
+  __ribberResetVideo();
 };
 for(const [index,name] of ["x","y","z"].entries()){
   __ribberSceneProperty(Graphics.camera.pos,name,__ribberCamera.position[index],-20,20,"camera"+name,value=>{
@@ -2125,6 +2126,7 @@ var Gibber={
     __ribberCommands.push({op:"clear"});
     __ribberResetAnalysis();
     __ribberResetLighting();
+    __ribberResetVideo();
   }
 };
 Object.defineProperty(Gibber,"compatibility",{enumerable:true,get:()=>__ribberCompatibility,set:value=>{

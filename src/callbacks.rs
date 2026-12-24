@@ -1,5 +1,5 @@
 mod compiler;
-pub use compiler::{Capture, compile};
+pub use compiler::{Capture, compile, compile_drawing};
 
 use serde::{Deserialize, Serialize};
 
@@ -107,6 +107,7 @@ pub enum Op {
     Return,
     Void,
     Emit(Action, u8),
+    Draw(crate::video::DrawKind, u8),
     Log(u8),
 }
 
@@ -206,6 +207,12 @@ impl Raw {
                 }
                 Op::Log(count) if *count > 3 => {
                     return Err("Callbacks log at most three numeric values".into());
+                }
+                Op::Draw(kind, count) => {
+                    if self.filter || !kind.arity(usize::from(*count)) {
+                        return Err("Invalid native drawing instruction".into());
+                    }
+                    (usize::from(*count), 1)
                 }
                 Op::Drop | Op::Return | Op::Unless(_) => (1, 0),
                 Op::StoreLocal(_)
@@ -323,6 +330,7 @@ pub struct Bank {
     event_len: usize,
     event_read: usize,
     events_used: usize,
+    draws: Vec<crate::video::Draw>,
     seed: u32,
     snapshot: Snapshot,
 }
@@ -352,6 +360,7 @@ impl Bank {
             event_len: 0,
             event_read: 0,
             events_used: 0,
+            draws: Vec::with_capacity(crate::video::MAX_RECTS),
             seed: 0,
             snapshot: Snapshot::default(),
         }
@@ -366,6 +375,7 @@ impl Bank {
         self.event_len = 0;
         self.event_read = 0;
         self.events_used = 0;
+        self.draws.clear();
         self.calls = 0;
         self.seed = 0;
         self.snapshot = Snapshot::default();
@@ -553,6 +563,7 @@ impl Bank {
             return None;
         }
         let event_start = self.event_len;
+        let draw_start = self.draws.len();
         let used_start = self.events_used;
         let mut state = self.slots[id].program.state;
         let mut globals = self.globals;
@@ -743,6 +754,27 @@ impl Bank {
                     log = Some((values, count));
                     Some(0.0)
                 }
+                Op::Draw(kind, count) => {
+                    let mut values = [0.0; 4];
+                    for index in (0..usize::from(count)).rev() {
+                        values[index] = pop();
+                    }
+                    let draw = crate::video::Draw {
+                        kind,
+                        values,
+                        count,
+                    };
+                    if draw.validate().is_err()
+                        || self.draws.len() == crate::video::MAX_RECTS
+                        || self.events_used == EVENTS
+                    {
+                        error = Some(5);
+                        break;
+                    }
+                    self.draws.push(draw);
+                    self.events_used += 1;
+                    Some(0.0)
+                }
             };
             if let Some(value) = value {
                 if !value.is_finite() || value.abs() > 1_000_000.0 {
@@ -766,6 +798,7 @@ impl Bank {
             self.events[event_start..self.event_len].fill(None);
             self.event_len = event_start;
             self.events_used = used_start;
+            self.draws.truncate(draw_start);
             self.fail(id, error);
             return None;
         }
@@ -792,6 +825,9 @@ impl Bank {
             }
         }
         None
+    }
+    pub fn take_draws(&mut self) -> impl Iterator<Item = crate::video::Draw> + '_ {
+        self.draws.drain(..)
     }
     pub fn finish_events(&mut self) {
         self.event_len = 0;

@@ -26,5 +26,6 @@ pub mod signals;
 mod syntax;
 pub mod texture;
 pub mod tidal;
+pub mod video;
 mod voices;
 pub mod worker;

@@ -29,6 +29,7 @@ struct Scene {
     textures:array<Texture,32>,
     bumps:array<vec4<f32>,16>,
     nodes: array<Node,64>,
+    video: VideoUniform,
 }
 @group(0) @binding(0) var<uniform> scene: Scene;
 
@@ -222,6 +223,7 @@ fn surface(point:vec3<f32>)->Surface {
 
 @fragment
 fn fragment(input:VertexOutput)->@location(0) vec4<f32> {
+    if scene.video.settings.x>0.5 {return vec4<f32>(video_color(input.uv),1.0);}
     var background=mix(vec3<f32>(0.025,0.035,0.06),vec3<f32>(0.10,0.14,0.21),clamp(input.uv.y*0.5+0.5,0.0,1.0));
     if scene.background.w>0.5 {background=scene.background.xyz;}
     if scene.settings.w<0.5 {return vec4<f32>(background,1.0);}

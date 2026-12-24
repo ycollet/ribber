@@ -704,15 +704,23 @@ Browser callbacks and deliberately inaccessible captures remain documented negat
 
 ### T27: Decide native alternatives for p5 and Hydra
 
-- [ ] Decide which 2D drawing and video-synthesis operations Ribber will support.
-- [ ] Define explicit supported `use(...)` extensions and loading/error behavior.
-- [ ] Consider native equivalents for p5 drawing callbacks and Hydra oscillator/noise/modulation chains.
-- [ ] Document browser-only features that remain excluded.
+- [x] Decide which 2D drawing and video-synthesis operations Ribber will support.
+- [x] Define explicit supported `use(...)` extensions and loading/error behavior.
+- [x] Consider native equivalents for p5 drawing callbacks and Hydra oscillator/noise/modulation chains.
+- [x] Document browser-only features that remain excluded.
 
 **Examples:** `draw = () => rect(100, 100, 50, 50)` and `osc().kaleid(4).out()`.
 Do not download and execute arbitrary browser libraries as a shortcut.
 **Acceptance:** supported examples run without a browser or external JavaScript runtime.
 Unsupported integrations fail clearly.
+Ribber supports native colors, rectangles, translation, and compiled drawing callbacks on a fixed canvas.
+Native video supports oscillators, noise, kaleidoscopes, modulation, signals, and versioned audio analysis.
+Only bundled p5 and Hydra alternatives load; browser libraries and arbitrary integrations remain excluded.
+Drawing supports 32 rectangles; video supports sixteen stored nodes and 32 expanded visits.
+Callbacks reuse the bounded native interpreter without executing JavaScript during rendering.
+Coalesced video errors preserve the last valid frame and do not reset healthy audio.
+Tests cover unchanged selections, rendered pixels, worker isolation, limits, name conflicts, and runtime failures.
+Strict linting, full regressions, native graphics checks, release builds, and startup verification pass.
 **Evidence:** [p5.js], [hydra.js].
 **Dependencies:** T20, T22, T24.
 

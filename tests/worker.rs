@@ -27,6 +27,39 @@ fn finish(worker: &mut Worker) -> Result<Completion, String> {
 }
 
 #[test]
+fn isolated_worker_serializes_native_video_without_a_javascript_frame_handler() {
+    let mut worker = ready();
+    worker
+        .submit(
+            "use('p5');P5.draw((x)=>{background(0);rect(x+=5,100,50,50)},{x:0});".into(),
+            ".".into(),
+        )
+        .unwrap();
+    let program = finish(&mut worker).unwrap().program;
+    assert!(!program.has_onframe && program.audio.is_empty());
+    let mut world = ribber::geometry::World::default();
+    for command in program.graphics {
+        world.apply(command, 0.0).unwrap();
+    }
+    world.tick(0.0, 0.0).unwrap();
+    world.tick(0.0, 1.0 / 30.0).unwrap();
+    assert_eq!(world.scene.video.uniform.rects[0].bounds[0], 10.0);
+    worker
+        .submit(
+            "use('hydra');osc(10).kaleid(4).modulate(noise(8)).out();".into(),
+            ".".into(),
+        )
+        .unwrap();
+    let program = finish(&mut worker).unwrap().program;
+    assert!(!program.has_onframe);
+    for command in program.graphics {
+        world.apply(command, 0.0).unwrap();
+    }
+    world.tick(0.0, 1.0).unwrap();
+    assert_eq!(world.scene.video.uniform.settings[0], 2.0);
+}
+
+#[test]
 fn isolated_worker_serializes_callbacks_and_failure_reset_cancels_native_work() {
     let mut worker = ready();
     worker
