@@ -631,13 +631,14 @@ See [analysis timing and sampling](DOCUMENTATION.md#analysis-timing-and-sampling
 
 ### T23: Improve the native console and object inspection
 
-- [ ] Add instrument `.inspect()`, `Console.clear()`, and `Console.detail`.
-- [ ] Display grouped/collapsible messages and current supported properties.
-- [ ] Add the upstream console-clear shortcut without relying on browser developer tools.
-- [ ] Distinguish live native values from JavaScript getters retaining assignment-time values.
+- [x] Add instrument `.inspect()`, `Console.clear()`, and `Console.detail`.
+- [x] Display grouped/collapsible messages and current supported properties.
+- [x] Add the upstream console-clear shortcut without relying on browser developer tools.
+- [x] Distinguish live native values from JavaScript getters retaining assignment-time values.
 
 **Example:** `synth.inspect()` followed by `Console.clear()`.
-Existing `console.log` and clickable error locations provide only basic coverage.
+Native inspections compare processed controls with JavaScript snapshots and show their capture time.
+Automatic groups, bounded history, and Ctrl/Cmd+Backslash work without browser developer tools.
 **Acceptance:** inspection exposes meaningful current state without unbounded messages or worker stalls.
 **Evidence:** [console.js], [keymappings.js], [multithreaded.js].
 **Dependencies:** T03, T06.

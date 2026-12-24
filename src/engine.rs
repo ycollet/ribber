@@ -654,6 +654,7 @@ pub struct SampleData {
 // Patterns remain inline; boxing them would deallocate on the audio thread.
 #[allow(clippy::large_enum_variant)]
 pub enum AudioCommand {
+    Inspect(crate::inspection::Request),
     Analyze {
         source: crate::analysis::Source,
         window: usize,
@@ -1319,6 +1320,7 @@ struct SynthSlot {
     filter: [[f64; 4]; 2],
     filter_per_note: bool,
     playback: crate::sampler::Playback,
+    observed: Option<(f64, f64, Option<f64>)>,
 }
 
 impl Default for SynthSlot {
@@ -1336,6 +1338,7 @@ impl Default for SynthSlot {
             filter: [[0.0; 4]; 2],
             filter_per_note: false,
             playback: crate::sampler::Playback::default(),
+            observed: None,
         }
     }
 }
@@ -1364,6 +1367,7 @@ impl SynthSlot {
         self.filter = [[0.0; 4]; 2];
         self.filter_per_note = false;
         self.playback = crate::sampler::Playback::default();
+        self.observed = None;
     }
     fn trigger(
         &mut self,
@@ -1507,6 +1511,7 @@ impl SynthSlot {
             .as_mut()
             .map(|control| control.value_with_tempo(position, seconds, bpm))
             .or(self.config.frequency);
+        self.observed = Some((gain, pan, frequency));
         let mut signals = [0.0; 2];
         let separate_filter = self.config.voices > 1
             || self.config.filter_mult > 0.0
@@ -1722,6 +1727,7 @@ struct Effect {
     controls: [Option<Automation>; 16],
     held: [f64; 2],
     phase: f64,
+    observed: Option<[f64; 16]>,
 }
 
 impl Effect {
@@ -1739,6 +1745,7 @@ impl Effect {
             controls: [None; 16],
             held: [0.0; 2],
             phase: 0.0,
+            observed: None,
         }
     }
     fn reset(&mut self) {
@@ -1750,6 +1757,7 @@ impl Effect {
         self.controls.fill(None);
         self.held = [0.0; 2];
         self.phase = 0.0;
+        self.observed = None;
     }
     fn set_control(&mut self, parameter: Parameter, control: Automation) {
         match parameter {
@@ -1788,16 +1796,8 @@ impl Effect {
     ) -> [f64; 2] {
         self.sample_modulated(input, position, seconds, rate, bpm, [0.0; 2])
     }
-    fn sample_modulated(
-        &mut self,
-        input: [f64; 2],
-        position: f64,
-        seconds: f64,
-        rate: f64,
-        bpm: f64,
-        modulation: [f64; 2],
-    ) -> [f64; 2] {
-        let mut values = [
+    fn parameter_values(&self) -> [f64; 16] {
+        [
             self.config.cutoff,
             self.config.feedback,
             self.config.mix,
@@ -1814,7 +1814,18 @@ impl Effect {
             self.config.dry.unwrap_or(1.0 - self.config.mix),
             self.config.wet1.unwrap_or(self.config.mix),
             self.config.wet2,
-        ];
+        ]
+    }
+    fn sample_modulated(
+        &mut self,
+        input: [f64; 2],
+        position: f64,
+        seconds: f64,
+        rate: f64,
+        bpm: f64,
+        modulation: [f64; 2],
+    ) -> [f64; 2] {
+        let mut values = self.parameter_values();
         for (value, control) in values.iter_mut().zip(self.controls.iter_mut()) {
             if let Some(control) = control {
                 *value = control.value_with_tempo(position, seconds, bpm);
@@ -1851,6 +1862,24 @@ impl Effect {
         } else {
             feedback
         };
+        self.observed = Some([
+            cutoff,
+            feedback,
+            mix,
+            time,
+            gain,
+            pan,
+            sample_rate,
+            bit_depth,
+            drive,
+            pregain,
+            postgain,
+            room_size,
+            damping,
+            dry,
+            wet1,
+            wet2,
+        ]);
         if matches!(self.config.kind, EffectKind::Bus) {
             return [
                 input[0] * gain * ((pan + 1.0) * FRAC_PI_4).cos(),
@@ -1946,6 +1975,7 @@ pub struct Engine {
     voice_controls: crate::voices::Bank,
     signal_error: bool,
     analysis: crate::analysis::Bank,
+    inspections: crate::inspection::Bank,
     signal_routes: Box<[Option<(usize, SequenceTarget, f64)>]>,
 }
 
@@ -2011,6 +2041,7 @@ impl Engine {
             voice_controls: crate::voices::Bank::new(),
             signal_error: false,
             analysis: crate::analysis::Bank::default(),
+            inspections: crate::inspection::Bank::default(),
             signal_routes: vec![None; crate::signals::MAX_SIGNALS].into_boxed_slice(),
         })
     }
@@ -2028,6 +2059,7 @@ impl Engine {
     }
     pub fn emergency_stop(&mut self) {
         self.analysis.reset();
+        self.inspections.reset();
         self.signal_routes.fill(None);
         self.signals.reset();
         self.patterns.reset();
@@ -2530,7 +2562,18 @@ impl Engine {
                     },
                 )?;
             }
-            AudioCommand::Clear => self.emergency_stop(),
+            AudioCommand::Clear => {
+                let pending = self.inspections.pending;
+                self.emergency_stop();
+                for request in pending.into_iter().flatten() {
+                    self.inspections.publish(crate::inspection::Sample {
+                        request: request.request,
+                        seconds: self.seconds,
+                        ..Default::default()
+                    });
+                }
+            }
+            AudioCommand::Inspect(request) => self.inspections.request(request)?,
             AudioCommand::Analyze { source, window } => self.analysis.configure(source, window)?,
             AudioCommand::Fft(config) => self
                 .analysis
@@ -2551,6 +2594,7 @@ impl Engine {
             AudioCommand::Volume(volume) => self.volume = volume,
             AudioCommand::Create { id, config } => {
                 self.analysis.clear_source(id, false);
+                self.inspections.invalidate(id, false);
                 self.clear_sequences(SequenceTarget::Synth { id })?;
                 self.voice_controls.clear_synth(id);
                 self.extra_controls[id].fill(None);
@@ -2735,6 +2779,7 @@ impl Engine {
             }
             AudioCommand::Dispose { id } => {
                 self.analysis.clear_source(id, false);
+                self.inspections.invalidate(id, false);
                 for route in &mut self.signal_routes {
                     if route.is_some_and(|route| matches!(route.1,SequenceTarget::Param { id: target, effect: false, .. } if target == id)) { *route = None; }
                 }
@@ -2759,6 +2804,7 @@ impl Engine {
             }
             AudioCommand::Effect { id, config } => {
                 self.analysis.clear_source(id, true);
+                self.inspections.invalidate(id, true);
                 self.clear_sequences(SequenceTarget::Effect { id })?;
                 self.effects[id].reset();
                 self.effects[id].active = true;
@@ -2766,6 +2812,7 @@ impl Engine {
             }
             AudioCommand::EffectStop { id } => {
                 self.analysis.clear_source(id, true);
+                self.inspections.invalidate(id, true);
                 for route in &mut self.signal_routes {
                     if route.is_some_and(|route| matches!(route.1,SequenceTarget::Param { id: target, effect: true, .. } if target == id)) { *route = None; }
                 }
@@ -2814,6 +2861,7 @@ impl Engine {
     }
     pub fn next_frame(&mut self) -> [f32; 2] {
         if !self.running {
+            self.capture_inspections();
             return [0.0; 2];
         }
         if self
@@ -3343,6 +3391,7 @@ impl Engine {
         self.seconds += 1.0 / self.sample_rate;
         let frame = mix.map(|sample| (sample * self.volume).tanh() as f32);
         self.analysis.master(frame, self.sample_rate);
+        self.capture_inspections();
         frame
     }
     pub fn next_sample(&mut self) -> f32 {
@@ -3354,6 +3403,90 @@ impl Engine {
     }
     pub fn analysis_snapshot(&self) -> crate::analysis::Snapshot {
         self.analysis.snapshot()
+    }
+    pub fn inspection_snapshot(&self) -> crate::inspection::Snapshot {
+        self.inspections.snapshot()
+    }
+    fn capture_inspections(&mut self) {
+        if !self.inspections.waiting {
+            return;
+        }
+        for index in 0..crate::inspection::CAPACITY {
+            let Some(request) = self.inspections.pending[index].take() else {
+                continue;
+            };
+            let mut sample = crate::inspection::Sample {
+                request: request.request,
+                seconds: self.seconds,
+                ..Default::default()
+            };
+            if !request.invalid {
+                if request.effect {
+                    let effect = &self.effects[request.id];
+                    sample.values[..16].copy_from_slice(
+                        &effect.observed.unwrap_or_else(|| effect.parameter_values()),
+                    );
+                    sample.mask = crate::inspection::VALID | 0xffff;
+                } else {
+                    let synth = &self.synths[request.id];
+                    let config = synth.config;
+                    let (gain, pan, frequency) =
+                        synth
+                            .observed
+                            .unwrap_or((config.gain, config.pan, config.frequency));
+                    sample.values = [
+                        gain,
+                        pan,
+                        frequency.unwrap_or(0.0),
+                        config.decay,
+                        config.glide,
+                        config.cutoff,
+                        config.q,
+                        config.saturation,
+                        config.attack,
+                        config.release,
+                        synth.sampled[0],
+                        synth.sampled[1],
+                        synth.sampled[2],
+                        synth.sampled[3],
+                        config.sustain,
+                        config.hold,
+                        config.pulsewidth,
+                        config.detune2,
+                        config.detune3,
+                        config.index,
+                        config.cm_ratio,
+                        config.feedback,
+                        config.blend,
+                        config.sustain_time,
+                        config.filter_mult,
+                        config.loudness,
+                        synth.sampled_loudness_v,
+                        synth.playback.rate,
+                        synth.playback.start,
+                        synth.playback.end,
+                        synth.playback.loops,
+                        synth.voices.iter().filter(|voice| voice.active).count() as f64,
+                        config.waveform as u8 as f64,
+                        f64::from(config.octave),
+                        config.voices as f64,
+                        f64::from(config.filter_model),
+                        f64::from(config.filter_mode),
+                        f64::from(config.use_adsr),
+                        f64::from(config.antialias),
+                        config.shape as u8 as f64,
+                        f64::from(config.filter),
+                    ];
+                    sample.mask =
+                        crate::inspection::VALID | ((1_u64 << crate::inspection::VALUES) - 1);
+                    if frequency.is_none() {
+                        sample.mask &= !(1 << 2);
+                    }
+                }
+            }
+            self.inspections.publish(sample);
+        }
+        self.inspections.waiting = false;
     }
     pub fn take_signal_error(&mut self) -> bool {
         std::mem::take(&mut self.signal_error)

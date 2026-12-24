@@ -1,12 +1,14 @@
 pub mod analysis;
 pub mod app;
 pub mod audio;
+pub mod console;
 pub mod editor;
 pub mod engine;
 pub mod geometry;
 pub mod graphics;
 pub mod help;
 pub mod highlighting;
+pub mod inspection;
 pub mod lighting;
 pub mod live_patterns;
 pub mod music;

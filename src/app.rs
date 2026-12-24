@@ -1,5 +1,4 @@
 use std::{
-    collections::VecDeque,
     path::{Path, PathBuf},
     sync::{
         Arc,
@@ -33,10 +32,89 @@ struct Session {
     dc_blocker: bool,
 }
 
-struct Message {
-    error: bool,
-    text: String,
-    line: Option<usize>,
+fn clear_console_shortcut(ctx: &egui::Context) -> bool {
+    ctx.input_mut(|input| {
+        input.consume_key(egui::Modifiers::CTRL, egui::Key::Backslash)
+            || input.consume_key(egui::Modifiers::COMMAND, egui::Key::Backslash)
+    })
+}
+
+fn show_console_entry(ui: &mut egui::Ui, entry: &crate::console::Entry, jump: &mut Option<usize>) {
+    use crate::console::Body;
+    match &entry.body {
+        Body::Message(message) => {
+            let color = if message.error {
+                egui::Color32::LIGHT_RED
+            } else {
+                ui.visuals().text_color()
+            };
+            ui.horizontal_wrapped(|ui| {
+                if let Some(line) = message.line
+                    && ui.link(format!("Line {line}")).clicked()
+                {
+                    *jump = Some(line);
+                }
+                ui.colored_label(color, &message.text);
+            });
+        }
+        Body::Group(children) => {
+            egui::CollapsingHeader::new(format!("Executed code: {} messages", children.len()))
+                .id_salt(("console-group", entry.id))
+                .default_open(false)
+                .show(ui, |ui| {
+                    for child in children {
+                        show_console_entry(ui, child, jump);
+                    }
+                });
+        }
+        Body::Inspection {
+            data,
+            sample,
+            pending,
+        } => {
+            egui::CollapsingHeader::new(format!("Inspect {} #{}", data.name, data.id))
+                .id_salt(("console-inspection", entry.id)).default_open(true)
+                .show(ui, |ui| {
+                    let live = sample.as_deref().copied().filter(|sample| sample.mask & crate::inspection::VALID != 0);
+                    if let Some(sample) = live {
+                        ui.label(format!("Native sample at {:.6} seconds; request inspection again to refresh.", sample.seconds));
+                    } else if *pending {
+                        ui.label("Waiting for the next native audio buffer.");
+                    } else {
+                        ui.label("Native state unavailable: audio is unavailable, or the object or session was cleared before capture.");
+                    }
+                    egui::Grid::new(("inspection-properties", entry.id)).striped(true).show(ui, |ui| {
+                        ui.strong("Property");
+                        ui.strong("JavaScript snapshot");
+                        ui.strong("Native sample");
+                        ui.end_row();
+                        for property in &data.properties {
+                            ui.label(&property.name);
+                            ui.label(format!("{:.6}", property.assigned));
+                            if let Some(sample) = live {
+                                if let Some(value) = sample.value(property.parameter, data.effect) { ui.label(format!("{value:.6}")); }
+                                else { ui.label("per-voice pitch"); }
+                            } else { ui.label("unavailable"); }
+                            ui.end_row();
+                        }
+                    });
+                    ui.label("JavaScript getters retain assignment-time values. Native pan uses -1 to 1.");
+                    if matches!(data.compatibility, crate::engine::Compatibility::Upstream) {
+                        ui.label("This object's JavaScript pan uses 0 to 1 (upstream compatibility).");
+                    } else {
+                        ui.label("This object's JavaScript pan uses -1 to 1 (native compatibility).");
+                    }
+                    ui.label("Native samples show shared controls, not individual voice pitches or envelope levels.");
+                    if let Some(sample) = live && !data.effect {
+                        let waveform = ["sine", "saw", "square", "triangle", "pulse"].get(sample.values[32] as usize).unwrap_or(&"unknown");
+                        ui.label(format!("Native settings: {waveform}, octave {}, voices {}/{}, filter enabled {}, model {}, mode {}, staged envelope {}, antialias {}, shape {}.",
+                            sample.values[33], sample.values[31], sample.values[34], sample.values[40] != 0.0, sample.values[35], sample.values[36],
+                            sample.values[37] != 0.0, sample.values[38] != 0.0, if sample.values[39] == 0.0 { "linear" } else { "exponential" }));
+                    }
+                    ui.label(format!("Other supported members: {}", data.methods.join(", ")));
+                });
+        }
+    }
 }
 
 pub struct App {
@@ -47,7 +125,7 @@ pub struct App {
     source: String,
     file_path: String,
     volume: f64,
-    messages: VecDeque<Message>,
+    console: crate::console::Console,
     started: Instant,
     last_frame: Instant,
     has_onframe: bool,
@@ -86,7 +164,7 @@ impl App {
             source,
             file_path,
             volume: 0.8,
-            messages: VecDeque::new(),
+            console: crate::console::Console::default(),
             started: Instant::now(),
             last_frame: Instant::now(),
             has_onframe: false,
@@ -160,10 +238,7 @@ impl App {
         } else {
             None
         };
-        if self.messages.len() == 64 {
-            self.messages.pop_front();
-        }
-        self.messages.push_back(Message { error, text, line });
+        self.console.log(error, text, line);
     }
     fn base_dir(&self) -> PathBuf {
         Path::new(&self.file_path)
@@ -187,6 +262,7 @@ impl App {
         )
     }
     fn reset(&mut self) {
+        self.console.reset();
         self.started = Instant::now();
         if let Some(audio) = &mut self.audio {
             audio.reset();
@@ -239,6 +315,7 @@ impl App {
                     !matches!(
                         command,
                         crate::engine::AudioCommand::Clear
+                            | crate::engine::AudioCommand::Inspect(_)
                             | crate::engine::AudioCommand::SignalCreate { .. }
                             | crate::engine::AudioCommand::SignalUpdate { .. }
                             | crate::engine::AudioCommand::SequenceControl {
@@ -266,14 +343,25 @@ impl App {
         self.world
             .set_signal_snapshot(self.audio.as_ref().and_then(AudioOutput::signal_snapshot));
         self.has_onframe = program.has_onframe;
-        for (error, message) in program.logs {
-            self.log(error, message);
+        let silent = program.console.is_empty();
+        if self.smoke_test {
+            for (error, text) in &program.logs {
+                if *error {
+                    eprintln!("{text}");
+                }
+            }
+        }
+        self.console.apply(program.console, self.selection_line);
+        if self.audio.is_none() {
+            self.console.cancel_pending();
         }
         if !completion.frame {
-            self.log(
-                false,
-                format!("Applied script ({} audio commands).", program.audio.len()),
-            );
+            if silent {
+                self.log(
+                    false,
+                    format!("Applied script ({} audio commands).", program.audio.len()),
+                );
+            }
             if self.smoke_test {
                 self.smoke_applied = Some(self.rendered_frames.load(Ordering::Relaxed));
             }
@@ -501,6 +589,13 @@ impl eframe::App for App {
         }
         let clock = self.clock();
         self.volume = clock.volume;
+        if let Some(snapshot) = self
+            .audio
+            .as_ref()
+            .and_then(AudioOutput::inspection_snapshot)
+        {
+            self.console.samples(snapshot);
+        }
         self.world.set_analysis_snapshot(clock.analysis);
         self.world
             .set_signal_snapshot(self.audio.as_ref().and_then(AudioOutput::signal_snapshot));
@@ -524,6 +619,9 @@ impl eframe::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = &ui.ctx().clone();
         let clock = self.clock();
+        if clear_console_shortcut(ctx) {
+            self.console.clear();
+        }
         if self.help.handle_shortcut(ctx) {
             self.completing = false;
         }
@@ -657,27 +755,19 @@ impl eframe::App for App {
                     if self.audio.is_none() {
                         ui.colored_label(egui::Color32::LIGHT_RED, "Audio unavailable");
                     }
-                    if ui.button("Clear messages").clicked() {
-                        self.messages.clear();
+                    if ui
+                        .button("Clear messages")
+                        .on_hover_text("Ctrl/Cmd+\\ clears only the console.")
+                        .clicked()
+                    {
+                        self.console.clear();
                     }
                 });
                 egui::ScrollArea::vertical()
                     .stick_to_bottom(true)
                     .show(ui, |ui| {
-                        for message in &self.messages {
-                            let color = if message.error {
-                                egui::Color32::LIGHT_RED
-                            } else {
-                                ui.visuals().text_color()
-                            };
-                            ui.horizontal_wrapped(|ui| {
-                                if let Some(line) = message.line
-                                    && ui.link(format!("Line {line}")).clicked()
-                                {
-                                    self.jump = Some(line);
-                                }
-                                ui.colored_label(color, &message.text);
-                            });
+                        for entry in &self.console.entries {
+                            show_console_entry(ui, entry, &mut self.jump);
                         }
                     });
             });
@@ -781,7 +871,7 @@ mod tests {
             source: "// live\nvar value = 1;".into(),
             file_path: String::new(),
             volume: 0.8,
-            messages: VecDeque::new(),
+            console: crate::console::Console::default(),
             started: Instant::now(),
             last_frame: Instant::now(),
             has_onframe: false,
@@ -910,6 +1000,171 @@ mod tests {
             })
             .expect("Editable code must be rendered");
         (scene_index, scene, code_index, code)
+    }
+
+    fn draw_console(
+        ctx: &egui::Context,
+        console: &crate::console::Console,
+        events: Vec<egui::Event>,
+    ) -> egui::FullOutput {
+        ctx.run_ui(
+            egui::RawInput {
+                events,
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1000.0, 800.0),
+                )),
+                ..Default::default()
+            },
+            |ui| {
+                for entry in &console.entries {
+                    show_console_entry(ui, entry, &mut None);
+                }
+            },
+        )
+    }
+
+    fn console_text(output: &egui::FullOutput) -> String {
+        output
+            .shapes
+            .iter()
+            .filter_map(|shape| {
+                if let egui::Shape::Text(text) = &shape.shape {
+                    Some(text.galley.text())
+                } else {
+                    None
+                }
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    #[test]
+    fn console_groups_collapse_and_inspection_displays_both_value_sources() {
+        use crate::console::{Console, Event, Inspection, Property};
+        let ctx = egui::Context::default();
+        let mut console = Console::default();
+        console.apply(
+            vec![
+                Event::Message {
+                    error: false,
+                    text: "first message".into(),
+                },
+                Event::Message {
+                    error: false,
+                    text: "second message".into(),
+                },
+            ],
+            1,
+        );
+        draw_console(&ctx, &console, vec![]);
+        let output = draw_console(&ctx, &console, vec![]);
+        assert!(!console_text(&output).contains("first message"));
+        let pos = output
+            .shapes
+            .iter()
+            .find_map(|shape| {
+                if let egui::Shape::Text(text) = &shape.shape
+                    && text.galley.text().starts_with("Executed code:")
+                {
+                    Some(
+                        text.galley
+                            .mesh_bounds
+                            .translate(text.pos.to_vec2())
+                            .center(),
+                    )
+                } else {
+                    None
+                }
+            })
+            .unwrap();
+        draw_console(&ctx, &console, vec![egui::Event::PointerMoved(pos)]);
+        for pressed in [true, false] {
+            draw_console(
+                &ctx,
+                &console,
+                vec![egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed,
+                    modifiers: egui::Modifiers::NONE,
+                }],
+            );
+        }
+        let mut output = draw_console(&ctx, &console, vec![]);
+        for _ in 0..20 {
+            output = draw_console(&ctx, &console, vec![]);
+        }
+        assert!(console_text(&output).contains("first message"));
+        console.clear();
+        console.apply(
+            vec![Event::Inspect(Inspection {
+                request: 1,
+                id: 0,
+                effect: false,
+                compatibility: crate::engine::Compatibility::Native,
+                name: "Sine".into(),
+                properties: vec![Property {
+                    name: "gain".into(),
+                    parameter: crate::engine::Parameter::Gain,
+                    assigned: 0.6,
+                }],
+                methods: vec!["inspect".into()],
+            })],
+            1,
+        );
+        let mut snapshot = crate::inspection::Snapshot::default();
+        snapshot.samples[0].request = 1;
+        snapshot.samples[0].mask = crate::inspection::VALID | 1;
+        snapshot.samples[0].values[0] = 0.8;
+        console.samples(snapshot);
+        draw_console(&ctx, &console, vec![]);
+        let text = console_text(&draw_console(&ctx, &console, vec![]));
+        for expected in [
+            "JavaScript snapshot",
+            "Native sample",
+            "0.600000",
+            "0.800000",
+        ] {
+            assert!(text.contains(expected), "{text}");
+        }
+    }
+
+    #[test]
+    fn console_clear_shortcut_preserves_editor_and_session_state() {
+        let ctx = egui::Context::default();
+        let mut app = app(&ctx);
+        draw(&ctx, &mut app, vec![], false);
+        let original = app.source.clone();
+        let started = app.started;
+        app.overlay_code = true;
+        app.has_onframe = true;
+        for modifiers in [egui::Modifiers::CTRL, egui::Modifiers::COMMAND] {
+            app.console.log(false, "Keep audio running".into(), None);
+            let _ = ctx.run_ui(
+                egui::RawInput {
+                    modifiers,
+                    events: vec![egui::Event::Key {
+                        key: egui::Key::Backslash,
+                        physical_key: Some(egui::Key::Backslash),
+                        pressed: true,
+                        repeat: false,
+                        modifiers,
+                    }],
+                    ..Default::default()
+                },
+                |ui| {
+                    assert!(clear_console_shortcut(&ctx));
+                    assert!(!clear_console_shortcut(&ctx));
+                    app.console.clear();
+                    app.show_workspace(ui, 0.0, false);
+                },
+            );
+            assert!(app.console.entries.is_empty());
+            assert_eq!(app.source, original);
+            assert_eq!(app.started, started);
+            assert!(app.overlay_code && app.has_onframe);
+        }
     }
 
     #[test]

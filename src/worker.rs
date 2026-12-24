@@ -78,7 +78,7 @@ enum Event {
     Ready,
     Complete {
         id: u64,
-        result: Result<Completion, String>,
+        result: Result<Box<Completion>, String>,
     },
     Failed(String),
 }
@@ -153,7 +153,7 @@ impl Worker {
                             let result = match error {
                                 Some(error) => Err(error),
                                 None => Program::from_commands(commands, &base_dir, has_onframe)
-                                    .map(|program| Completion { program, frame }),
+                                    .map(|program| Box::new(Completion { program, frame })),
                             };
                             Event::Complete { id, result }
                         }
@@ -251,7 +251,7 @@ impl Worker {
                         return Err("JavaScript worker returned an unexpected job".into());
                     }
                     self.pending = None;
-                    return result.map(Some);
+                    return result.map(|completion| Some(*completion));
                 }
                 Ok(Event::Failed(error)) => return Err(error),
                 Err(TryRecvError::Empty) => break,

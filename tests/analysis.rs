@@ -378,6 +378,7 @@ fn analysis_at_capacity_never_allocates_or_reclaims_on_the_small_audio_stack() {
             for command in &commands {
                 engine.apply_ref(command).unwrap();
             }
+
             for _ in 0..20_000 {
                 assert!(engine.next_frame().iter().all(|value| value.is_finite()));
             }
@@ -388,6 +389,40 @@ fn analysis_at_capacity_never_allocates_or_reclaims_on_the_small_audio_stack() {
             assert!(snapshot.versions.iter().all(|version| *version != 0));
             assert!(snapshot.bands.iter().any(|value| *value > 0.001));
             assert_eq!(engine.analysis_snapshot(), Snapshot::default());
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+}
+
+#[test]
+fn inspection_at_capacity_never_allocates_or_reclaims_on_the_small_audio_stack() {
+    let mut runtime = Runtime::new().unwrap();
+    let mut engine = Box::new(Engine::new(8000).unwrap());
+    let commands = runtime.evaluate(
+        "sources=[];for(var i=0;i<8;i++)sources.push(Sine({gain:.5}));for(var s of sources)s.inspect();"
+    ).unwrap().audio;
+    std::thread::Builder::new()
+        .stack_size(128 * 1024)
+        .spawn(move || {
+            TRACK_MEMORY.set(true);
+            for command in &commands {
+                engine.apply_ref(command).unwrap();
+            }
+            engine.next_frame();
+            let snapshot = engine.inspection_snapshot();
+            engine.reset();
+            TRACK_MEMORY.set(false);
+            assert_eq!(MEMORY_EVENTS.get(), 0);
+            assert!(snapshot.samples.iter().all(|sample| sample.request != 0
+                && sample.value(ribber::engine::Parameter::Gain, false) == Some(0.5)));
+            assert!(
+                engine
+                    .inspection_snapshot()
+                    .samples
+                    .iter()
+                    .all(|sample| sample.request == 0)
+            );
         })
         .unwrap()
         .join()

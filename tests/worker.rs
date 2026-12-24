@@ -27,6 +27,52 @@ fn finish(worker: &mut Worker) -> Result<Completion, String> {
 }
 
 #[test]
+fn isolated_worker_returns_bounded_ordered_console_inspections() {
+    use ribber::console::{Body, Console, Event};
+    let mut worker = ready();
+    worker.submit("s=Sine();s.inspect();Console.clear();Console.detail=5;for(var i=0;i<7;i++)s.inspect();".into(), ".".into()).unwrap();
+    let program = finish(&mut worker).unwrap().program;
+    assert_eq!(
+        program
+            .console
+            .iter()
+            .filter(|event| matches!(event, Event::Inspect(_)))
+            .count(),
+        8
+    );
+    let mut engine = Engine::new(8000).unwrap();
+    for command in &program.audio {
+        engine.apply_ref(command).unwrap();
+    }
+    engine.next_frame();
+    let mut console = Console::default();
+    console.apply(program.console, 1);
+    console.samples(engine.inspection_snapshot());
+    let Body::Group(entries) = &console.entries[0].body else {
+        panic!("Seven inspections should group together");
+    };
+    assert_eq!(entries.len(), 7);
+    assert!(entries.iter().all(|entry| matches!(
+        entry.body,
+        Body::Inspection {
+            sample: Some(_),
+            pending: false,
+            ..
+        }
+    )));
+    worker
+        .submit(
+            "console.log(Number(s.gain));console.clear();".into(),
+            ".".into(),
+        )
+        .unwrap();
+    let program = finish(&mut worker).unwrap().program;
+    assert_eq!(program.logs.len(), 1);
+    console.apply(program.console, 1);
+    assert!(console.entries.is_empty());
+}
+
+#[test]
 fn isolated_worker_preserves_globals_and_returns_validated_commands() {
     let mut worker = ready();
     worker

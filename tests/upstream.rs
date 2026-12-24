@@ -128,6 +128,11 @@ struct Case {
 #[derive(Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 enum Oracle {
+    Console {
+        entries: usize,
+        groups: usize,
+        inspections: usize,
+    },
     AudioMapping {
         property: ribber::geometry::GraphicParameter,
         multiplier: f64,
@@ -425,6 +430,61 @@ fn world(program: Program) -> World {
 
 fn assert_oracle(case: &Case, oracle: &Oracle, mut runtime: Runtime, program: Program) {
     match oracle {
+        Oracle::Console {
+            entries,
+            groups,
+            inspections,
+        } => {
+            use ribber::console::Body;
+            let mut engine = Engine::new(8000).unwrap();
+            for command in &program.audio {
+                engine.apply_ref(command).unwrap();
+            }
+            engine.next_frame();
+            let mut console = ribber::console::Console::default();
+            console.apply(program.console, 1);
+            console.samples(engine.inspection_snapshot());
+            assert_eq!(console.entries.len(), *entries, "{}", case.id);
+            assert_eq!(
+                console
+                    .entries
+                    .iter()
+                    .filter(|entry| matches!(entry.body, Body::Group(_)))
+                    .count(),
+                *groups,
+                "{}",
+                case.id
+            );
+            let count = console
+                .entries
+                .iter()
+                .flat_map(|entry| {
+                    if let Body::Group(children) = &entry.body {
+                        children.as_slice()
+                    } else {
+                        std::slice::from_ref(entry)
+                    }
+                })
+                .filter(|entry| {
+                    if let Body::Inspection {
+                        data,
+                        sample,
+                        pending,
+                    } = &entry.body
+                    {
+                        assert!(!pending);
+                        let sample = sample.as_ref().unwrap();
+                        assert!(data.properties.iter().any(|property| {
+                            sample.value(property.parameter, data.effect).is_some()
+                        }));
+                        true
+                    } else {
+                        false
+                    }
+                })
+                .count();
+            assert_eq!(count, *inspections, "{}", case.id);
+        }
         Oracle::AudioMapping {
             property,
             multiplier,
@@ -930,17 +990,36 @@ fn assert_oracle(case: &Case, oracle: &Oracle, mut runtime: Runtime, program: Pr
 #[test]
 fn isolated_tutorial_cases_check_native_behavior_and_expose_known_gaps() {
     for case in manifest().cases {
-        let mut runtime = Runtime::new().unwrap();
-        runtime.set_base_dir(root().join("examples"));
-        runtime.evaluate("Gibber.seed=42;").unwrap();
-        let result = runtime.evaluate(&selection(&case.path, &case.ranges));
-        case.validation
-            .assert_result(&case.id, result.as_ref().err().map(String::as_str));
-        if let Some(oracle) = &case.oracle {
-            assert_oracle(&case, oracle, runtime, result.unwrap());
-        }
-        println!("{}: {:?}", case.id, case.coverage);
+        assert_case(&case);
     }
+}
+
+fn assert_case(case: &Case) {
+    let mut runtime = Runtime::new().unwrap();
+    runtime.set_base_dir(root().join("examples"));
+    runtime.evaluate("Gibber.seed=42;").unwrap();
+    let result = runtime.evaluate(&selection(&case.path, &case.ranges));
+    case.validation
+        .assert_result(&case.id, result.as_ref().err().map(String::as_str));
+    if let Some(oracle) = &case.oracle {
+        assert_oracle(case, oracle, runtime, result.unwrap());
+    }
+    println!("{}: {:?}", case.id, case.coverage);
+}
+
+#[test]
+fn unchanged_console_selections_verify_native_inspection_and_grouping() {
+    for case in manifest()
+        .cases
+        .into_iter()
+        .filter(|case| matches!(case.oracle, Some(Oracle::Console { .. })))
+    {
+        assert_case(&case);
+    }
+    Runtime::new()
+        .unwrap()
+        .evaluate(&fs::read_to_string(fixture("playground/examples/console.js")).unwrap())
+        .unwrap();
 }
 
 #[test]

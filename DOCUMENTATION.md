@@ -1269,6 +1269,56 @@ The complete unchanged `mapping.js` now validates.
 Native tests verify thirteen unchanged selections across mappings, textures, FFT, and numeric outputs.
 Hydra, p5, and remote Freesound integrations remain separate tasks.
 
+## Native console and object inspection
+
+The native console shows creation, sequence, routing, and explicit log messages.
+For example, `synth = Synth().note.seq(0, 1/4)` produces creation and sequence notifications.
+Executions producing at least two messages form collapsed groups.
+- Click a group's disclosure arrow to reveal its messages.
+- Set `Console.detail = 5` to group executions producing at least five messages.
+- Call `Console.clear()` or `console.clear()` to remove console history.
+- Press `Ctrl+\` or `Cmd+\` to clear only the console.
+
+Clearing leaves the editor, audio, graphics, and grouping threshold unchanged.
+For example, `Console.clear()` keeps a running synth playing.
+`Console.detail` accepts integers from 1 through 64.
+For example, `Console.detail = 1` groups even single-message executions.
+A session reset restores the default threshold of two.
+
+Instruments and effects expose `.inspect()` in the native console.
+For example, `synth.inspect()` shows supported numeric properties and other supported members.
+Inspection tables distinguish JavaScript assignment-time snapshots from native processed controls.
+For example, `synth.gain.seq([0.2, 0.8], 1/8)` changes native gain without updating its JavaScript getter.
+Run `synth.inspect()` afterward to compare both values.
+The native column captures the next processed frame and arrives after its audio buffer finishes.
+Each result includes its native capture time.
+Run `.inspect()` again to refresh; previous results remain historical.
+
+Native samples show shared controls, not individual voice pitches or envelope levels.
+For example, a note sequence displays frequency as `per-voice pitch` without a shared frequency control.
+Native instrument settings also show waveform, octave, voice counts, filter settings, and envelope settings.
+Native pan ranges from -1 through 1.
+Upstream JavaScript pan ranges from 0 through 1.
+For example, create `synth = Synth()` after `Gibber.compatibility = 'upstream'`; its default pan maps to zero.
+Paused transport captures held native values without advancing audio or clocks.
+For example, `Clock.pause(); synth.inspect()` inspects the paused state.
+
+Inspection never executes JavaScript or samples signal generators inside the audio callback.
+Cleared or replaced sources cannot provide another object's pending result.
+For example, `synth.inspect(); synth.dispose()` marks that native state unavailable.
+Clearing console history prevents delayed results from recreating removed entries.
+For example, `synth.inspect(); Console.clear()` leaves no inspection entry.
+Audio failure and session resets cancel pending results.
+
+Console history retains at most 64 entries, including group headers and children.
+Older groups or messages disappear when this limit is reached.
+Messages contain at most 4096 characters.
+Each execution supports eight inspections, each with 32 numeric properties and 24 other members.
+For example, a ninth `.inspect()` in one execution throws a range error.
+Native capture uses fixed storage and allocates no audio-thread memory.
+Browser developer tools, worklets, and arbitrary audio-thread callbacks remain unsupported.
+The unchanged console tutorial validates with native console behavior tests.
+
 ## Graphics and animation
 
 ```javascript

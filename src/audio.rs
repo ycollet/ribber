@@ -34,6 +34,7 @@ struct Shared {
     analysis_versions: [AtomicU64; crate::analysis::SOURCES],
     analysis_bands: [AtomicU64; crate::analysis::MAX_BANDS],
     fft_version: AtomicU64,
+    inspections: [[AtomicU64; crate::inspection::VALUES + 3]; crate::inspection::CAPACITY],
 }
 
 impl Default for Shared {
@@ -57,6 +58,7 @@ impl Default for Shared {
             analysis_versions: std::array::from_fn(|_| AtomicU64::new(0)),
             analysis_bands: std::array::from_fn(|_| AtomicU64::new(0)),
             fft_version: AtomicU64::new(0),
+            inspections: std::array::from_fn(|_| std::array::from_fn(|_| AtomicU64::new(0))),
         }
     }
 }
@@ -121,6 +123,33 @@ impl Shared {
                 f64::from_bits(self.analysis_bands[id].load(Ordering::Acquire))
             }),
             fft_version: self.fft_version.load(Ordering::Acquire),
+        })
+    }
+    fn publish_inspections(&self, snapshot: crate::inspection::Snapshot) {
+        self.signal_epoch.fetch_add(1, Ordering::AcqRel);
+        for (target, sample) in self.inspections.iter().zip(snapshot.samples) {
+            target[0].store(sample.request, Ordering::Relaxed);
+            target[1].store(sample.mask, Ordering::Relaxed);
+            target[2].store(sample.seconds.to_bits(), Ordering::Relaxed);
+            for (target, value) in target[3..].iter().zip(sample.values) {
+                target.store(value.to_bits(), Ordering::Relaxed);
+            }
+        }
+        self.signal_epoch.fetch_add(1, Ordering::Release);
+    }
+    fn inspection_snapshot(&self) -> Option<crate::inspection::Snapshot> {
+        self.read_snapshot(|| crate::inspection::Snapshot {
+            samples: std::array::from_fn(|index| {
+                let source = &self.inspections[index];
+                crate::inspection::Sample {
+                    request: source[0].load(Ordering::Acquire),
+                    mask: source[1].load(Ordering::Acquire),
+                    seconds: f64::from_bits(source[2].load(Ordering::Acquire)),
+                    values: std::array::from_fn(|index| {
+                        f64::from_bits(source[index + 3].load(Ordering::Acquire))
+                    }),
+                }
+            }),
         })
     }
     fn clock(&self) -> ClockSnapshot {
@@ -314,6 +343,9 @@ impl AudioOutput {
     pub fn signal_snapshot(&self) -> Option<crate::signals::SignalSnapshot> {
         self.shared.signal_snapshot()
     }
+    pub fn inspection_snapshot(&self) -> Option<crate::inspection::Snapshot> {
+        self.shared.inspection_snapshot()
+    }
     pub fn errors(&self) -> impl Iterator<Item = String> + '_ {
         self.errors.try_iter().map(|error| error.to_string()).chain(
             self.shared
@@ -451,6 +483,7 @@ where
                     .store(engine.seconds().to_bits(), Ordering::Release);
                 shared.bpm.store(engine.bpm().to_bits(), Ordering::Release);
                 shared.publish_analysis(engine.analysis_snapshot());
+                shared.publish_inspections(engine.inspection_snapshot());
                 shared.clock_generation.store(generation, Ordering::Release);
             },
             on_error,
@@ -1076,6 +1109,42 @@ mod tests {
         assert_eq!(
             shared.analysis_snapshot(),
             Some(crate::analysis::Snapshot::default())
+        );
+    }
+
+    #[test]
+    fn inspection_publication_rejects_partial_and_stale_generations() {
+        let shared = Shared::default();
+        let mut snapshot = crate::inspection::Snapshot::default();
+        snapshot.samples[0] = crate::inspection::Sample {
+            request: 7,
+            mask: crate::inspection::VALID | 1,
+            seconds: 0.25,
+            ..Default::default()
+        };
+        snapshot.samples[0].values[0] = 0.8;
+        shared.publish_inspections(snapshot);
+        let sample = shared.inspection_snapshot().unwrap().samples[0];
+        assert_eq!(sample.request, 7);
+        assert_eq!(sample.seconds, 0.25);
+        assert_eq!(
+            sample.value(crate::engine::Parameter::Gain, false),
+            Some(0.8)
+        );
+        shared.signal_epoch.fetch_add(1, Ordering::AcqRel);
+        assert!(shared.inspection_snapshot().is_none());
+        shared.signal_epoch.fetch_add(1, Ordering::Release);
+        shared.generation.store(1, Ordering::Release);
+        assert!(shared.inspection_snapshot().is_none());
+        shared.publish_inspections(crate::inspection::Snapshot::default());
+        shared.clock_generation.store(1, Ordering::Release);
+        assert!(
+            shared
+                .inspection_snapshot()
+                .unwrap()
+                .samples
+                .iter()
+                .all(|sample| sample.request == 0)
         );
     }
 

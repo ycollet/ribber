@@ -28,6 +28,7 @@ pub struct Program {
     pub graphics: Vec<GraphicsCommand>,
     pub scene: Option<Scene>,
     pub logs: Vec<(bool, String)>,
+    pub console: Vec<crate::console::Event>,
     pub has_onframe: bool,
 }
 
@@ -97,6 +98,13 @@ pub enum Root {
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(tag = "op", rename_all = "lowercase", deny_unknown_fields)]
 pub enum ScriptCommand {
+    Inspect {
+        inspection: crate::console::Inspection,
+    },
+    ConsoleClear,
+    ConsoleDetail {
+        detail: u8,
+    },
     Analyze {
         source: crate::analysis::Source,
         window: usize,
@@ -743,11 +751,43 @@ impl Program {
             graphics: Vec::new(),
             scene: None,
             logs: Vec::new(),
+            console: Vec::new(),
             has_onframe,
         };
         let mut last_camera = None;
         for command in commands {
             let audio = match command {
+                ScriptCommand::Inspect { inspection } => {
+                    inspection.validate()?;
+                    if program.console.iter().any(|event| matches!(event, crate::console::Event::Inspect(previous) if previous.request == inspection.request)) {
+                        return Err("Inspection request identifiers must be unique".into());
+                    }
+                    if program
+                        .console
+                        .iter()
+                        .filter(|event| matches!(event, crate::console::Event::Inspect(_)))
+                        .count()
+                        == 8
+                    {
+                        return Err("At most eight inspections per evaluation".into());
+                    }
+                    let request = inspection.native_request();
+                    program
+                        .console
+                        .push(crate::console::Event::Inspect(inspection));
+                    Some(AudioCommand::Inspect(request))
+                }
+                ScriptCommand::ConsoleClear => {
+                    program.console.push(crate::console::Event::Clear);
+                    None
+                }
+                ScriptCommand::ConsoleDetail { detail } => {
+                    if !(1..=64).contains(&detail) {
+                        return Err("Console.detail must be from 1 to 64".into());
+                    }
+                    program.console.push(crate::console::Event::Detail(detail));
+                    None
+                }
                 ScriptCommand::Analyze { source, window } => {
                     source.validate().map_err(str::to_owned)?;
                     crate::analysis::validate_window(window).map_err(str::to_owned)?;
@@ -1656,6 +1696,10 @@ impl Program {
                             "Console messages may contain at most 4096 Unicode characters".into(),
                         );
                     }
+                    program.console.push(crate::console::Event::Message {
+                        error,
+                        text: message.clone(),
+                    });
                     program.logs.push((error, message));
                     None
                 }
@@ -1672,6 +1716,11 @@ impl Program {
                 }
             };
             if let Some(command) = audio {
+                if let Some(text) = crate::console::notification(&command) {
+                    program
+                        .console
+                        .push(crate::console::Event::Message { error: false, text });
+                }
                 program.audio.push(command);
             }
         }
@@ -1813,6 +1862,8 @@ impl Runtime {
                 include_str!("bootstrap.js"),
                 "\n",
                 include_str!("analysis.js"),
+                "\n",
+                include_str!("console.js"),
                 "\n",
                 include_str!("drums.js"),
                 "\n",

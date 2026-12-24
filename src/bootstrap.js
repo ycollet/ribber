@@ -41,7 +41,7 @@ function __ribberGuard(object,name) {
   const limits={note:1,notef:1,notec:1,chord:1,trigger:1,tidal:2,connect:object.__gen?1:2,disconnect:object.__gen?1:0,stop:0,dispose:0,
     bus:0,render:2,texture:2,bump:2,translate:3,scale:1,rotate:4,color:3,material:1,lookAt:3,clear:0,
     pause:0,resume:0,start:1,play:1,btos:1,stob:1,mstos:1,btoms:1,toSamples:1,ms:1,samples:1,
-    reverse:0,transpose:1,shuffle:0,spread:1,out:4,follow:3,map:3};
+    reverse:0,transpose:1,shuffle:0,spread:1,out:4,follow:3,map:3,inspect:0};
   for(const key of Object.keys(object)) {
     const descriptor=Object.getOwnPropertyDescriptor(object,key);
     if(typeof descriptor.value==="function" && !key.startsWith("__"))
@@ -1510,6 +1510,7 @@ function __ribberSynth(preset={},options,convertTime=true,name="Synth",catalog=_
     __ribberCommands.push({op:"param",id,effect:false,parameter,control});
   },false,{kind:"param",id,effect:false,parameter});
   __ribberAttachAnalysis(synth,id,false);
+  __ribberAttachInspection(synth,id,false,name);
   synth=__ribberGuard(synth,name);
   __ribberSynths[id]=synth;
   __ribberTarget(synth).fx=__ribberFx([synth],synth);
@@ -1769,6 +1770,7 @@ function __ribberEffect(kind,options={},overrides) {
   if(kind==="delay")Object.defineProperty(effect,"wetdry",{enumerable:true,
     get:()=>effect.mix,set:value=>{effect.mix=value;}});
   __ribberAttachAnalysis(effect,id,true);
+  __ribberAttachInspection(effect,id,true,kind);
   effect=__ribberGuard(effect,kind==="bus"?"Bus2":kind);
   __ribberEffects[id]=effect;
   __ribberCommands.push({op:"effect",id,config});
