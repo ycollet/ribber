@@ -608,6 +608,44 @@ mod tests {
     use crate::scripting::Runtime;
 
     #[test]
+    fn custom_graphs_and_named_sequences_fit_the_small_audio_stack_at_capacity() {
+        let mut runtime = Runtime::new().unwrap();
+        let source = "var Tone=Make({name:'Level',type:'Ugen',properties:{level:13.75},\
+            constructor:function(){const g=Gibberish.genish;const a=g.in('level');\
+            const b=g.add(a,a);const c=g.add(b,b);const d=g.add(c,c);return g.cycle(g.add(d,d));}});\
+            for(let i=0;i<16;i++){var s=Tone().connect();s.level.seq([6.875,13.75],1/4);}";
+        let program = runtime.evaluate(source).unwrap();
+        assert_eq!(program.audio.len(), crate::engine::MAX_COMMANDS);
+        let batch = Arc::new(CommandBatch::new(&program.audio).unwrap());
+        let owner = batch.clone();
+        let mut engine = Engine::new(8000).unwrap();
+        std::thread::Builder::new()
+            .stack_size(128 * 1024)
+            .spawn(move || {
+                for command in batch.commands().iter() {
+                    engine.apply_ref(command).unwrap();
+                }
+                let mut audible = false;
+                for _ in 0..5000 {
+                    let frame = engine.next_frame();
+                    assert!(
+                        frame
+                            .iter()
+                            .all(|value| value.is_finite() && value.abs() <= 1.0)
+                    );
+                    audible |= frame[0].abs() > 0.01;
+                }
+                assert!(audible);
+                engine.reset();
+                assert_eq!(engine.next_frame(), [0.0; 2]);
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+        assert_eq!(Arc::strong_count(&owner), 1);
+    }
+
+    #[test]
     fn scheduled_whole_batches_apply_at_the_native_sample_boundary_and_cancel_on_reset() {
         let mut runtime = Runtime::new().unwrap();
         let program = runtime

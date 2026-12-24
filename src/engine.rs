@@ -121,6 +121,7 @@ pub enum Instrument {
 #[derive(Clone, Copy, Debug, Deserialize, Serialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct SynthConfig {
+    pub custom_signal: Option<usize>,
     pub pulsewidth: f64,
     pub antialias: bool,
     pub detune2: f64,
@@ -161,6 +162,7 @@ pub struct SynthConfig {
 impl Default for SynthConfig {
     fn default() -> Self {
         Self {
+            custom_signal: None,
             pulsewidth: 0.5,
             antialias: true,
             detune2: 0.0,
@@ -693,6 +695,14 @@ pub enum AudioCommand {
     SignalCreate {
         id: usize,
         signal: Signal,
+        custom: bool,
+    },
+    SignalBounds {
+        id: usize,
+        signal: Signal,
+    },
+    SignalRelease {
+        id: usize,
     },
     SignalUpdate {
         id: usize,
@@ -1368,6 +1378,9 @@ impl SynthSlot {
         self.sampled = [0.0, 1.0, 1.0, 0.0];
         self.sampled_loudness_v = 1.0;
         self.routes = Routes::default();
+        if config.custom_signal.is_some() {
+            self.routes.clear();
+        }
         self.filter = [[0.0; 4]; 2];
         self.filter_per_note = false;
         self.playback = crate::sampler::Playback::default();
@@ -1495,10 +1508,10 @@ impl SynthSlot {
         seconds: f64,
         rate: f64,
         bpm: f64,
-        modulation: ([f64; 3], bool),
+        modulation: ([f64; 3], bool, Option<f64>),
         voice_values: &[crate::voices::Values],
     ) -> [f64; 2] {
-        let (modulation, frequency_modulated) = modulation;
+        let (modulation, frequency_modulated, custom) = modulation;
         let gain = self.controls[0]
             .as_mut()
             .map_or(self.config.gain, |control| {
@@ -1516,7 +1529,7 @@ impl SynthSlot {
             .map(|control| control.value_with_tempo(position, seconds, bpm))
             .or(self.config.frequency);
         self.observed = Some((gain, pan, frequency));
-        let mut signals = [0.0; 2];
+        let mut signals = [custom.unwrap_or(0.0); 2];
         let separate_filter = self.config.voices > 1
             || self.config.filter_mult > 0.0
             || self.controls[12].is_some()
@@ -2504,6 +2517,13 @@ impl Engine {
                 connect,
             } => {
                 target.validate()?;
+                if let SequenceTarget::Signal {
+                    id: destination,
+                    parameter,
+                } = target
+                {
+                    return self.signals.modulate(id, destination, parameter, connect);
+                }
                 if !scale.is_finite()
                     || !(1.0..=2.0).contains(&scale)
                     || !matches!(target, SequenceTarget::Param { effect, parameter, .. }
@@ -2528,8 +2548,25 @@ impl Engine {
                         Some((id, target, scale));
                 }
             }
-            AudioCommand::SignalCreate { id, signal } => {
-                self.signals.create(id, signal, self.seconds)?
+            AudioCommand::SignalCreate { id, signal, custom } => {
+                if custom {
+                    self.signals.create_custom(id, signal, self.seconds)?;
+                } else {
+                    self.signals.create(id, signal, self.seconds)?;
+                }
+            }
+            AudioCommand::SignalBounds { id, signal } => self.signals.expand(id, signal)?,
+            AudioCommand::SignalRelease { id } => {
+                for parameter in 0..crate::custom::MAX_INPUTS {
+                    self.patterns.detach(
+                        SequenceTarget::Signal {
+                            id,
+                            parameter: parameter as u8,
+                        },
+                        None,
+                    )?;
+                }
+                self.signals.release_custom(id)?;
             }
             AudioCommand::SignalUpdate {
                 id,
@@ -2597,6 +2634,9 @@ impl Engine {
             AudioCommand::Transport(running) => self.running = running,
             AudioCommand::Volume(volume) => self.volume = volume,
             AudioCommand::Create { id, config } => {
+                if let Some(signal) = config.custom_signal {
+                    self.signals.check_custom(signal)?;
+                }
                 self.analysis.clear_source(id, false);
                 self.inspections.invalidate(id, false);
                 self.clear_sequences(SequenceTarget::Synth { id })?;
@@ -3357,7 +3397,14 @@ impl Engine {
                 self.seconds,
                 self.sample_rate,
                 self.bpm,
-                (modulation, frequency_modulated),
+                (
+                    modulation,
+                    frequency_modulated,
+                    synth
+                        .config
+                        .custom_signal
+                        .and_then(|id| snapshot.values[id]),
+                ),
                 self.voice_controls.rows(id),
             );
             self.analysis.tap(id, false, signal);

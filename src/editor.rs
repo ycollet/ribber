@@ -212,6 +212,7 @@ pub const COMPLETIONS: &[&str] = &[
     "lfo('sine',4,40,0).connect(synth.frequency)",
     "lfo('noise',2,0.25,0.5)",
     "gen(0.5+cycle(0.1)*0.45)",
+    "Make({name:'Tone',type:'Ugen',properties:{frequency:220,gain:0.15},constructor:function(){const g=Gibberish.genish;return g.mul(g.cycle(g.in('frequency')),g.in('gain'));}})",
     "gen(beats(4))",
     "beats(4)",
     "btof(4)",

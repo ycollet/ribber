@@ -42,6 +42,15 @@ pub enum RawSignal {
     Cycle {
         value: Box<Self>,
     },
+    AudioCycle {
+        value: Box<Self>,
+    },
+    Input {
+        index: u8,
+        value: f64,
+        min: f64,
+        max: f64,
+    },
     Ramp {
         value: Box<Self>,
     },
@@ -227,7 +236,10 @@ impl RawSignal {
                 }
                 (Operation::Constant(*value), (*value, *value))
             }
-            Self::Parameter { value, min, max } => {
+            Self::Parameter { value, min, max }
+            | Self::Input {
+                value, min, max, ..
+            } => {
                 if !value.is_finite()
                     || !min.is_finite()
                     || !max.is_finite()
@@ -240,9 +252,26 @@ impl RawSignal {
                         "Signal parameter bounds must be finite and contain their value".into(),
                     );
                 }
-                let index = signal.parameter_count;
+                let index = if let Self::Input { index, .. } = self {
+                    if usize::from(*index) >= crate::custom::MAX_INPUTS {
+                        return Err("Make supports at most eight named inputs".into());
+                    }
+                    usize::from(*index)
+                } else {
+                    signal.parameter_count
+                };
+                if index >= MAX_NODES {
+                    return Err("Signals allow at most 32 parameters".into());
+                }
+                if let Self::Input { .. } = self
+                    && signal.operations[..signal.len].iter().any(|operation|
+                        matches!(operation, Operation::Parameter { index: other, value: previous }
+                            if *other == index && (*previous != *value || signal.parameters[index] != (*min, *max))))
+                {
+                    return Err("Repeated Make inputs must share defaults and bounds".into());
+                }
                 signal.parameters[index] = (*min, *max);
-                signal.parameter_count += 1;
+                signal.parameter_count = signal.parameter_count.max(index + 1);
                 (
                     Operation::Parameter {
                         index,
@@ -343,6 +372,13 @@ impl RawSignal {
                 let bounds = value.append(signal, depth + 1)?;
                 if bounds.0 < 0.0 || bounds.1 > 100.0 {
                     return Err("cycle frequency must remain between 0 and 100 Hz".into());
+                }
+                (Operation::Cycle, (-1.0, 1.0))
+            }
+            Self::AudioCycle { value } => {
+                let bounds = value.append(signal, depth + 1)?;
+                if bounds.0 < -20000.0 || bounds.1 > 20000.0 {
+                    return Err("Make cycle frequency must remain within +/-20000 Hz".into());
                 }
                 (Operation::Cycle, (-1.0, 1.0))
             }
@@ -626,6 +662,8 @@ struct RunningSignal {
     controls: Box<[Option<crate::engine::Automation>; MAX_NODES]>,
     version: u64,
     bounds: (f64, f64),
+    custom: bool,
+    bases: [f64; MAX_NODES],
 }
 
 #[derive(Clone)]
@@ -642,6 +680,7 @@ pub struct SignalBank {
     sequences: Box<[Option<SignalSequence>]>,
     snapshot: SignalSnapshot,
     next_version: u64,
+    modulations: Box<[Option<(usize, usize, u8)>]>,
 }
 
 impl Signal {
@@ -693,6 +732,8 @@ impl SignalBank {
                     state,
                     version: 0,
                     bounds: (-1000000.0, 1000000.0),
+                    custom: false,
+                    bases: [0.0; MAX_NODES],
                     controls: vec![None; MAX_NODES]
                         .into_boxed_slice()
                         .try_into()
@@ -703,6 +744,7 @@ impl SignalBank {
             .into_boxed_slice();
         Self {
             next_version: 0,
+            modulations: vec![None; MAX_SIGNALS].into_boxed_slice(),
             slots,
             sequences: (0..crate::sequencing::MAX_SEQUENCES)
                 .map(|_| None)
@@ -715,11 +757,14 @@ impl SignalBank {
         }
     }
     pub fn reset(&mut self) {
+        self.modulations.fill(None);
         for slot in &mut self.slots {
             slot.signal = None;
             slot.controls.fill(None);
             slot.version = 0;
             slot.bounds = (-1000000.0, 1000000.0);
+            slot.custom = false;
+            slot.bases.fill(0.0);
         }
         self.sequences.fill(None);
         self.snapshot.values.fill(None);
@@ -732,7 +777,7 @@ impl SignalBank {
                     || self
                         .slots
                         .get(*dependency)
-                        .is_none_or(|slot| slot.signal.is_none()))
+                        .is_none_or(|slot| slot.signal.is_none() || slot.custom))
             {
                 return Err("Signal dependencies must reference earlier live graphs");
             }
@@ -745,12 +790,129 @@ impl SignalBank {
             return Err("Shared signal already exists");
         }
         slot.signal = Some(signal);
+        for operation in &signal.operations[..signal.len] {
+            if let Operation::Parameter { index, value } = operation {
+                slot.bases[*index] = *value;
+            }
+        }
         let rate = slot.state.sample_rate;
         slot.state = SignalState::new(seconds);
         slot.state.sample_rate = rate;
         slot.state.seed = (id as u64).wrapping_mul(0x9e3779b97f4a7c15);
         self.next_version += 1;
         slot.version = self.next_version;
+        Ok(())
+    }
+    pub fn create_custom(
+        &mut self,
+        id: usize,
+        signal: Signal,
+        seconds: f64,
+    ) -> Result<(), &'static str> {
+        if signal.operations[..signal.len]
+            .iter()
+            .any(|op| matches!(op, Operation::Shared { .. }))
+            || signal.parameter_count > crate::custom::MAX_INPUTS
+            || signal.bounds.0 < -1.0
+            || signal.bounds.1 > 1.0
+        {
+            return Err(
+                "Make graphs require eight inputs, no shared graph references, and output within +/-1",
+            );
+        }
+        self.create(id, signal, seconds)?;
+        self.slots[id].custom = true;
+        self.slots[id].bounds = (-1.0, 1.0);
+        Ok(())
+    }
+    pub fn check_custom(&self, id: usize) -> Result<(), &'static str> {
+        if self
+            .slots
+            .get(id)
+            .is_some_and(|slot| slot.custom && slot.signal.is_some())
+        {
+            Ok(())
+        } else {
+            Err("Custom source requires a live Make graph")
+        }
+    }
+    pub fn release_custom(&mut self, id: usize) -> Result<(), &'static str> {
+        self.check_custom(id)?;
+        let slot = &mut self.slots[id];
+        slot.signal = None;
+        slot.controls.fill(None);
+        slot.custom = false;
+        slot.bounds = (-1000000.0, 1000000.0);
+        slot.bases.fill(0.0);
+        for sequence in &mut self.sequences {
+            if sequence.as_ref().is_some_and(|entry| entry.id == id) {
+                *sequence = None;
+            }
+        }
+        for route in &mut self.modulations {
+            if route.is_some_and(|route| route.0 == id || route.1 == id) {
+                *route = None;
+            }
+        }
+        self.snapshot.values[id] = None;
+        self.snapshot.versions[id] = 0;
+        Ok(())
+    }
+    fn same_structure(previous: Signal, signal: Signal) -> Result<(), &'static str> {
+        if previous.len != signal.len || previous.parameter_count != signal.parameter_count
+            || previous.operations[..previous.len].iter().zip(&signal.operations[..signal.len])
+                .any(|(left, right)| !matches!((left,right),
+                    (Operation::Parameter { index: a, .. },Operation::Parameter { index: b, .. }) if a == b)
+                    && left != right)
+        {
+            Err("Signal updates must preserve their graph structure")
+        } else {
+            Ok(())
+        }
+    }
+    pub fn expand(&mut self, id: usize, signal: Signal) -> Result<(), &'static str> {
+        self.check_custom(id)?;
+        let slot = &mut self.slots[id];
+        Self::same_structure(slot.signal.ok_or("Shared signal does not exist")?, signal)?;
+        if signal.bounds.0 < slot.bounds.0 || signal.bounds.1 > slot.bounds.1 {
+            return Err("Make graph exceeds its output bounds");
+        }
+        slot.signal = Some(signal);
+        Ok(())
+    }
+    pub fn modulate(
+        &mut self,
+        source: usize,
+        target: usize,
+        parameter: u8,
+        connect: bool,
+    ) -> Result<(), &'static str> {
+        self.check_custom(target)?;
+        if self
+            .slots
+            .get(source)
+            .is_none_or(|slot| slot.signal.is_none() || slot.custom)
+            || self.slots[target]
+                .signal
+                .and_then(|signal| signal.parameter_bounds(parameter))
+                .is_none()
+        {
+            return Err("Make connections require a live shared signal and a named input");
+        }
+        let value = (source, target, parameter);
+        if let Some(route) = self
+            .modulations
+            .iter_mut()
+            .find(|route| **route == Some(value))
+        {
+            *route = connect.then_some(value);
+        } else if connect {
+            *self
+                .modulations
+                .iter_mut()
+                .find(|route| route.is_none())
+                .ok_or("At most 64 Make input connections are supported")? = Some(value);
+        }
         Ok(())
     }
     pub fn bind(&mut self, id: usize, min: f64, max: f64) -> Result<(), &'static str> {
@@ -800,17 +962,9 @@ impl SignalBank {
             .get_mut(id)
             .ok_or("Shared signal id is outside the native slots")?;
         let previous = slot.signal.ok_or("Shared signal does not exist")?;
-        if previous.len != signal.len
-            || previous.parameter_count != signal.parameter_count
-            || usize::from(parameter) >= signal.parameter_count
-            || previous.operations[..previous.len]
-                .iter()
-                .zip(&signal.operations[..signal.len])
-                .any(|(left, right)| !matches!((left,right),
-                    (Operation::Parameter { index: a, .. },Operation::Parameter { index: b, .. }) if a == b)
-                    && left != right)
-        {
-            return Err("Signal updates must preserve their graph structure");
+        Self::same_structure(previous, signal)?;
+        if usize::from(parameter) >= signal.parameter_count {
+            return Err("Signal parameter does not exist");
         }
         if signal.bounds.0 < slot.bounds.0 || signal.bounds.1 > slot.bounds.1 {
             return Err("Shared signal update exceeds its consumer bounds");
@@ -874,6 +1028,20 @@ impl SignalBank {
             }
         }
         slot.signal = Some(signal);
+        if let Some(value) = signal.operations[..signal.len]
+            .iter()
+            .find_map(|operation| {
+                if let Operation::Parameter { index, value } = operation
+                    && *index == usize::from(parameter)
+                {
+                    Some(*value)
+                } else {
+                    None
+                }
+            })
+        {
+            slot.bases[usize::from(parameter)] = value;
+        }
         self.next_version += 1;
         slot.version = self.next_version;
         if let crate::engine::Control::Pattern(pattern) = control {
@@ -981,26 +1149,53 @@ impl SignalBank {
                     Some(crate::engine::Automation::constant(value));
             }
         }
-        for (id, slot) in self.slots.iter_mut().enumerate() {
-            if let Some(signal) = &mut slot.signal {
-                for (parameter, control) in slot.controls.iter_mut().enumerate() {
-                    if let Some(control) = control {
-                        signal.set_parameter(
-                            parameter,
-                            control.value_with_tempo(position, seconds, bpm),
-                        )?;
+        // Shared graphs run first, so later-created modulation sources reach Make inputs in the same sample.
+        for custom in [false, true] {
+            let mut modulation = [[0.0; crate::custom::MAX_INPUTS]; MAX_SIGNALS];
+            if custom {
+                for (source, target, parameter) in self.modulations.iter().flatten() {
+                    modulation[*target][usize::from(*parameter)] +=
+                        self.snapshot.values[*source].unwrap_or(0.0);
+                }
+            }
+            for (id, slot) in self
+                .slots
+                .iter_mut()
+                .enumerate()
+                .filter(|(_, slot)| slot.custom == custom)
+            {
+                if let Some(signal) = &mut slot.signal {
+                    for (parameter, control) in slot.controls[..signal.parameter_count]
+                        .iter_mut()
+                        .enumerate()
+                    {
+                        if let Some(control) = control {
+                            control.resolve_shared(self.snapshot, seconds);
+                        }
+                        if custom || control.is_some() {
+                            let value = control.as_mut().map_or(slot.bases[parameter], |control| {
+                                control.value_with_tempo(position, seconds, bpm)
+                            });
+                            let value = if custom {
+                                let bounds = signal.parameters[parameter];
+                                (value + modulation[id][parameter]).clamp(bounds.0, bounds.1)
+                            } else {
+                                value
+                            };
+                            signal.set_parameter(parameter, value)?;
+                        }
                     }
+                    slot.state.resolve_shared(*signal, self.snapshot);
+                    let value = slot.state.value(*signal, seconds);
+                    if !value.is_finite()
+                        || value < slot.bounds.0 - 1e-9
+                        || value > slot.bounds.1 + 1e-9
+                    {
+                        return Err("Shared signal output exceeds its consumer bounds");
+                    }
+                    self.snapshot.values[id] = Some(value);
+                    self.snapshot.versions[id] = slot.version;
                 }
-                slot.state.resolve_shared(*signal, self.snapshot);
-                let value = slot.state.value(*signal, seconds);
-                if !value.is_finite()
-                    || value < slot.bounds.0 - 1e-9
-                    || value > slot.bounds.1 + 1e-9
-                {
-                    return Err("Shared signal output exceeds its consumer bounds");
-                }
-                self.snapshot.values[id] = Some(value);
-                self.snapshot.versions[id] = slot.version;
             }
         }
         Ok(())

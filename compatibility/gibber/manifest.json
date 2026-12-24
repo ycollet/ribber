@@ -17,7 +17,7 @@
     { "path": "playground/examples/intro.js", "git_blob": "c8215b5a906e5e7dfb09cddc7115622febac7183", "kind": "script", "validation": { "outcome": "pass" } },
     { "path": "playground/examples/intro.tutorial.js", "git_blob": "202f3d22c0cce04b6327a5d4906b8b9dff10419d", "kind": "tutorial", "validation": { "outcome": "pass" } },
     { "path": "playground/examples/keymappings.js", "git_blob": "8f7df039d6206265731ef42286023fbd61a172f5", "kind": "reference", "validation": { "outcome": "pass" } },
-    { "path": "playground/examples/make.js", "git_blob": "167bdf202520e78389f29cc4bf1ea649dca393de", "kind": "tutorial", "validation": { "outcome": "unsupported", "diagnostic": "Make is not defined" } },
+    { "path": "playground/examples/make.js", "git_blob": "167bdf202520e78389f29cc4bf1ea649dca393de", "kind": "tutorial", "validation": { "outcome": "pass" } },
     { "path": "playground/examples/mapping.js", "git_blob": "12989bcfb3ec3c5426ecb65bc6dc2e6aa1f864fb", "kind": "tutorial", "validation": { "outcome": "pass" } },
     { "path": "playground/examples/meld.js", "git_blob": "ec14c3dd4f17656179c94de26e5725128a5bb7ef", "kind": "script", "validation": { "outcome": "pass" } },
     { "path": "playground/examples/modulation.js", "git_blob": "295882d09309ba02058cb95a892ebae5d61cc365", "kind": "tutorial", "validation": { "outcome": "pass" } },
@@ -43,6 +43,7 @@
     { "path": "playground/examples/tidal.js", "git_blob": "073ec99b170c6750a7bbf47933110b86ee4f9b3e", "kind": "tutorial", "validation": { "outcome": "unsupported", "diagnostic": "Tidal value 1.5 exceeds [0, 1]", "source_line": 83 } }
   ],
   "annotations": [
+    { "path": "playground/examples/make.js", "kind": "semantic_gap", "tasks": ["T25"], "detail": "The unchanged tutorial builds native mono graphs. Make compiles constant bindings, named inputs, cycle, add, and mul without invoking constructors. Arbitrary graph construction remains unsupported." },
     { "path": "playground/examples/polyphony.js", "kind": "semantic_gap", "tasks": ["T14", "T15"], "detail": "The whole tutorial validates with addressable voices, sample-based envelopes, and native Hex masks. Eight voices remain the limit." },
     { "path": "playground/examples/steps.js", "kind": "tutorial_state", "tasks": ["T15", "T30"], "detail": "Run the tutorial sections independently. Repeated kit construction and final transformations exceed the sixty-four-command batch limit." },
     { "path": "playground/examples/intro.js", "kind": "semantic_gap", "tasks": ["T15", "T21"], "detail": "The complete unchanged script validates. Native tests cover fractional trigger Tidal and musical event positions." },

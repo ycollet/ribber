@@ -27,6 +27,41 @@ fn finish(worker: &mut Worker) -> Result<Completion, String> {
 }
 
 #[test]
+fn isolated_worker_compiles_make_graphs_and_keeps_custom_controls_live() {
+    let mut worker = ready();
+    worker.submit(
+        "var Tone=Make({name:'Tone',type:'Ugen',properties:{frequency:220,gain:.15},\
+        constructor:function(){const g=Gibberish.genish;return g.mul(g.cycle(g.in('frequency')),g.in('gain'));}});\
+        var s=Tone().connect();s.frequency.seq([110,220],1/4);".into(), ".".into()).unwrap();
+    let first = finish(&mut worker).unwrap().program;
+    assert!(!first.has_onframe && first.graphics.is_empty());
+    let mut engine = Engine::new(8000).unwrap();
+    for command in first.audio {
+        engine.apply(command).unwrap();
+    }
+    assert!((0..800).any(|_| engine.next_sample().abs() > 0.01));
+    worker
+        .submit(
+            "s.frequency[0].stop();s.frequency=330;s.gain.fade(0,.2,1/4);".into(),
+            ".".into(),
+        )
+        .unwrap();
+    let next = finish(&mut worker).unwrap().program;
+    assert!(next.graphics.is_empty());
+    for command in next.audio {
+        engine.apply(command).unwrap();
+    }
+    for _ in 0..4000 {
+        assert!(engine.next_frame().iter().all(|value| value.is_finite()));
+    }
+    worker.submit("s.dispose();".into(), ".".into()).unwrap();
+    for command in finish(&mut worker).unwrap().program.audio {
+        engine.apply(command).unwrap();
+    }
+    assert_eq!(engine.next_frame(), [0.0; 2]);
+}
+
+#[test]
 fn isolated_worker_returns_bounded_ordered_console_inspections() {
     use ribber::console::{Body, Console, Event};
     let mut worker = ready();

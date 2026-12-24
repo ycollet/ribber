@@ -3,6 +3,7 @@ pub mod app;
 pub mod audio;
 pub mod console;
 pub mod controls;
+mod custom;
 pub mod editor;
 pub mod engine;
 pub mod geometry;

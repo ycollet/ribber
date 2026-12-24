@@ -667,13 +667,16 @@ They must not compromise the standalone architecture or real-time audio safety.
 
 ### T25: Design bounded custom synth definitions
 
-- [ ] Define a native-supported subset of `Make` and `Gibberish.genish`.
-- [ ] Add named inputs and the demonstrated cycle/add/multiply graph operations.
-- [ ] Expose custom properties through sequences, fades, and connections.
-- [ ] Reject arbitrary unsupported graph construction explicitly.
+- [x] Define a native-supported subset of `Make` and `Gibberish.genish`.
+- [x] Add named inputs and the demonstrated cycle/add/multiply graph operations.
+- [x] Expose custom properties through sequences, fades, and connections.
+- [x] Reject arbitrary unsupported graph construction explicitly.
 
 **Example:** `Make({name:'Sine', type:'Ugen', properties:{frequency:220, gain:.25}, constructor: ...})`.
 **Acceptance:** a vibrato sine graph renders natively with bounded memory and operation counts.
+Ribber compiles constructor syntax without invoking JavaScript constructors.
+Native graphs support eight named inputs, 32 nodes, and 16 nesting levels.
+Tests cover the unchanged tutorial, vibrato samples, controls, connections, disposal, worker isolation, and audio-thread stack limits.
 **Evidence:** [make.js].
 **Dependencies:** T04, T10, T11.
 

@@ -161,12 +161,23 @@ pub enum ScriptCommand {
     SignalCreate {
         id: usize,
         expression: RawSignal,
+        #[serde(default)]
+        custom: bool,
+    },
+    SignalBounds {
+        id: usize,
+        expression: RawSignal,
+    },
+    SignalRelease {
+        id: usize,
     },
     SignalUpdate {
         id: usize,
         expression: RawSignal,
         parameter: u8,
         control: RawControl,
+        #[serde(default)]
+        custom: bool,
     },
     Tempo {
         bpm: f64,
@@ -299,6 +310,8 @@ pub enum ScriptCommand {
         number: Option<u8>,
         action: SequenceAction,
         delay: f64,
+        #[serde(default)]
+        custom: bool,
     },
     Tidal {
         id: usize,
@@ -941,6 +954,12 @@ impl Program {
                     target.validate()?;
                     range(scale, 1.0, 2.0, "Signal connection scale")?;
                     match target {
+                        SequenceTarget::Signal { .. } => Some(AudioCommand::Modulate {
+                            id: slot,
+                            target,
+                            scale,
+                            connect,
+                        }),
                         SequenceTarget::Param {
                             effect, parameter, ..
                         } if matches!(parameter, Parameter::Gain | Parameter::Pan)
@@ -968,19 +987,41 @@ impl Program {
                 ScriptCommand::SignalCreate {
                     id: slot,
                     expression,
+                    custom,
                 } => {
                     id(slot, crate::signals::MAX_SIGNALS, "Signal")?;
                     let signal = expression.compile(-1_000_000.0, 1_000_000.0)?;
-                    program
-                        .graphics
-                        .push(GraphicsCommand::SignalCreate { id: slot, signal });
-                    Some(AudioCommand::SignalCreate { id: slot, signal })
+                    if !custom {
+                        program
+                            .graphics
+                            .push(GraphicsCommand::SignalCreate { id: slot, signal });
+                    }
+                    Some(AudioCommand::SignalCreate {
+                        id: slot,
+                        signal,
+                        custom,
+                    })
+                }
+                ScriptCommand::SignalBounds {
+                    id: slot,
+                    expression,
+                } => {
+                    id(slot, crate::signals::MAX_SIGNALS, "Signal")?;
+                    Some(AudioCommand::SignalBounds {
+                        id: slot,
+                        signal: expression.compile(-1.0, 1.0)?,
+                    })
+                }
+                ScriptCommand::SignalRelease { id: slot } => {
+                    id(slot, crate::signals::MAX_SIGNALS, "Signal")?;
+                    Some(AudioCommand::SignalRelease { id: slot })
                 }
                 ScriptCommand::SignalUpdate {
                     id: slot,
                     expression,
                     parameter,
                     control,
+                    custom,
                 } => {
                     id(slot, crate::signals::MAX_SIGNALS, "Signal")?;
                     id(
@@ -990,12 +1031,14 @@ impl Program {
                     )?;
                     let signal = expression.compile(-1_000_000.0, 1_000_000.0)?;
                     let control = control.compile(-1_000_000.0, 1_000_000.0)?;
-                    program.graphics.push(GraphicsCommand::SignalUpdate {
-                        id: slot,
-                        signal,
-                        parameter,
-                        control: Box::new(control),
-                    });
+                    if !custom {
+                        program.graphics.push(GraphicsCommand::SignalUpdate {
+                            id: slot,
+                            signal,
+                            parameter,
+                            control: Box::new(control),
+                        });
+                    }
                     Some(AudioCommand::SignalUpdate {
                         id: slot,
                         signal,
@@ -1035,6 +1078,9 @@ impl Program {
                 }
                 ScriptCommand::Create { id: slot, config } => {
                     id(slot, MAX_SYNTHS, "Synth")?;
+                    if let Some(signal) = config.custom_signal {
+                        id(signal, crate::signals::MAX_SIGNALS, "Custom signal")?;
+                    }
                     range(config.gain, 0.0, 1.0, "Gain")?;
                     range(config.pan, -1.0, 1.0, "Pan")?;
                     range(config.cm_ratio, 0.1, 20.0, "FM ratio")?;
@@ -1480,6 +1526,7 @@ impl Program {
                     number,
                     action,
                     delay,
+                    custom,
                 } => {
                     target.validate()?;
                     Schedule {
@@ -1509,7 +1556,7 @@ impl Program {
                         }
                         continue;
                     }
-                    if matches!(target, SequenceTarget::Signal { .. }) {
+                    if !custom && matches!(target, SequenceTarget::Signal { .. }) {
                         program.graphics.push(GraphicsCommand::SequenceControl {
                             target,
                             number,
@@ -1800,6 +1847,34 @@ impl Runtime {
                 }),
             )
             .map_err(|error| format!("Cannot initialize Tidal validation: {error}"))?;
+        context
+            .register_global_builtin_callable(
+                js_string!("__ribberMakeGraph"),
+                2,
+                NativeFunction::from_fn_ptr(|_, args, context| {
+                    let text = |index: usize, context: &mut Context| {
+                        args.get(index)
+                            .ok_or_else(|| {
+                                JsNativeError::typ()
+                                    .with_message("Make requires a constructor and properties")
+                                    .into()
+                            })
+                            .and_then(|value| value.to_string(context))
+                            .map(|value| value.to_std_string_escaped())
+                    };
+                    let source = text(0, context)?;
+                    let properties = text(1, context)?;
+                    let properties = serde_json::from_str(&properties).map_err(|error| {
+                        JsNativeError::typ().with_message(format!("Make properties: {error}"))
+                    })?;
+                    let definition = crate::custom::compile(&source, &properties)
+                        .map_err(|error| JsNativeError::typ().with_message(error))?;
+                    let json = serde_json::to_string(&definition)
+                        .map_err(|error| JsNativeError::typ().with_message(error.to_string()))?;
+                    Ok(JsValue::from(JsString::from(json)))
+                }),
+            )
+            .map_err(|error| format!("Cannot initialize Make validation: {error}"))?;
         context
             .register_global_builtin_callable(
                 js_string!("__ribberSignalBounds"),

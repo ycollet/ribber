@@ -848,6 +848,87 @@ For example, click **Reset**, then rerun `s=Synth();s.gain=gen(beats(4))`.
 Frame callbacks use transport seconds, unlike upstream's browser timestamp.
 For example, `onframe=t=>shape.rotate(t*30)` pauses with the transport.
 
+### Bounded custom synth definitions
+
+`Make` creates native sources from definitions with `name`, `type: 'Ugen'`, `properties`, and `constructor`.
+The `Ugen` type represents a sound generator with one output.
+An audio graph connects operations that produce or change sound.
+Each source produces one channel before native stereo routing.
+Ribber reads the constructor's syntax; it never invokes the constructor.
+Only constant local bindings, one final return, and these `Gibberish.genish` operations work:
+
+| Operation | Meaning | Example |
+| --- | --- | --- |
+| `in(name)` | Read a named numeric property | `g.in('frequency')` |
+| `cycle(value)` | Generate a sine wave | `g.cycle(220)` |
+| `add(a,b)` | Add two graph values | `g.add(g.in('frequency'),10)` |
+| `mul(a,b)` | Multiply two graph values | `g.mul(g.cycle(220),.15)` |
+
+Use a zero-argument function or an arrow function with a block body.
+Numeric constants and local graph references also work.
+For example, `const wave=g.cycle(220); return g.mul(wave,.15);` scales a sine wave.
+Properties appear only when the returned graph contains their corresponding `in` nodes.
+Repeated input names share one control.
+For example, `g.add(g.in('level'),g.in('level'))` reads the same `level` property twice.
+Constructors keep their definition snapshot; each instance receives independent controls and oscillator state.
+For example, `Tone({frequency:330})` overrides one instance without changing later instances.
+
+```js
+Tone = Make({
+  name: 'Tone',
+  type: 'Ugen',
+  properties: {frequency:220, modFrequency:4, modDepth:10, gain:.15},
+  constructor: function() {
+    const g = Gibberish.genish
+    const frequency = g.add(
+      g.in('frequency'),
+      g.mul(g.cycle(g.in('modFrequency')),g.in('modDepth'))
+    )
+    return g.mul(g.cycle(frequency),g.in('gain'))
+  }
+})
+s = Tone().connect()
+s.frequency.seq([110,220,330],1/8)
+s.gain.fade(0,.2,8)
+s.modDepth = 40
+```
+
+Sources remain silent until connected.
+Use existing effects and buses; for example, `s.connect(Delay({time:1/8}))`.
+Named properties support assignments, numbered numeric sequences, fades, and native signal assignments.
+For example, `s.modDepth=gen(10+cycle(1)*5)` drives an input without worker callbacks.
+Sequence lifecycle controls remain available; for example, `s.frequency[0].stop().start()`.
+They use native musical timing, including transport pause and captured fade durations.
+
+Shared signals also connect additively to named inputs.
+For example, `vibrato=gen(cycle(1)*10); vibrato.connect(s.frequency)` adds vibrato to the base frequency.
+Later-created signals reach the input in the same audio sample.
+Connected values stay within the input bounds validated when registering controls and connections.
+Later source changes can clip at those bounds; reconnect to register a wider source range.
+For example, use `vibrato.disconnect(s.frequency); vibrato.connect(s.frequency)` after widening the modulation.
+Disconnecting preserves the base input; for example, `vibrato.disconnect(s.frequency)` restores the frequency control.
+`s.stop()` stops input sequences and disconnects that source without silencing shared effects.
+`s.connect()` restores its output connection.
+`s.dispose()` retires controls and reclaims its native instrument and graph slots.
+Cleared or disposed handles reject further use.
+
+Definitions allow eight properties, 32 graph nodes, and 16 nesting levels.
+Each constructor allows 8192 source bytes, 32 constant bindings, 32 statements, and 128 visited expressions.
+Expanded references count toward the graph limit.
+For example, repeatedly doubling a graph eventually reports an error instead of creating unbounded audio work.
+Audio cycles accept frequencies within `[-20000,20000]` Hz.
+Graph output must remain within `[-1,1]`; for example, scale two added oscillators by `.5`.
+Properties require finite numeric defaults within `[-1000000,1000000]`.
+Names use letters, digits, and underscores; method names and private names cannot become inputs.
+Custom sources share the sixteen-instrument, sixty-four-graph, and sixty-four-sequence session limits.
+Audio rendering uses fixed storage and never runs JavaScript or allocates graph memory.
+
+Arbitrary calls, captures, loops, branches, assignments, destructuring, and asynchronous constructors remain unsupported.
+Other genish operations remain unsupported; for example, `g.noise()` reports an error.
+Genish graph operations work only inside `Make` constructors.
+For example, `Gibberish.genish.cycle(220)` outside a constructor reports that restriction.
+These sources do not provide arbitrary note callbacks, polyphony, or custom JavaScript audio processing.
+
 ### Shared signals and additive modulation
 
 `gen` creates one bounded native graph.
