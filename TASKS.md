@@ -645,16 +645,17 @@ Automatic groups, bounded history, and Ctrl/Cmd+Backslash work without browser d
 
 ### T24: Adapt editor execution and keyboard controls
 
-- [ ] Add current-line and blank-line-block execution.
-- [ ] Distinguish immediate execution from whole-evaluation bar quantization.
-- [ ] Add emergency-clear, code visibility/background, font-size, and camera-control shortcuts.
-- [ ] Add property-aware completion after a period and keyboard navigation through suggestions.
-- [ ] Decide how native preload files work, with explicit consent before automatic execution.
-- [ ] Preserve existing Run behavior through documented controls or a compatibility setting.
+- [x] Add current-line and blank-line-block execution.
+- [x] Distinguish immediate execution from whole-evaluation bar quantization.
+- [x] Add emergency-clear, code visibility/background, font-size, and camera-control shortcuts.
+- [x] Add property-aware completion after a period and keyboard navigation through suggestions.
+- [x] Decide how native preload files work, with explicit consent before automatic execution.
+- [x] Preserve existing Run behavior through documented controls or a compatibility setting.
 
 **Example:** upstream `Ctrl+Enter` executes the current line when nothing is selected.
-Ribber currently executes the whole document in that case.
-The overlay checkbox already exists, but does not implement all visibility shortcuts.
+Ribber supports selection, current-line, and blank-line-block execution with native bar timing.
+The Run button still evaluates the whole document immediately.
+Registered preloads require approval each startup; saving and loading never execute them.
 **Acceptance:** platform-specific shortcut tests cover selection, line, block, timing, and focused help/editor behavior.
 **Evidence:** [intro.tutorial.js], [keymappings.js], [creating.objects.js], [sounddesign_oscillators.js].
 **Dependencies:** T02, T03, T17, T23.

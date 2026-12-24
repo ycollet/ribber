@@ -50,10 +50,11 @@ The binary includes the JavaScript bootstrap and the example menu.
 
 ## Editor and live session
 
-- **Run** evaluates the whole editor.
-  **Ctrl/Cmd+Enter** evaluates selected text, or the whole editor when nothing is selected.
-- **Ctrl+Space** opens basic API completion.
-  **Escape** dismisses it.
+- **Run** evaluates the whole editor immediately.
+  **Ctrl/Cmd+Enter** schedules selected text or the current line for the next bar.
+- **Ctrl+Space** opens property-aware completion.
+  Typing a period opens member suggestions automatically.
+  Use arrow keys to choose, Enter or Tab to accept, and Escape to dismiss.
 - **F1** or **Help (F1)** opens the offline help viewer and focuses its search bar.
   Search matches topic titles and contents; try `sampler` to find sample instructions.
   Choose a matching topic to read it.
@@ -89,8 +90,78 @@ Reported source locations are clickable.
 Completion and diagnostics are basic, not a language server or debugger.
 Ribber recovers editor text, file path, volume, and display and audio preferences between launches.
 It saves every ten seconds and on normal exit.
-Recovery never executes code automatically.
+Recovered editor code never executes automatically.
 Explicit `--file` overrides recovered editor text.
+
+### Execution, display, and navigation shortcuts
+
+On macOS, Option replaces Alt.
+Physical Control also works for command-style shortcuts.
+
+| Shortcut | Action |
+| --- | --- |
+| Ctrl/Cmd+Enter | Run selection or current line at the next bar |
+| Shift+Enter | Run selection or current line immediately |
+| Alt+Enter | Run selection or surrounding blank-line block at the next bar |
+| Shift+Alt+Enter | Run selection or surrounding blank-line block immediately |
+| Ctrl/Cmd+Period or Ctrl/Cmd+Shift+Period | Clear audiovisuals and cancel pending execution |
+| Ctrl/Cmd+H | Hide or reveal code, toolbar, and native console |
+| Ctrl/Cmd+Alt+B | Toggle the code background in overlay mode |
+| Ctrl/Cmd+Equals or Ctrl/Cmd+Minus | Increase or decrease editor font size |
+| Ctrl/Cmd+Shift+C | Toggle native camera navigation |
+| Ctrl/Cmd+Shift+S | Save the editor as a registered preload |
+| Ctrl/Cmd+Shift+L | Load the registered preload into the editor without executing it |
+
+Explicit selections take precedence over line and block execution.
+For example, selecting `synth.note(0)` runs only that selection.
+With no selection, Shift+Enter runs the cursor's current line.
+For example, place the cursor on `synth.note(2)` to trigger that note immediately.
+Blocks extend to surrounding empty lines.
+Whitespace-only lines remain inside blocks, matching the upstream introductory tutorial.
+For example, a line containing one space joins two neighboring statements into one block.
+Diagnostics keep the snippet's original document line numbers.
+
+The worker evaluates JavaScript before a timed run's native effects start.
+Rust applies the entire returned audio batch at the next bar after compilation finishes.
+Graphics and console output follow that bar at the native display cadence.
+For example, Ctrl+Enter on `Clock.bpm=100; synth.note(0)` changes both native controls together at the bar.
+Only one evaluation may await a bar.
+Editing remains available, but further execution waits or can be cancelled with the clear shortcut.
+Paused transport rejects bar-timed execution until resumed.
+For example, use Shift+Enter while paused to apply controls immediately.
+`Clock.quantize` still controls native note and sequence starts; it does not schedule an entire evaluation.
+The **Run** button retains whole-document, immediate execution.
+
+Display shortcuts leave code and audio unchanged.
+For example, Ctrl+H reveals the same editor text after hiding it.
+Font shortcuts affect only editor text and retain sizes from 8 through 36.
+For example, Ctrl+Equals increases the editor font without changing toolbar text.
+Camera mode releases editor focus.
+Use W/A/S/D to move, arrow keys to turn, and Alt to move or turn faster.
+For example, enable camera mode and hold W to approach the scene.
+Clicking the editor or focusing help stops camera navigation while typing.
+Execution and completion shortcuts do not intercept the focused help search.
+
+Completion uses recognized constructors and nested property names without evaluating JavaScript.
+For example, `s=Synth(); s.gain.` offers sequence and fade methods, not graphics rendering methods.
+Unknown receivers retain generic suggestions.
+Completion does not inspect running audio state.
+
+### Native preload consent
+
+Use **Preload > Save editor as preload** to choose a local JavaScript file.
+For example, save `Clock.bpm=100;` as `preload.js`.
+The registered path persists with native session preferences.
+Saving or loading never executes the file.
+For example, **Load preload into editor** allows edits before an ordinary Run.
+Preloads must be regular UTF-8 files of at most 64 KiB.
+
+Each startup asks before running a registered preload, including startups with an explicit `--file`.
+Review the script, then choose **Run once**, **Do not run**, or **Load into editor**.
+Closing the prompt never runs code.
+For example, choose **Run once** to apply the saved tempo without replacing the current editor.
+Approval applies only to that startup and cannot enable future automatic execution.
+Preload failures use the same isolated worker and session reset rules as ordinary code.
 
 ## Audio and patterns
 

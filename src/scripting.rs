@@ -367,6 +367,8 @@ pub enum ScriptCommand {
         snapshot: bool,
         #[serde(default)]
         validate_pose: bool,
+        #[serde(default)]
+        target_changed: bool,
     },
     Log {
         message: String,
@@ -755,6 +757,7 @@ impl Program {
             has_onframe,
         };
         let mut last_camera = None;
+        let mut camera_target_changed = false;
         for command in commands {
             let audio = match command {
                 ScriptCommand::Inspect { inspection } => {
@@ -1686,7 +1689,9 @@ impl Program {
                     camera,
                     snapshot,
                     validate_pose,
+                    target_changed,
                 } => {
+                    camera_target_changed |= target_changed || !snapshot;
                     last_camera = Some((camera, snapshot, validate_pose));
                     None
                 }
@@ -1731,7 +1736,10 @@ impl Program {
                 camera.validate_fields()?;
             }
             program.graphics.push(if snapshot {
-                GraphicsCommand::CameraSnapshot(camera)
+                GraphicsCommand::CameraSnapshot {
+                    camera,
+                    target_changed: camera_target_changed,
+                }
             } else {
                 GraphicsCommand::Camera(camera)
             });

@@ -5,6 +5,11 @@ use std::{
 };
 
 pub fn read_script(path: &Path) -> Result<String, String> {
+    let metadata = std::fs::metadata(path)
+        .map_err(|error| format!("Cannot open {}: {error}", path.display()))?;
+    if !metadata.is_file() || metadata.len() > 64 * 1024 {
+        return Err("Scripts must be regular UTF-8 files of at most 64 KiB".into());
+    }
     let file =
         File::open(path).map_err(|error| format!("Cannot open {}: {error}", path.display()))?;
     let metadata = file
@@ -46,6 +51,51 @@ pub fn save_script(path: &Path, source: &str) -> Result<(), String> {
         .persist(path)
         .map_err(|error| format!("Cannot replace {}: {error}", path.display()))?;
     Ok(())
+}
+
+pub fn execution(
+    source: &str,
+    start: usize,
+    end: usize,
+    scope: crate::controls::Scope,
+) -> (String, usize) {
+    let start = byte_cursor(source, start);
+    let end = byte_cursor(source, end).max(start);
+    if start != end {
+        return (
+            source[start..end].to_owned(),
+            1 + source[..start].bytes().filter(|&ch| ch == b'\n').count(),
+        );
+    }
+    let mut first = source[..start].rfind('\n').map_or(0, |index| index + 1);
+    let mut last = source[end..]
+        .find('\n')
+        .map_or(source.len(), |index| end + index);
+    let empty = |a: usize, b: usize| a == b || &source[a..b] == "\r";
+    if scope == crate::controls::Scope::Block && !empty(first, last) {
+        while first > 0 {
+            let end = first - 1;
+            let begin = source[..end].rfind('\n').map_or(0, |index| index + 1);
+            if empty(begin, end) {
+                break;
+            }
+            first = begin;
+        }
+        while last < source.len() {
+            let begin = last + 1;
+            let end = source[begin..]
+                .find('\n')
+                .map_or(source.len(), |index| begin + index);
+            if empty(begin, end) {
+                break;
+            }
+            last = end;
+        }
+    }
+    (
+        source[first..last].to_owned(),
+        1 + source[..first].bytes().filter(|&ch| ch == b'\n').count(),
+    )
 }
 
 pub const COMPLETIONS: &[&str] = &[
@@ -202,6 +252,31 @@ pub const COMPLETIONS: &[&str] = &[
     "onframe",
 ];
 const MEMBERS: &[&str] = &[
+    "mix",
+    "time",
+    "strength",
+    "scale",
+    "radius",
+    "tuning",
+    "degree",
+    "texture",
+    "scale.seq([2,10],1/4)",
+    "radius.map(kick,4,1)",
+    "frequency.seq([220,440],1/4)",
+    "out()",
+    "follow()",
+    "error()",
+    "inspect()",
+    "detail",
+    "list()",
+    "presets",
+    "pos",
+    "camera",
+    "x",
+    "y",
+    "z",
+    "fov",
+    "rotation",
     "play(\"kd\")",
     "kd",
     "sd",
@@ -333,26 +408,358 @@ const MEMBERS: &[&str] = &[
 pub fn suggestions(source: &str, cursor: usize) -> Vec<&'static str> {
     let before: String = source.chars().take(cursor).collect();
     let prefix = before
-        .rsplit(|ch: char| !(ch.is_ascii_alphanumeric() || ch == '_' || ch == '.'))
+        .rsplit(|ch: char| !(ch.is_ascii_alphanumeric() || matches!(ch, '_' | '.' | '[' | ']')))
         .next()
         .unwrap_or("");
-    let (prefix, candidates) = if let Some((_, member)) = prefix.rsplit_once('.') {
-        (member, MEMBERS)
-    } else {
-        (prefix, COMPLETIONS)
+    let Some((receiver, member)) = prefix.rsplit_once('.') else {
+        return COMPLETIONS
+            .iter()
+            .copied()
+            .filter(|candidate| candidate.starts_with(prefix))
+            .take(12)
+            .collect();
     };
-    candidates
+    let root = receiver.split('.').next().unwrap_or(receiver);
+    let kind = receiver_kind(&before, root);
+    let property = receiver.rsplit_once('.').map(|(_, property)| property);
+    if property.is_some_and(|name| name.starts_with("voices[") && name.ends_with(']')) {
+        return MEMBERS
+            .iter()
+            .copied()
+            .filter(|candidate| {
+                let name = candidate.split(['.', '(']).next().unwrap_or(candidate);
+                matches!(
+                    name,
+                    "gain"
+                        | "pan"
+                        | "frequency"
+                        | "decay"
+                        | "attack"
+                        | "release"
+                        | "glide"
+                        | "cutoff"
+                        | "Q"
+                        | "saturation"
+                        | "sustainLevel"
+                        | "sustainTime"
+                        | "hold"
+                        | "loudness"
+                        | "filterMult"
+                )
+            })
+            .filter(|candidate| candidate.starts_with(member))
+            .take(12)
+            .collect();
+    }
+    if property.is_some_and(|name| {
+        name.contains('[') && name.ends_with(']') && !name.starts_with("voices[")
+    }) {
+        return ["stop()", "start()", "clear()", "values", "timings"]
+            .into_iter()
+            .filter(|candidate| candidate.starts_with(member))
+            .collect();
+    }
+    if kind == "Clock" && property.is_some() {
+        return Vec::new();
+    }
+    let nested = property.filter(|property| {
+        MEMBERS.iter().any(|candidate| {
+            candidate
+                .strip_prefix(property)
+                .is_some_and(|suffix| suffix.starts_with('.'))
+        })
+    });
+    if nested.is_none()
+        && kind != "Clock"
+        && property.is_some_and(|name| {
+            matches!(
+                name,
+                "gain"
+                    | "pan"
+                    | "frequency"
+                    | "decay"
+                    | "attack"
+                    | "release"
+                    | "glide"
+                    | "cutoff"
+                    | "Q"
+                    | "saturation"
+                    | "loudness"
+                    | "loudnessV"
+                    | "cutoffV"
+                    | "QV"
+                    | "gainV"
+                    | "pulsewidth"
+                    | "detune2"
+                    | "detune3"
+                    | "cmRatio"
+                    | "index"
+                    | "feedback"
+                    | "blend"
+                    | "sustainTime"
+                    | "sustainLevel"
+                    | "hold"
+                    | "filterMult"
+                    | "rate"
+                    | "start"
+                    | "end"
+                    | "loops"
+                    | "mix"
+                    | "time"
+                    | "sampleRate"
+                    | "bitDepth"
+                    | "drive"
+                    | "pregain"
+                    | "postgain"
+                    | "roomSize"
+                    | "damping"
+                    | "dry"
+                    | "wet1"
+                    | "wet2"
+                    | "radius"
+                    | "size"
+                    | "amount"
+                    | "fold"
+                    | "c"
+                    | "threshold"
+                    | "strength"
+                    | "fov"
+                    | "x"
+                    | "y"
+                    | "z"
+            )
+        })
+    {
+        return ["seq", "fade", "tidal"]
+            .into_iter()
+            .filter(|candidate| candidate.starts_with(member))
+            .collect();
+    }
+    MEMBERS
         .iter()
         .copied()
-        .filter(|candidate| candidate.starts_with(prefix))
+        .filter_map(|candidate| {
+            if let Some(property) = nested {
+                return candidate.strip_prefix(property)?.strip_prefix('.');
+            }
+            let name = candidate.split(['.', '(']).next().unwrap_or(candidate);
+            let allowed = match property {
+                Some("pos" | "distance") => matches!(name, "x" | "y" | "z"),
+                Some("camera") => matches!(name, "pos" | "rotation" | "fov"),
+                Some("texture") => {
+                    matches!(name, "scale" | "radius" | "time" | "strength" | "inspect")
+                }
+                _ => match kind {
+                    "Clock" => matches!(
+                        name,
+                        "bpm"
+                            | "quantize"
+                            | "pause"
+                            | "resume"
+                            | "btos"
+                            | "stob"
+                            | "mstos"
+                            | "btoms"
+                            | "toSamples"
+                            | "sampleRate"
+                    ),
+                    "Theory" => matches!(name, "root" | "mode" | "tuning" | "degree"),
+                    "Console" => matches!(name, "clear" | "detail"),
+                    "console" => matches!(name, "clear" | "log" | "error"),
+                    "Graphics" => matches!(name, "camera" | "clear"),
+                    "static" => matches!(name, "presets" | "list"),
+                    "shape" => matches!(
+                        name,
+                        "translate"
+                            | "rotate"
+                            | "scale"
+                            | "render"
+                            | "amount"
+                            | "distance"
+                            | "fold"
+                            | "c"
+                            | "material"
+                            | "threshold"
+                            | "color"
+                            | "radius"
+                            | "size"
+                            | "stop"
+                            | "texture"
+                    ),
+                    "texture" => {
+                        matches!(name, "scale" | "radius" | "time" | "strength")
+                            && !candidate.contains('(')
+                    }
+                    "instrument" => matches!(
+                        name,
+                        "note"
+                            | "notef"
+                            | "notec"
+                            | "chord"
+                            | "trigger"
+                            | "gain"
+                            | "pan"
+                            | "frequency"
+                            | "decay"
+                            | "attack"
+                            | "release"
+                            | "glide"
+                            | "cutoff"
+                            | "Q"
+                            | "saturation"
+                            | "loudness"
+                            | "loudnessV"
+                            | "cutoffV"
+                            | "QV"
+                            | "gainV"
+                            | "pick"
+                            | "spread"
+                            | "maxVoices"
+                            | "voices"
+                            | "octave"
+                            | "waveform"
+                            | "pulsewidth"
+                            | "antialias"
+                            | "detune2"
+                            | "detune3"
+                            | "cmRatio"
+                            | "index"
+                            | "feedback"
+                            | "blend"
+                            | "useADSR"
+                            | "shape"
+                            | "sustainTime"
+                            | "sustainLevel"
+                            | "sustain"
+                            | "filterMult"
+                            | "hold"
+                            | "filterModel"
+                            | "filterMode"
+                            | "rate"
+                            | "start"
+                            | "end"
+                            | "loops"
+                            | "files"
+                            | "length"
+                            | "pickplay"
+                            | "stop"
+                            | "dispose"
+                            | "connect"
+                            | "disconnect"
+                            | "fx"
+                            | "out"
+                            | "follow"
+                            | "inspect"
+                    ),
+                    "kit" => matches!(
+                        name,
+                        "play"
+                            | "kd"
+                            | "sd"
+                            | "ch"
+                            | "oh"
+                            | "cp"
+                            | "cb"
+                            | "seqs"
+                            | "stop"
+                            | "dispose"
+                            | "connect"
+                            | "disconnect"
+                            | "fx"
+                    ),
+                    "empty" => false,
+                    "effect" => matches!(
+                        name,
+                        "gain"
+                            | "pan"
+                            | "mix"
+                            | "time"
+                            | "cutoff"
+                            | "feedback"
+                            | "sampleRate"
+                            | "bitDepth"
+                            | "roomSize"
+                            | "damping"
+                            | "dry"
+                            | "wet1"
+                            | "wet2"
+                            | "wetdry"
+                            | "drive"
+                            | "pregain"
+                            | "postgain"
+                            | "connect"
+                            | "disconnect"
+                            | "fx"
+                            | "stop"
+                            | "dispose"
+                            | "inspect"
+                            | "out"
+                            | "follow"
+                    ),
+                    _ => true,
+                },
+            };
+            allowed.then_some(candidate)
+        })
+        .filter(|candidate| candidate.starts_with(member))
         .take(12)
         .collect()
 }
+
+fn receiver_kind<'a>(source: &str, receiver: &'a str) -> &'a str {
+    if matches!(
+        receiver,
+        "Clock" | "Theory" | "Console" | "console" | "Graphics"
+    ) {
+        return receiver;
+    }
+    fn constructor(value: &str) -> &'static str {
+        let name = value
+            .trim_start()
+            .split(|ch: char| !ch.is_ascii_alphanumeric())
+            .next()
+            .unwrap_or("");
+        match name {
+            "Synth" | "Sine" | "FM" | "Monosynth" | "Pluck" | "Kick" | "Hat" | "Snare"
+            | "Sampler" | "Clap" | "Conga" | "PolySynth" | "PolyFM" | "PolyMono" => "instrument",
+            "Drums" | "EDrums" => "kit",
+            "Bus2" | "Delay" | "Reverb" | "Freeverb" | "Filter" | "Distortion" | "BitCrusher" => {
+                "effect"
+            }
+            "Sphere" | "Box" | "Torus" | "Plane" | "Julia" | "Mandelbulb" | "Union"
+            | "Difference" | "Intersection" | "RoundUnion" | "Repeat" | "Twist" => "shape",
+            "Texture" => "texture",
+            _ => "",
+        }
+    }
+    let kind = constructor(receiver);
+    if !kind.is_empty() {
+        return if matches!(kind, "instrument" | "effect") {
+            "static"
+        } else {
+            "empty"
+        };
+    }
+    for (index, _) in source.rmatch_indices(receiver) {
+        if index > 0
+            && source[..index]
+                .chars()
+                .next_back()
+                .is_some_and(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '_' | '.'))
+        {
+            continue;
+        }
+        let suffix = source[index + receiver.len()..].trim_start();
+        if let Some(value) = suffix.strip_prefix('=')
+            && !value.starts_with('=')
+        {
+            return constructor(value);
+        }
+    }
+    ""
+}
 pub fn insert(source: &mut String, cursor: usize, completion: &str) -> usize {
-    let byte = source
-        .char_indices()
-        .nth(cursor)
-        .map_or(source.len(), |(index, _)| index);
+    let byte = byte_cursor(source, cursor);
     let prefix = &source[..byte];
     let start = prefix
         .char_indices()
@@ -363,11 +770,17 @@ pub fn insert(source: &mut String, cursor: usize, completion: &str) -> usize {
     source.replace_range(start..byte, completion);
     start_char + completion.chars().count()
 }
+fn byte_cursor(source: &str, cursor: usize) -> usize {
+    source
+        .char_indices()
+        .nth(cursor)
+        .map_or(source.len(), |(index, _)| index)
+}
 pub fn line_cursor(source: &str, line: usize) -> usize {
     source
-        .lines()
+        .split_inclusive('\n')
         .take(line.saturating_sub(1))
-        .map(|line| line.chars().count() + 1)
+        .map(|line| line.chars().count())
         .sum::<usize>()
         .min(source.chars().count())
 }

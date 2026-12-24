@@ -1030,3 +1030,26 @@ fn reference_comments_emit_no_native_program() {
         .unwrap();
     assert!(program.audio.is_empty() && program.graphics.is_empty() && !program.has_onframe);
 }
+
+#[test]
+fn unchanged_intro_code_supports_current_line_and_blank_line_block_execution() {
+    use ribber::{controls::Scope, editor};
+    let source = fs::read_to_string(fixture("playground/examples/intro.tutorial.js")).unwrap();
+    for (needle, scope) in [
+        ("Box().render()", Scope::Line),
+        ("onframe = t => d.rotate", Scope::Block),
+    ] {
+        let byte = source.find(needle).unwrap();
+        let cursor = source[..byte].chars().count();
+        let (snippet, line) = editor::execution(&source, cursor, cursor, scope);
+        assert!(line > 1);
+        let program = Runtime::new().unwrap().evaluate(&snippet).unwrap();
+        let scene = world(program);
+        assert!(scene.scene.visible);
+        if scope == Scope::Block {
+            assert!(snippet.contains("d = Difference("));
+            assert!(snippet.contains("j.fold = gen("));
+            assert!(scene.scene.nodes.len() >= 3);
+        }
+    }
+}

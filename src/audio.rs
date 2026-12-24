@@ -16,6 +16,7 @@ use crate::{
 };
 
 struct Shared {
+    master_revision: [AtomicU64; 2],
     generation: AtomicU64,
     acknowledged: AtomicU64,
     clock_generation: AtomicU64,
@@ -40,6 +41,7 @@ struct Shared {
 impl Default for Shared {
     fn default() -> Self {
         Self {
+            master_revision: std::array::from_fn(|_| AtomicU64::new(0)),
             generation: AtomicU64::new(0),
             acknowledged: AtomicU64::new(0),
             clock_generation: AtomicU64::new(0),
@@ -248,10 +250,28 @@ impl AudioOutput {
         })
     }
     pub fn send(&mut self, commands: &[AudioCommand]) -> Result<(), String> {
+        self.send_at(commands, None)
+    }
+    pub fn send_at(
+        &mut self,
+        commands: &[AudioCommand],
+        start_at: Option<f64>,
+    ) -> Result<(), String> {
+        if start_at.is_some_and(|position| !position.is_finite() || position < 0.0) {
+            return Err("Audio execution position must be finite and nonnegative".into());
+        }
+        self.maintain();
+        if start_at.is_some()
+            && self.in_flight.iter().any(|batch| {
+                batch.start_at.is_some()
+                    && batch.generation == self.shared.generation.load(Ordering::Acquire)
+            })
+        {
+            return Err("Only one whole evaluation may await its bar".into());
+        }
         if commands.is_empty() {
             return Ok(());
         }
-        self.maintain();
         let incoming = commands.iter().filter_map(|command| {
             if let AudioCommand::Sample { data, .. } | AudioCommand::SampleSlot { data, .. } =
                 command
@@ -271,28 +291,35 @@ impl AudioOutput {
         }
         let mut batch = CommandBatch::new(commands)?;
         batch.generation = self.shared.generation.load(Ordering::Acquire);
+        batch.start_at = start_at;
+        batch.master_revision =
+            std::array::from_fn(|index| self.shared.master_revision[index].load(Ordering::Acquire));
         let batch = Arc::new(batch);
         if self.producer.is_full() {
             return Err("Audio queue is full; script not committed".into());
         }
         let volume = f64::from_bits(self.shared.volume.load(Ordering::Acquire));
         let running = self.shared.running.load(Ordering::Acquire);
-        if let Some(volume) = commands.iter().rev().find_map(|command| {
-            if let AudioCommand::Volume(volume) = command {
-                Some(*volume)
-            } else {
-                None
-            }
-        }) {
+        if start_at.is_none()
+            && let Some(volume) = commands.iter().rev().find_map(|command| {
+                if let AudioCommand::Volume(volume) = command {
+                    Some(*volume)
+                } else {
+                    None
+                }
+            })
+        {
             self.set_volume(volume);
         }
-        if let Some(running) = commands.iter().rev().find_map(|command| {
-            if let AudioCommand::Transport(running) = command {
-                Some(*running)
-            } else {
-                None
-            }
-        }) {
+        if start_at.is_none()
+            && let Some(running) = commands.iter().rev().find_map(|command| {
+                if let AudioCommand::Transport(running) = command {
+                    Some(*running)
+                } else {
+                    None
+                }
+            })
+        {
             self.set_running(running);
         }
         if self.producer.push(batch.clone()).is_err() {
@@ -327,9 +354,11 @@ impl AudioOutput {
         self.retired.retain(|(retired, _)| *retired >= generation);
     }
     pub fn set_running(&self, running: bool) {
+        self.shared.master_revision[1].fetch_add(1, Ordering::AcqRel);
         self.shared.running.store(running, Ordering::Release);
     }
     pub fn set_volume(&self, volume: f64) {
+        self.shared.master_revision[0].fetch_add(1, Ordering::AcqRel);
         self.shared
             .volume
             .store(volume.to_bits(), Ordering::Release);
@@ -358,14 +387,81 @@ impl AudioOutput {
     }
 }
 
+#[cfg(test)]
 fn consume(
     consumer: &mut Consumer<Arc<CommandBatch>>,
     engine: &mut Engine,
     shared: &Shared,
     generation: &mut u64,
 ) {
+    consume_scheduled(
+        consumer,
+        engine,
+        shared,
+        generation,
+        &mut Pending::default(),
+    );
+}
+
+#[derive(Default)]
+struct Pending {
+    batch: Option<Arc<CommandBatch>>,
+}
+
+fn apply_batch(batch: &CommandBatch, engine: &mut Engine, shared: &Shared) -> bool {
+    for command in batch.commands() {
+        if engine.apply_ref(command).is_err() {
+            shared.command_error.store(true, Ordering::Release);
+            shared.generation.fetch_add(1, Ordering::AcqRel);
+            engine.reset();
+            return false;
+        }
+    }
+    if batch.start_at.is_some() {
+        if batch.master_revision[0] == shared.master_revision[0].load(Ordering::Acquire) {
+            shared
+                .volume
+                .store(engine.volume.to_bits(), Ordering::Release);
+        }
+        if batch.master_revision[1] == shared.master_revision[1].load(Ordering::Acquire) {
+            shared.running.store(engine.running, Ordering::Release);
+        }
+    }
+    true
+}
+
+impl Pending {
+    fn tick(&mut self, engine: &mut Engine, shared: &Shared, generation: &mut u64) {
+        let expected = shared.generation.load(Ordering::Acquire);
+        if expected != *generation {
+            self.batch = None;
+            engine.reset();
+            *generation = expected;
+            shared.acknowledged.store(expected, Ordering::Release);
+        }
+        if self.batch.as_ref().is_some_and(|batch| {
+            batch
+                .start_at
+                .is_none_or(|position| engine.position() + 1e-9 >= position)
+        }) && let Some(batch) = self.batch.take()
+        {
+            apply_batch(&batch, engine, shared);
+            engine.running = shared.running.load(Ordering::Acquire);
+            engine.volume = f64::from_bits(shared.volume.load(Ordering::Acquire));
+        }
+    }
+}
+
+fn consume_scheduled(
+    consumer: &mut Consumer<Arc<CommandBatch>>,
+    engine: &mut Engine,
+    shared: &Shared,
+    generation: &mut u64,
+    pending: &mut Pending,
+) {
     let expected = shared.generation.load(Ordering::Acquire);
     if *generation != expected {
+        pending.batch = None;
         engine.reset();
         *generation = expected;
     }
@@ -376,13 +472,19 @@ fn consume(
         if batch.generation != expected {
             continue;
         }
-        for command in batch.commands() {
-            if engine.apply_ref(command).is_err() {
+        if batch
+            .start_at
+            .is_some_and(|position| position > engine.position() + 1e-9)
+        {
+            if pending.batch.is_some() {
                 shared.command_error.store(true, Ordering::Release);
                 shared.generation.fetch_add(1, Ordering::AcqRel);
                 engine.reset();
                 return;
             }
+            pending.batch = Some(batch);
+        } else if !apply_batch(&batch, engine, shared) {
+            return;
         }
     }
     shared.acknowledged.store(expected, Ordering::Release);
@@ -449,17 +551,25 @@ where
         return Err("Audio device reports zero output channels".into());
     }
     let mut generation = 0;
+    let mut pending = Pending::default();
     let mut dc_blocker = DcBlocker::new(config.sample_rate.0);
     device
         .build_output_stream(
             config,
             move |output: &mut [T], _: &cpal::OutputCallbackInfo| {
-                consume(&mut consumer, &mut engine, &shared, &mut generation);
+                consume_scheduled(
+                    &mut consumer,
+                    &mut engine,
+                    &shared,
+                    &mut generation,
+                    &mut pending,
+                );
                 dc_blocker.configure(
                     shared.dc_blocker.load(Ordering::Acquire) && engine.running,
                     shared.generation.load(Ordering::Acquire),
                 );
                 for frame in output.chunks_mut(channels) {
+                    pending.tick(&mut engine, &shared, &mut generation);
                     let [left, right] = dc_blocker.process(engine.next_frame());
                     if channels == 1 {
                         frame[0] = T::from_sample((left + right) * 0.5);
@@ -496,6 +606,77 @@ where
 mod tests {
     use super::*;
     use crate::scripting::Runtime;
+
+    #[test]
+    fn scheduled_whole_batches_apply_at_the_native_sample_boundary_and_cancel_on_reset() {
+        let mut runtime = Runtime::new().unwrap();
+        let program = runtime
+            .evaluate("s=Sine();Clock.bpm=240;Out.gain=.2;s.inspect();")
+            .unwrap();
+        let mut batch = CommandBatch::new(&program.audio).unwrap();
+        batch.start_at = Some(1.0);
+        let batch = Arc::new(batch);
+        let owner = batch.clone();
+        let (mut producer, mut consumer) = RingBuffer::new(4);
+        assert!(producer.push(batch).is_ok());
+        let shared = Shared::default();
+        let mut engine = Box::new(Engine::new(8000).unwrap());
+        std::thread::Builder::new()
+            .stack_size(128 * 1024)
+            .spawn(move || {
+                let mut generation = 0;
+                let mut pending = Pending::default();
+                consume_scheduled(
+                    &mut consumer,
+                    &mut engine,
+                    &shared,
+                    &mut generation,
+                    &mut pending,
+                );
+                for _ in 0..16000 {
+                    pending.tick(&mut engine, &shared, &mut generation);
+                    assert_eq!(engine.bpm(), 120.0);
+                    assert_eq!(engine.next_frame(), [0.0; 2]);
+                }
+                pending.tick(&mut engine, &shared, &mut generation);
+                assert_eq!(engine.bpm(), 240.0);
+                assert_eq!(engine.volume, 0.2);
+                engine.next_frame();
+                assert_eq!(engine.inspection_snapshot().samples[0].request, 1);
+                assert_eq!(Arc::strong_count(&owner), 1);
+                let mut next = CommandBatch::new(&[AudioCommand::Tempo(300.0)]).unwrap();
+                next.start_at = Some(2.0);
+                let next = Arc::new(next);
+                let owner = next.clone();
+                pending.batch = Some(next);
+                shared.generation.store(1, Ordering::Release);
+                pending.tick(&mut engine, &shared, &mut generation);
+                assert!(pending.batch.is_none());
+                assert_eq!(engine.bpm(), 120.0);
+                assert_eq!(Arc::strong_count(&owner), 1);
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
+    #[test]
+    fn scheduled_master_controls_preserve_newer_ui_actions_independently() {
+        let shared = Shared::default();
+        let mut engine = Engine::new(8000).unwrap();
+        let mut batch =
+            CommandBatch::new(&[AudioCommand::Volume(0.2), AudioCommand::Transport(false)])
+                .unwrap();
+        batch.start_at = Some(0.0);
+        shared.volume.store(0.7_f64.to_bits(), Ordering::Release);
+        shared.master_revision[0].store(1, Ordering::Release);
+        let mut pending = Pending {
+            batch: Some(Arc::new(batch)),
+        };
+        pending.tick(&mut engine, &shared, &mut 0);
+        assert_eq!(engine.volume, 0.7);
+        assert!(!engine.running);
+    }
 
     #[test]
     fn dc_blocker_removes_stereo_offset_at_supported_sample_rates() {

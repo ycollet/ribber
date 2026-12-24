@@ -859,7 +859,10 @@ pub enum GraphicsCommand {
     Clear,
     Quantize(f64),
     Camera(Camera),
-    CameraSnapshot(Camera),
+    CameraSnapshot {
+        camera: Camera,
+        target_changed: bool,
+    },
     Control {
         id: u32,
         parameter: GraphicParameter,
@@ -1115,9 +1118,15 @@ impl World {
                 self.scene.camera = camera;
                 self.restore_controls(&values)?;
             }
-            GraphicsCommand::CameraSnapshot(mut camera) => {
+            GraphicsCommand::CameraSnapshot {
+                mut camera,
+                target_changed,
+            } => {
                 // Worker snapshots cannot describe native camera sequence progress.
                 camera.position = self.scene.camera.position;
+                if !target_changed {
+                    camera.target = self.scene.camera.target;
+                }
                 camera.fov = self.scene.camera.fov;
                 camera.fog = self.scene.camera.fog;
                 camera.rotation = self.scene.camera.rotation;
@@ -1723,9 +1732,20 @@ mod tests {
         );
         assert_eq!(world.scene.camera.position, [0.0, 0.0, 6.0]);
         assert_eq!(world.scene.camera.fov, 60.0);
+        assert_eq!(world.scene.camera.target, [0.0, 0.0, -3.0]);
         apply_graphics(&mut runtime, &mut world, "camera.lookAt(0,0,5);", 0.5);
         assert_eq!(world.scene.camera.target, [0.0, 0.0, 5.0]);
         assert_eq!(world.scene.camera.position, [0.0, 0.0, 6.0]);
+        world.scene.camera.target = [1.0, 0.0, -1.0];
+        apply_graphics(&mut runtime, &mut world, "Graphics.quality='high';", 0.5);
+        assert_eq!(world.scene.camera.target, [1.0, 0.0, -1.0]);
+        apply_graphics(
+            &mut runtime,
+            &mut world,
+            "camera.lookAt(0,0,-4);Graphics.quality='med';",
+            0.5,
+        );
+        assert_eq!(world.scene.camera.target, [0.0, 0.0, -4.0]);
     }
 
     #[test]

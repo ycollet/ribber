@@ -1938,8 +1938,8 @@ function Union2(...shapes) {
 
 var __ribberCamera={position:[0,0,5],target:[0,0,0],fov:50,fog:0.025,quality:2,rotation:0,fractal:false};
 var __ribberKnownCameraPosition=[true,true,true];
-function __ribberCommitCamera(){__ribberCommands.push({op:"camera",snapshot:true,validate_pose:__ribberKnownCameraPosition.every(Boolean),camera:{...__ribberCamera,position:__ribberCamera.position.slice(),target:__ribberCamera.target.slice()}});}
-var Graphics={camera:{pos:{},lookAt(x=0,y=0,z=0){__ribberCamera.target=[x,y,z].map(n=>__ribberNumber(n,"camera target",-20,20));__ribberCommitCamera();}}};
+function __ribberCommitCamera(targetChanged=false){__ribberCommands.push({op:"camera",snapshot:true,target_changed:targetChanged,validate_pose:__ribberKnownCameraPosition.every(Boolean),camera:{...__ribberCamera,position:__ribberCamera.position.slice(),target:__ribberCamera.target.slice()}});}
+var Graphics={camera:{pos:{},lookAt(x=0,y=0,z=0){__ribberCamera.target=[x,y,z].map(n=>__ribberNumber(n,"camera target",-20,20));__ribberCommitCamera(true);}}};
 Graphics.clear=()=>{
   __ribberFlushScene();__ribberRetireSequences(target=>target.kind==="graphic");
   __ribberSignals.forEach(signal=>signal.__forget(null));

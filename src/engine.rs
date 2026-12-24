@@ -800,6 +800,8 @@ pub enum AudioCommand {
 #[derive(Clone, Debug)]
 pub struct CommandBatch {
     pub generation: u64,
+    pub start_at: Option<f64>,
+    pub master_revision: [u64; 2],
     commands: Box<[AudioCommand]>,
 }
 
@@ -812,6 +814,8 @@ impl CommandBatch {
         }
         Ok(Self {
             generation: 0,
+            start_at: None,
+            master_revision: [0; 2],
             commands: commands.to_vec().into_boxed_slice(),
         })
     }
