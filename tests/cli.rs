@@ -39,6 +39,60 @@ fn demo_checks_and_renders_real_audio_without_a_device() {
 }
 
 #[test]
+fn native_callback_example_renders_and_runtime_errors_remain_nonfatal() {
+    let directory = tempfile::tempdir().unwrap();
+    let script = directory.path().join("callbacks.js");
+    let output = directory.path().join("callbacks.wav");
+    fs::write(&script, include_str!("../examples/callbacks.js")).unwrap();
+    assert!(
+        cli()
+            .arg("check")
+            .arg(&script)
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+    let rendered = cli()
+        .arg("render")
+        .arg(&script)
+        .arg("--output")
+        .arg(&output)
+        .args(["--seconds", "1"])
+        .output()
+        .unwrap();
+    assert!(rendered.status.success(), "{:?}", rendered);
+    assert!(rendered.stderr.is_empty(), "{:?}", rendered);
+    let mut reader = hound::WavReader::open(&output).unwrap();
+    let samples = reader
+        .samples::<f32>()
+        .map(Result::unwrap)
+        .collect::<Vec<_>>();
+    assert_eq!(samples.len(), 96000);
+    assert!(samples.iter().all(|sample| sample.is_finite()));
+    assert!(samples.iter().any(|sample| sample.abs() > 0.01));
+    let output = directory.path().join("callback-error.wav");
+    fs::write(&script, "var s=Synth();s.note(0);tr(()=>0,'bad');").unwrap();
+    let rendered = cli()
+        .arg("render")
+        .arg(&script)
+        .arg("--output")
+        .arg(&output)
+        .args(["--seconds", "0.1"])
+        .output()
+        .unwrap();
+    assert!(rendered.status.success());
+    assert!(String::from_utf8_lossy(&rendered.stderr).contains("invalid recursion interval"));
+    assert!(
+        hound::WavReader::open(output)
+            .unwrap()
+            .samples::<f32>()
+            .map(Result::unwrap)
+            .any(|sample| sample.abs() > 0.01)
+    );
+}
+
+#[test]
 fn invalid_scripts_and_durations_fail_without_creating_output() {
     let directory = tempfile::tempdir().unwrap();
     let script = directory.path().join("bad.js");

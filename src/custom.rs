@@ -5,11 +5,9 @@ use boa_ast::{
     declaration::{Binding, Declaration},
     expression::{Expression, literal::LiteralKind},
     function::FunctionBody,
-    scope::Scope,
     statement::Statement,
 };
 use boa_interner::{Interner, ToInternedString};
-use boa_parser::{Parser, Source};
 use serde::Serialize;
 
 use crate::signals::RawSignal;
@@ -212,21 +210,8 @@ pub fn compile(source: &str, properties: &BTreeMap<String, f64>) -> Result<Defin
         }
     }
     let mut interner = Interner::default();
-    let script = Parser::new(Source::from_bytes(&format!("({source});")))
-        .parse_script(&Scope::new_global(), &mut interner)
-        .map_err(|error| format!("Unsupported Make constructor: {error}"))?;
-    let [StatementListItem::Statement(statement)] = script.statements().statements() else {
-        return Err("Make requires one constructor function".into());
-    };
-    let Statement::Expression(expression) = statement.as_ref() else {
-        return Err("Make requires a constructor function".into());
-    };
-    let expression = if let Expression::Parenthesized(value) = expression {
-        value.expression()
-    } else {
-        expression
-    };
-    let (parameters, body) = match expression {
+    let expression = crate::syntax::function(source, &mut interner)?;
+    let (parameters, body) = match &expression {
         Expression::FunctionExpression(value) => (value.parameters(), value.body()),
         Expression::ArrowFunction(value) => (value.parameters(), value.body()),
         _ => return Err("Make requires a synchronous constructor function".into()),

@@ -1,6 +1,7 @@
 pub mod analysis;
 pub mod app;
 pub mod audio;
+pub mod callbacks;
 pub mod console;
 pub mod controls;
 mod custom;
@@ -22,6 +23,7 @@ mod sampler;
 pub mod scripting;
 pub mod sequencing;
 pub mod signals;
+mod syntax;
 pub mod texture;
 pub mod tidal;
 mod voices;

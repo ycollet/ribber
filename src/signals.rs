@@ -649,6 +649,7 @@ pub struct SignalSnapshot {
     pub values: [Option<f64>; MAX_SIGNALS],
     pub versions: [u64; MAX_SIGNALS],
 }
+#[derive(Clone, Copy)]
 pub struct SignalTime {
     pub position: f64,
     pub seconds: f64,

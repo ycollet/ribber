@@ -682,17 +682,23 @@ Tests cover the unchanged tutorial, vibrato samples, controls, connections, disp
 
 ### T26: Design callback sequences and temporal recursion
 
-- [ ] Define safe native alternatives for `run`, `global.main`, `fn`, `Seq`, and `tr`.
-- [ ] Add pattern filters with value, phase increment, and annotation phase.
-- [ ] Define serialized state, captured instruments, musical time, and callback replacement by name.
-- [ ] Add required math helpers and note loudness/duration arguments.
-- [ ] Define scheduling precision, execution budgets, cancellation, and worker failure behavior.
+- [x] Define safe native alternatives for `run`, `global.main`, `fn`, `Seq`, and `tr`.
+- [x] Add pattern filters with value, phase increment, and annotation phase.
+- [x] Define serialized state, captured instruments, musical time, and callback replacement by name.
+- [x] Add required math helpers and note loudness/duration arguments.
+- [x] Define scheduling precision, execution budgets, cancellation, and worker failure behavior.
 
 **Example:** `tr(() => { k.trigger(.5); return 1/4 }, 'test', {k})`.
 Upstream executes arbitrary callbacks in its audio worklet.
 Ribber must not reproduce this by running Boa inside the native audio callback.
 **Acceptance:** timing guarantees are explicit and overloads report errors without audio-thread blocking.
-Deliberately inaccessible captures remain documented negative cases.
+Ribber compiles numeric callbacks into bounded native programs; Boa never runs during audio rendering.
+Recurring deadlines follow musical time within one sample, including tempo changes.
+Serialized captures, ordered filters, named replacement, and cancellation use fixed capacities.
+Worker failures reset the native session; runtime errors cancel only the affected callback.
+Tests cover pinned tutorials, rendered audio, worker isolation, execution budgets, and 128 KiB audio stacks.
+Release builds, native startup, and graphics checks pass.
+Browser callbacks and deliberately inaccessible captures remain documented negative cases.
 **Evidence:** [multithreaded.js], [patternfilters.js], [temporalrecursion.js].
 **Dependencies:** T02-T04, T13, T23.
 

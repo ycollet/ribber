@@ -98,6 +98,31 @@ pub enum Root {
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(tag = "op", rename_all = "lowercase", deny_unknown_fields)]
 pub enum ScriptCommand {
+    Performance {
+        id: usize,
+        values: Vec<f64>,
+        pitch: PitchKind,
+        velocity: f64,
+        duration: f64,
+    },
+    CallbackDefine {
+        id: usize,
+        program: crate::callbacks::Raw,
+        recurring: bool,
+        run: bool,
+    },
+    CallbackSchedule {
+        id: usize,
+        timings: Vec<f64>,
+    },
+    CallbackControl {
+        id: usize,
+        action: SequenceAction,
+    },
+    PatternFilter {
+        id: u16,
+        callback: Option<usize>,
+    },
     Inspect {
         inspection: crate::console::Inspection,
     },
@@ -773,6 +798,88 @@ impl Program {
         let mut camera_target_changed = false;
         for command in commands {
             let audio = match command {
+                ScriptCommand::Performance {
+                    id,
+                    values,
+                    pitch,
+                    velocity,
+                    duration,
+                } => {
+                    self::id(id, MAX_SYNTHS, "Synth")?;
+                    if values.is_empty() || values.len() > MAX_VOICES {
+                        return Err("Performance notes require one to eight pitches".into());
+                    }
+                    range(velocity, 0.0, 16.0, "Note loudness")?;
+                    range(duration, 1.0 / 1024.0, 16.0, "Note duration")?;
+                    let mut degrees = [0.0; MAX_VOICES];
+                    for (destination, value) in degrees.iter_mut().zip(&values) {
+                        range(
+                            *value,
+                            if matches!(pitch, PitchKind::Frequency) {
+                                20.0
+                            } else {
+                                -128.0
+                            },
+                            if matches!(pitch, PitchKind::Frequency) {
+                                10000.0
+                            } else {
+                                128.0
+                            },
+                            "Note pitch",
+                        )?;
+                        *destination = *value;
+                    }
+                    Some(AudioCommand::Performance {
+                        id,
+                        degrees,
+                        count: values.len(),
+                        kind: pitch,
+                        velocity,
+                        duration,
+                    })
+                }
+                ScriptCommand::CallbackDefine {
+                    id,
+                    program,
+                    recurring,
+                    run,
+                } => {
+                    if id >= crate::callbacks::MAX_CALLBACKS
+                        && !(run && id == crate::callbacks::MAX_CALLBACKS)
+                    {
+                        return Err("Callbacks require one of sixteen native slots".into());
+                    }
+                    Some(AudioCommand::CallbackDefine {
+                        id,
+                        program: Arc::new(program.compile()?),
+                        recurring,
+                        run,
+                    })
+                }
+                ScriptCommand::CallbackSchedule { id, timings } => {
+                    if id >= crate::callbacks::MAX_CALLBACKS {
+                        return Err("Invalid callback slot".into());
+                    }
+                    durations(&timings)?;
+                    Some(AudioCommand::CallbackSchedule {
+                        id,
+                        timings: timings.into(),
+                    })
+                }
+                ScriptCommand::CallbackControl { id, action } => {
+                    if id >= crate::callbacks::MAX_CALLBACKS {
+                        return Err("Invalid callback slot".into());
+                    }
+                    Some(AudioCommand::CallbackControl { id, action })
+                }
+                ScriptCommand::PatternFilter { id, callback } => {
+                    if usize::from(id) >= crate::live_patterns::MAX_PATTERNS
+                        || callback.is_some_and(|id| id >= crate::callbacks::MAX_CALLBACKS)
+                    {
+                        return Err("Invalid native pattern filter".into());
+                    }
+                    Some(AudioCommand::PatternFilter { id, callback })
+                }
                 ScriptCommand::Inspect { inspection } => {
                     inspection.validate()?;
                     if program.console.iter().any(|event| matches!(event, crate::console::Event::Inspect(previous) if previous.request == inspection.request)) {
@@ -1811,6 +1918,42 @@ impl Runtime {
         context.runtime_limits_mut().set_recursion_limit(128);
         context
             .register_global_builtin_callable(
+                js_string!("__ribberCompileCallback"),
+                4,
+                NativeFunction::from_fn_ptr(|_, args, context| {
+                    let text = |index: usize, context: &mut Context| {
+                        args.get(index)
+                            .ok_or_else(|| {
+                                JsNativeError::typ()
+                                    .with_message("Callback compiler arguments are required")
+                                    .into()
+                            })
+                            .and_then(|value| value.to_string(context))
+                            .map(|value| value.to_std_string_escaped())
+                    };
+                    let source = text(0, context)?;
+                    let captures =
+                        serde_json::from_str::<Vec<crate::callbacks::Capture>>(&text(1, context)?)
+                            .map_err(|error| {
+                                JsNativeError::typ().with_message(error.to_string())
+                            })?;
+                    let globals = serde_json::from_str(&text(2, context)?)
+                        .map_err(|error| JsNativeError::typ().with_message(error.to_string()))?;
+                    let compiled = crate::callbacks::compile(
+                        &source,
+                        &captures,
+                        globals,
+                        args.get(3).is_some_and(JsValue::to_boolean),
+                    )
+                    .map_err(|error| JsNativeError::typ().with_message(error))?;
+                    let json = serde_json::to_string(&compiled)
+                        .map_err(|error| JsNativeError::typ().with_message(error.to_string()))?;
+                    Ok(JsValue::from(JsString::from(json)))
+                }),
+            )
+            .map_err(|error| format!("Cannot initialize callback compilation: {error}"))?;
+        context
+            .register_global_builtin_callable(
                 js_string!("__ribberValidateTidal"),
                 4,
                 NativeFunction::from_fn_ptr(|_, args, context| {
@@ -1947,6 +2090,8 @@ impl Runtime {
                 include_str!("analysis.js"),
                 "\n",
                 include_str!("console.js"),
+                "\n",
+                include_str!("callbacks.js"),
                 "\n",
                 include_str!("drums.js"),
                 "\n",
@@ -2338,7 +2483,7 @@ mod tests {
             "Kick().trigger.unknown=1;",
             "Object.defineProperty(Synth(),'gain',{value:.5});",
             "var s=Synth();s.note.seq(0,1/4);s.note[0].number=2;",
-            "Synth().note(0,1);",
+            "Synth().note(0,1,1/4,0);",
             "Synth().connect(Out,1,0);",
             "Synth().dispose(1);",
             "Synth({},{});",
@@ -2434,7 +2579,7 @@ mod tests {
             "Theory.degree='+++I';",
             "Synth().notef(0);",
             "Synth().notef(10001);",
-            "Synth().notef(440,1);",
+            "Synth().notef(440,1,1/4,0);",
             "Synth().notec(Infinity);",
             "Synth().notec(29);",
             "Synth().notec.seq([0,.5],1/4,8);",

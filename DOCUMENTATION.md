@@ -929,6 +929,188 @@ Genish graph operations work only inside `Make` constructors.
 For example, `Gibberish.genish.cycle(220)` outside a constructor reports that restriction.
 These sources do not provide arbitrary note callbacks, polyphony, or custom JavaScript audio processing.
 
+### Bounded native callbacks
+
+A callback is a function scheduled for later execution.
+Ribber compiles callback syntax into fixed native instructions.
+It never invokes these function bodies through JavaScript during audio rendering.
+The isolated script worker compiles them before submitting audio commands.
+For example, `tr(() => { k.trigger(.5); return 1/4 }, 'drums', {k})` schedules native drum events.
+See [the callback example](examples/callbacks.js) for a complete session.
+
+#### Execution and state
+
+- `run(callback, captures)` executes once when its native audio command applies.
+  For example, `run(() => { global.offset = 0 })` initializes shared numeric state.
+- `tr(callback, name, captures)` repeats using the returned whole-note interval.
+  For example, `tr(() => { k.trigger(.5); return 1/4 }, 'drums', {k})` repeats every quarter note.
+- Reusing a name replaces that callback, including its state and clock.
+  For example, redefining `'drums'` replaces the preceding recursion instead of layering another one.
+- Callback handles provide `stop()`, `start()`, and `clear()`.
+  For example, `drums.stop(); drums.start(); drums.clear()` pauses, resumes, then releases the callback slot.
+- `fn(callback, captures)` creates a native value callback.
+  For example, `s.note.seq(fn(phase => phase++ % 4, {phase:0}), 1/8)` preserves a private numeric counter.
+- `Seq({values, timings}).start()` schedules an `fn` independently of an instrument.
+  For example, `Seq({values:fn(() => {global.offset++}), timings:2}).start()` changes shared state every two whole notes.
+
+Captures support numbers, numeric arrays, nested numeric objects, and native instrument handles.
+Graphics and signal handles do not qualify as instrument captures.
+For example, `fn(() => 1, {shape:Sphere()})` reports an invalid capture.
+They preserve dictionary order for corresponding function parameters.
+Capture names also work directly inside function bodies.
+For example, `fn((phase, notes) => notes[phase++ % notes.length], {phase:0, notes:[0,3,7]})` cycles captured notes.
+Objects support scalar field updates.
+For example, `fn(state => state.i++, {state:{i:0}})` updates private serialized state.
+Double-underscore object fields remain reserved for native descriptors.
+For example, captured state should use `phase`, not `__phase`.
+Captured arrays support indexed reads, not element assignments.
+Native changes do not mutate the original JavaScript objects.
+Multiple consumers of one `fn` share its native state.
+For example, two sequences using the same counter advance it twice when both fire.
+
+Instrument captures store native identifiers and lifecycle versions.
+Replacing or disposing a captured instrument cancels the callback on its next attempted invocation.
+For example, `k.dispose()` invalidates callbacks capturing `k`, even when another instrument reuses that slot.
+Rest parameters support dictionaries containing only instruments.
+For example, `tr((...kit) => {kit[0].trigger(.5); return 1/4}, 'kit', {k,h})` captures two instrument identifiers.
+
+Shared `global` properties support only numeric scalar state initialized through native callbacks.
+For example, `run(() => {global.offset=2})` changes every filter reading that native property.
+Global arrays remain unsupported.
+For example, `run(() => {global.notes=[0,2]})` fails; pass `{notes:[0,2]}` explicitly to `fn` instead.
+Worker code cannot read native globals through the JavaScript `global` object.
+For example, use `run(() => console.log(global.offset))` to request a native numeric log.
+
+`global.main(callback)` executes ordinary JavaScript only in the isolated script worker.
+It does not access the editor thread, browser objects, or native callback state.
+For example, `global.main(() => console.log('worker'))` produces an ordinary worker console message.
+Calling it from `run`, `fn`, `tr`, or a filter remains unsupported.
+For example, `run(() => global.main(() => alert('hello')))` reports an unsupported callback call.
+
+#### Pattern filters
+
+Scalar audio value patterns provide `addFilter(callback)` and `clearFilters()`.
+Attach the audio sequence before adding a filter.
+For example, `s.note.seq(notes=[0,1,2,3],1/4); notes.addFilter(args => {args[0]*=2; return args})` doubles outputs.
+Filters cannot change instruments or call arbitrary functions.
+Timing patterns, chord patterns, graphics patterns, and `fn` handles do not accept filters.
+For example, add a filter to `s.note[0].values`, not `s.note[0].timings`.
+
+Each filter receives `[value, increment, annotationPhase]`.
+Filters run in insertion order and share the updated tuple.
+Value selection uses the integer part of the consumer's phase.
+The increment advances that phase after the event.
+For example, setting `args[1]=.25` repeats each source value four times.
+Increments from `-64` through `64` support backward motion and frozen phases.
+For example, setting `args[1]=0` holds the current source entry.
+
+The third element records annotation metadata without changing playback position.
+It starts as the selected source index.
+For example, setting `args[2]=2` changes metadata while the sequence keeps its own playback phase.
+Native snapshots expose the latest tuple; Ribber does not yet highlight source entries from this metadata.
+The optional second parameter provides read-only numeric pattern values.
+For example, `notes.addFilter((args,p) => {args[0]=p.values[0]; return args})` selects the first current value.
+Filters see original pattern units before native scaling.
+For example, upstream pan filters see `[0,1]` values before conversion to native `[-1,1]`.
+Outputs outside the target's bounds become rests instead of changing invalid controls.
+For example, a native note filter producing `1000` suppresses that note.
+Clear filters before releasing their sequence to reclaim their callback slots.
+For example, `notes.clearFilters(); s.note[0].clear()` releases both kinds of resources.
+
+Ordinary external captures remain inaccessible.
+For example, `phase=0; notes.addFilter(args => {args[0]=phase++; return args})` reports an inaccessible capture.
+The pinned `patternfilters.js` failure at lines 112-125 remains a negative compatibility case.
+
+#### Math and note arguments
+
+Callbacks support arithmetic, comparisons, short-circuit logic, scalar updates, `if`, and `return`.
+For example, `return time % 1 > .75 ? 1/16 : 1/8` chooses the next recursion interval.
+`time` uses native transport seconds; `position` uses whole notes.
+For example, `Math.sin(time)` varies a callback value over elapsed transport seconds.
+Scalar helpers include `abs`, `floor`, `ceil`, `round`, `min`, `max`, and `random`.
+Their supported `Math` equivalents include `Math.sin`, `Math.cos`, `Math.random`, and `Math.PI`.
+For example, `floor(random()*4)` selects a numeric index.
+Native random state starts from seed zero and advances only after successful invocations.
+For example, identical reset sessions produce the same native random choices.
+
+`sin(period,gain,bias)` and `cos(period,gain,bias)` sample the whole-note clock.
+`sinn` and `cosn` normalize their oscillator output before applying gain and bias.
+Defaults are period one, gain one, and bias zero.
+For example, `cosn(2,.5,.25)` produces values between `.25` and `.75`.
+Zero periods cancel the callback with a numeric error.
+For example, `sin(0)` does not silently produce an invalid number.
+
+Native callbacks support `note`, `notef`, `notec`, `chord`, `trigger`, and `pick`.
+Captured instrument assignments support `gain`, `pan`, sampler `rate`, and sampler `start`.
+For example, `k.pan=.2; k.trigger(.5)` changes a captured drum's pan before triggering it.
+Native callback pan uses `[-1,1]`, regardless of the worker's compatibility mode.
+For example, `k.pan=0` centers the native instrument.
+Native callback note degrees range from `-128` through `128`.
+Direct methods retain their compatibility-mode bounds.
+For example, a native callback can emit degree `32` without changing worker compatibility.
+Callback chords require literal arrays containing at most eight pitches.
+For example, `s.chord([-2,0],.3,1/8)` emits two pitches together.
+
+Direct and callback note methods accept pitch, loudness, and duration.
+Loudness ranges from zero through sixteen.
+Explicit duration uses whole notes, not an upstream sound-bank duration multiplier.
+For example, `s.note(0,.5,1/8)` uses half loudness and an eighth-note gate.
+Direct calls specifying only loudness use a quarter-note gate.
+Original one-argument calls preserve their existing envelope behavior.
+For example, `s.note(0)` still uses the instrument's existing envelope.
+
+#### Timing, budgets, and failures
+
+A whole note lasts `240 / bpm` seconds.
+First recurring calls honor native quantization.
+Later calls add intervals to their previous deadlines, preventing accumulated scheduling drift.
+For example, at 120 beats per minute, returning `1/4` schedules calls every half second.
+Native scheduling fires on the first due audio sample, within one sample of the musical deadline.
+For example, the half-second callback fires at sample 4000 when output uses 8000 samples per second.
+Tempo changes affect later musical deadlines.
+An omitted recursion return defaults to one whole note.
+Intervals and `Seq` timings must remain within `[1/1024,16]`.
+For example, returning zero cancels that recursion instead of spinning.
+
+Each render pass allows 32 invocations, 128 instructions per invocation, and 64 instrument events.
+Command-time `run` calls share the preceding pass's remaining allowance.
+Combined command application and rendering allow at most 64 invocations and 128 events per sample.
+For example, 33 simultaneous consumers of one `fn` cancel that callback at its invocation budget.
+Programs allow sixteen callback slots, 32 stack values, and 64 private numeric state values.
+Filters allow four callbacks per pattern and share the same sixteen-slot bank.
+For example, five `addFilter` calls on one pattern fail during compilation.
+Source limits include 16,384 bytes, 256 expressions, 32 statements per block, and sixteen nesting levels.
+For example, deeply nested callback statements fail before native scheduling.
+Capture objects allow four nesting levels.
+Capture traversal limits objects to 256 total fields before serialization.
+For example, a capture containing 257 fields fails before command submission.
+Numeric values must remain finite and within `[-1000000,1000000]`.
+For example, dividing by zero cancels a callback with a numeric error.
+
+Failed invocations roll back numeric state, random state, logs, and queued instrument actions.
+They cancel only the offending callback.
+For example, returning an invalid interval after triggering a drum discards that invocation's drum event.
+Redefine failed callbacks before restarting them.
+For example, `drums.start()` reports cancellation after a runtime failure; `drums.clear()` still releases its slot.
+Other native instruments and callbacks keep running.
+The editor receives bounded numeric logs and errors through atomic snapshots.
+Snapshots coalesce messages to the latest log and error instead of blocking audio.
+For example, rapid `console.log(time)` calls produce the latest numeric sample when the editor refreshes.
+Offline rendering reports callback errors without stopping unrelated native sound.
+
+Transport pause freezes recurring callbacks and their musical clock.
+For example, `Clock.pause(); Clock.resume()` pauses then resumes pending native schedules.
+Reset clears callback programs, shared state, filters, and pending work.
+Worker failure triggers the editor's existing session reset and invalidates queued batches.
+For example, a failing `global.main` call resets the session without leaving old native recursions running.
+Library users managing workers and engines separately must reset their engine after worker failure.
+
+These are bounded native alternatives, not an arbitrary JavaScript audio worklet.
+Loops, asynchronous functions, browser `this`, browser document access, and unsupported calls remain excluded.
+For example, `run(() => console.log(this))` remains an explicit unsupported upstream case.
+Scheduling does not wait for JavaScript, allocate storage, reclaim heap owners, or perform console output inside audio rendering.
+Fixed instruction limits bound work; they do not guarantee every device can sustain every maximum-capacity combination.
+
 ### Shared signals and additive modulation
 
 `gen` creates one bounded native graph.

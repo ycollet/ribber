@@ -131,6 +131,7 @@ fn show_console_entry(ui: &mut egui::Ui, entry: &crate::console::Entry, jump: &m
 }
 
 pub struct App {
+    callback_logs: u64,
     controls: crate::controls::Controls,
     preload: crate::preload::Preload,
     execution_timing: crate::controls::Timing,
@@ -174,6 +175,7 @@ impl App {
         let executable = std::env::current_exe()
             .map_err(|error| format!("Cannot locate Ribber executable: {error}"))?;
         let mut app = Self {
+            callback_logs: 0,
             controls: crate::controls::Controls::default(),
             preload: crate::preload::Preload::default(),
             execution_timing: crate::controls::Timing::Immediate,
@@ -296,6 +298,7 @@ impl App {
         )
     }
     fn reset(&mut self) {
+        self.callback_logs = 0;
         self.scheduled = None;
         self.execution_timing = crate::controls::Timing::Immediate;
         self.preload.approved = false;
@@ -332,6 +335,25 @@ impl App {
     }
     fn submit_at(&mut self, source: String, base: PathBuf, timing: crate::controls::Timing) {
         let clock = self.clock();
+        if let Some(error) = self.audio.as_ref().and_then(AudioOutput::callback_error) {
+            self.log(
+                true,
+                format!("{error}; the offending callback was canceled."),
+            );
+        }
+        if let Some(snapshot) = self.audio.as_ref().and_then(AudioOutput::callback_snapshot)
+            && snapshot.logs != self.callback_logs
+        {
+            self.callback_logs = snapshot.logs;
+            if snapshot.logs > 0 {
+                let values = snapshot.log[..usize::from(snapshot.log_len)]
+                    .iter()
+                    .map(ToString::to_string)
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                self.log(false, format!("Native callback: {values}"));
+            }
+        }
         if source.trim().is_empty() {
             self.log(false, "Nothing to execute.");
             return;
@@ -1253,6 +1275,7 @@ mod tests {
 
     fn app(ctx: &egui::Context) -> App {
         App {
+            callback_logs: 0,
             controls: crate::controls::Controls::default(),
             preload: crate::preload::Preload::default(),
             execution_timing: crate::controls::Timing::Immediate,

@@ -38,7 +38,7 @@ function __ribberMethod(fn,name,maximum) {
 function __ribberGuard(object,name) {
   if(__ribberTargets.has(object))return object;
   if(__ribberPublicTargets.has(object))return __ribberPublicTargets.get(object);
-  const limits={note:1,notef:1,notec:1,chord:1,trigger:1,tidal:2,connect:object.__gen?1:2,disconnect:object.__gen?1:0,stop:0,dispose:0,
+  const limits={note:3,notef:3,notec:3,chord:3,trigger:1,tidal:2,connect:object.__gen?1:2,disconnect:object.__gen?1:0,stop:0,dispose:0,
     bus:0,render:2,texture:2,bump:2,translate:3,scale:1,rotate:4,color:3,material:1,lookAt:3,clear:0,
     pause:0,resume:0,start:1,play:1,btos:1,stob:1,mstos:1,btoms:1,toSamples:1,ms:1,samples:1,
     reverse:0,transpose:1,shuffle:0,spread:1,out:4,follow:3,map:3,inspect:0};
@@ -208,6 +208,15 @@ function __ribberGenerated(value,min=-1000000,max=1000000) {
   return null;
 }
 function __ribberGeneratedValues(values,min=-1000000,max=1000000,musicalTime=false) {
+  if(values && values.__callback!==undefined) {
+    values.__check();
+    const lower=musicalTime?min*(min>=0?400:20)/240:min;
+    const upper=musicalTime?max*(max>=0?20:400)/240:max;
+    const random=__ribberRandomPattern([0]);
+    random.indices=[null];
+    return {values:[Math.max(lower,Math.min(upper,musicalTime?1/4:0))],signal:null,signals:[],signal_indices:[null],
+      random};
+  }
   values=__ribberGeneratorValue(values);
   const random=__ribberRandomPattern(values);
   const signal=__ribberGenerated(values,min,max);
@@ -352,7 +361,12 @@ function __ribberRegisterSequence(method,target,schedule,sourceValues,sourceTimi
       return meta.id;
     });
     if(previous)__ribberRetireSequence(previous);
-    return {values:ids[0],timings:ids[1],scale:1,bias:0,musical_time:!!limits.musicalTime};
+    if(sourceValues && sourceValues.__callback!==undefined) {
+      if(graphics)throw new TypeError("Native fn sequences support audio targets only");
+      sourceValues.__check();
+    }
+    return {values:ids[0],timings:ids[1],scale:1,bias:0,musical_time:!!limits.musicalTime,
+      callback:sourceValues&&sourceValues.__callback!==undefined?sourceValues.__callback:null};
   }
   return null;
 }
@@ -1218,6 +1232,28 @@ function __ribberPattern(source) {
     nativeStored:new Set(),stored:Array(8).fill(null)};
   meta.stored[0]=__ribberPatternSnapshot(meta);
   __ribberLivePatterns.set(source,meta);
+  meta.filters=[];
+  Object.defineProperties(source,{
+    addFilter:{configurable:true,value:__ribberArity(callback=>{
+      if(meta.id===null || !meta.links.some(link=>link.audio))
+        throw new TypeError("Attach an audio sequence before adding a native pattern filter");
+      if(meta.links.some(link=>link.timing || link.count!==1))
+        throw new TypeError("Native pattern filters require scalar audio value patterns, not timings or chords");
+      if(source.__callback!==undefined)throw new TypeError("Apply filters to ordinary numeric patterns, not fn handles");
+      if(meta.filters.length===4)throw new RangeError("Patterns allow four native filters");
+      const handle=__ribberDefineCallback(callback,"filter"+(__ribberCallbackSerial++),{},false,true);
+      __ribberPatternActivate(meta);
+      meta.filters.push(handle);
+      __ribberCommands.push({op:"patternfilter",id:meta.id,callback:handle.__callback});
+      return source;
+    },"Pattern.addFilter",1)},
+    clearFilters:{configurable:true,value:__ribberArity(()=>{
+      if(meta.id!==null)__ribberCommands.push({op:"patternfilter",id:meta.id,callback:null});
+      for(const handle of meta.filters)handle.clear();
+      meta.filters=[];
+      return source;
+    },"Pattern.clearFilters",0)}
+  });
   Object.defineProperty(source,"values",{get:()=>meta.values,configurable:true});
   for(const [kind,maximum] of Object.entries(__ribberPatternMethods)) {
     const method=__ribberArity((...args)=>{
@@ -1406,7 +1442,12 @@ function __ribberSynth(preset={},options,convertTime=true,name="Synth",catalog=_
   const check=()=>{ if (!alive) throw new Error("This synth was disposed; create a new synth"); };
   __ribberCommands.push({op:"create",id,config});
   const degree=value=>__ribberDegree(value,limits.degree);
-  function note(value) { check(); __ribberCommands.push({op:"note",id,value:degree(value),compatibility}); return synth; }
+  function note(value,loudness,duration) {
+    check();value=degree(value);
+    if(loudness!==undefined || duration!==undefined)__ribberPerformance(id,[value],"degree",loudness,duration);
+    else __ribberCommands.push({op:"note",id,value,compatibility});
+    return synth;
+  }
   note.seq=function(values,durations=1/4,sequenceId=0,startDelay=0,...extra) {
     const sourceValues=values,sourceTimings=durations;
     check();
@@ -1427,8 +1468,11 @@ function __ribberSynth(preset={},options,convertTime=true,name="Synth",catalog=_
   const pitchedNote=method=>{
     const frequency=method==="notef",kind=frequency?"frequency":"continuous";
     const validate=value=>__ribberNumber(value,method,frequency?20:-limits.degree,frequency?10000:limits.degree);
-    function entry(value) {
-      check();__ribberCommands.push({op:"pitchnote",id,value:validate(value),kind,compatibility});return synth;
+    function entry(value,loudness,duration) {
+      check();value=validate(value);
+      if(loudness!==undefined || duration!==undefined)__ribberPerformance(id,[value],kind,loudness,duration);
+      else __ribberCommands.push({op:"pitchnote",id,value,kind,compatibility});
+      return synth;
     }
     entry.seq=function(values,durations=1/4,sequenceId=0,startDelay=0,...extra) {
       const sourceValues=values,sourceTimings=durations;
@@ -1452,10 +1496,12 @@ function __ribberSynth(preset={},options,convertTime=true,name="Synth",catalog=_
     check();__ribberRegisterSequence(note.tidal,{kind:"tidal",id},{number:0,delay:0});
     __ribberCommands.push({op:"tidal",id,pattern,duration,compatibility,seed:__ribberNextSeed()});return synth;
   },"note.tidal",2);
-  function chord(values) {
+  function chord(values,loudness,duration) {
     check(); values=__ribberArray(values,"chord").map(degree);
     if (values.length>config.voices) throw new RangeError("Chord exceeds the synth's configured voices");
-    __ribberCommands.push({op:"chord",id,values,compatibility}); return synth;
+    if(loudness!==undefined || duration!==undefined)__ribberPerformance(id,values,"degree",loudness,duration);
+    else __ribberCommands.push({op:"chord",id,values,compatibility});
+    return synth;
   }
   chord.seq=(values,durations=1,sequenceId=0,startDelay=0,...extra)=>{
     const sourceValues=values,sourceTimings=durations;

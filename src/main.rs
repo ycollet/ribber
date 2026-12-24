@@ -92,6 +92,16 @@ fn run(cli: Cli) -> Result<(), String> {
             for command in program.audio {
                 engine.apply(command)?;
             }
+            let report_callback = |engine: &mut Engine| {
+                let error = engine.take_callback_error();
+                if error != 0 {
+                    eprintln!(
+                        "{}; the offending callback was canceled.",
+                        ribber::callbacks::error_message(error)
+                    );
+                }
+            };
+            report_callback(&mut engine);
             let file = OpenOptions::new()
                 .write(true)
                 .create_new(true)
@@ -110,6 +120,7 @@ fn run(cli: Cli) -> Result<(), String> {
             let frames = (seconds * 48_000.0).round() as u64;
             for _ in 0..frames {
                 let samples = engine.next_frame();
+                report_callback(&mut engine);
                 for sample in samples {
                     writer
                         .write_sample(sample)

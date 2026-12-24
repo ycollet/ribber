@@ -15,7 +15,16 @@ use crate::{
     worker::ClockSnapshot,
 };
 
+const CALLBACK_GENERATION_MASK: u64 = u64::MAX >> 8;
+fn callback_error(error: &AtomicU64, generation: u64) -> Option<&'static str> {
+    let value = error.swap(0, Ordering::AcqRel);
+    (value != 0 && value >> 8 == generation & CALLBACK_GENERATION_MASK)
+        .then(|| crate::callbacks::error_message(value as u8))
+}
+
 struct Shared {
+    callback_error: AtomicU64,
+    callbacks: [AtomicU64; 10],
     master_revision: [AtomicU64; 2],
     generation: AtomicU64,
     acknowledged: AtomicU64,
@@ -41,6 +50,8 @@ struct Shared {
 impl Default for Shared {
     fn default() -> Self {
         Self {
+            callback_error: AtomicU64::new(0),
+            callbacks: std::array::from_fn(|_| AtomicU64::new(0)),
             master_revision: std::array::from_fn(|_| AtomicU64::new(0)),
             generation: AtomicU64::new(0),
             acknowledged: AtomicU64::new(0),
@@ -331,6 +342,7 @@ impl AudioOutput {
         Ok(())
     }
     pub fn reset(&mut self) {
+        self.shared.callback_error.store(0, Ordering::Release);
         let previous = self.shared.generation.fetch_add(1, Ordering::AcqRel);
         if !self.assets.is_empty() {
             self.retired
@@ -374,6 +386,37 @@ impl AudioOutput {
     }
     pub fn inspection_snapshot(&self) -> Option<crate::inspection::Snapshot> {
         self.shared.inspection_snapshot()
+    }
+    pub fn callback_error(&self) -> Option<&'static str> {
+        callback_error(
+            &self.shared.callback_error,
+            self.shared.generation.load(Ordering::Acquire),
+        )
+    }
+    pub fn callback_snapshot(&self) -> Option<crate::callbacks::Snapshot> {
+        let generation = self.shared.generation.load(Ordering::Acquire);
+        if self.shared.clock_generation.load(Ordering::Acquire) != generation {
+            return None;
+        }
+        let data = &self.shared.callbacks;
+        let version = data[0].load(Ordering::Acquire);
+        if version & 1 != 0 {
+            return None;
+        }
+        let values: [u64; 9] = std::array::from_fn(|index| data[index + 1].load(Ordering::Acquire));
+        if data[0].load(Ordering::Acquire) != version
+            || self.shared.generation.load(Ordering::Acquire) != generation
+        {
+            return None;
+        }
+        Some(crate::callbacks::Snapshot {
+            calls: values[0],
+            logs: values[1],
+            log_len: values[2] as u8,
+            log: [values[3], values[4], values[5]].map(f64::from_bits),
+            filter: [values[6], values[7], values[8]].map(f64::from_bits),
+            error: 0,
+        })
     }
     pub fn errors(&self) -> impl Iterator<Item = String> + '_ {
         self.errors.try_iter().map(|error| error.to_string()).chain(
@@ -594,6 +637,31 @@ where
                 shared.bpm.store(engine.bpm().to_bits(), Ordering::Release);
                 shared.publish_analysis(engine.analysis_snapshot());
                 shared.publish_inspections(engine.inspection_snapshot());
+                let callbacks = engine.callback_snapshot();
+                let data = &shared.callbacks;
+                data[0].fetch_add(1, Ordering::AcqRel);
+                let values = [
+                    callbacks.calls,
+                    callbacks.logs,
+                    u64::from(callbacks.log_len),
+                    callbacks.log[0].to_bits(),
+                    callbacks.log[1].to_bits(),
+                    callbacks.log[2].to_bits(),
+                    callbacks.filter[0].to_bits(),
+                    callbacks.filter[1].to_bits(),
+                    callbacks.filter[2].to_bits(),
+                ];
+                for (destination, value) in data[1..].iter().zip(values) {
+                    destination.store(value, Ordering::Release);
+                }
+                data[0].fetch_add(1, Ordering::Release);
+                let error = engine.take_callback_error();
+                if error != 0 && shared.generation.load(Ordering::Acquire) == generation {
+                    shared.callback_error.store(
+                        ((generation & CALLBACK_GENERATION_MASK) << 8) | u64::from(error),
+                        Ordering::Release,
+                    );
+                }
                 shared.clock_generation.store(generation, Ordering::Release);
             },
             on_error,
@@ -606,7 +674,22 @@ where
 mod tests {
     use super::*;
     use crate::scripting::Runtime;
-
+    #[test]
+    fn callback_errors_are_nonfatal_coalesced_and_generation_checked() {
+        let error = AtomicU64::new((3 << 8) | 1);
+        assert_eq!(
+            callback_error(&error, 3),
+            Some(crate::callbacks::error_message(1))
+        );
+        assert_eq!(callback_error(&error, 3), None);
+        error.store((3 << 8) | 5, Ordering::Release);
+        assert_eq!(callback_error(&error, 4), None);
+        error.store((4 << 8) | 6, Ordering::Release);
+        assert_eq!(
+            callback_error(&error, 4),
+            Some(crate::callbacks::error_message(6))
+        );
+    }
     #[test]
     fn custom_graphs_and_named_sequences_fit_the_small_audio_stack_at_capacity() {
         let mut runtime = Runtime::new().unwrap();

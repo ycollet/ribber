@@ -128,6 +128,14 @@ struct Case {
 #[derive(Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 enum Oracle {
+    Callbacks {
+        frames: usize,
+        calls: u64,
+        #[serde(default)]
+        error: u8,
+        filter: Option<[f64; 3]>,
+        log: Option<f64>,
+    },
     Console {
         entries: usize,
         groups: usize,
@@ -430,6 +438,32 @@ fn world(program: Program) -> World {
 
 fn assert_oracle(case: &Case, oracle: &Oracle, mut runtime: Runtime, program: Program) {
     match oracle {
+        Oracle::Callbacks {
+            frames,
+            calls,
+            error,
+            filter,
+            log,
+        } => {
+            assert!(!program.has_onframe);
+            let mut engine = Engine::new(8000).unwrap();
+            for command in &program.audio {
+                engine.apply_ref(command).unwrap();
+            }
+            for _ in 0..*frames {
+                assert!(engine.next_frame().iter().all(|sample| sample.is_finite()));
+            }
+            let snapshot = engine.callback_snapshot();
+            assert_eq!(snapshot.calls, *calls, "{}", case.id);
+            assert_eq!(snapshot.error, *error, "{}", case.id);
+            if let Some(filter) = filter {
+                assert_eq!(snapshot.filter, *filter, "{}", case.id);
+            }
+            if let Some(log) = log {
+                assert!((snapshot.log[0] - log).abs() < 1e-10, "{}", case.id);
+            }
+            assert!(engine.running);
+        }
         Oracle::Console {
             entries,
             groups,
@@ -991,6 +1025,17 @@ fn assert_oracle(case: &Case, oracle: &Oracle, mut runtime: Runtime, program: Pr
 fn isolated_tutorial_cases_check_native_behavior_and_expose_known_gaps() {
     for case in manifest().cases {
         assert_case(&case);
+    }
+}
+
+#[test]
+fn unchanged_callback_selections_verify_native_state_timing_and_filters() {
+    for case in manifest()
+        .cases
+        .iter()
+        .filter(|case| matches!(case.oracle, Some(Oracle::Callbacks { .. })))
+    {
+        assert_case(case);
     }
 }
 

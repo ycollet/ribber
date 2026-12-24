@@ -221,6 +221,8 @@ mod tests {
 #[serde(deny_unknown_fields)]
 pub struct Binding {
     #[serde(default)]
+    pub callback: Option<usize>,
+    #[serde(default)]
     pub values: Option<u16>,
     #[serde(default)]
     pub timings: Option<u16>,
@@ -238,6 +240,7 @@ pub struct Binding {
 impl Default for Binding {
     fn default() -> Self {
         Self {
+            callback: None,
             values: None,
             timings: None,
             scale: 1.0,
@@ -252,10 +255,13 @@ impl Default for Binding {
 impl Binding {
     pub fn validate(self) -> Result<Self, String> {
         if self
-            .values
-            .into_iter()
-            .chain(self.timings)
-            .any(|id| usize::from(id) >= MAX_PATTERNS)
+            .callback
+            .is_some_and(|id| id >= crate::callbacks::MAX_CALLBACKS)
+            || self
+                .values
+                .into_iter()
+                .chain(self.timings)
+                .any(|id| usize::from(id) >= MAX_PATTERNS)
             || !self.scale.is_finite()
             || self.scale <= 0.0
             || !self.bias.is_finite()
@@ -661,6 +667,8 @@ struct Use {
 }
 #[derive(Clone)]
 pub struct Bank {
+    pub callbacks: Box<std::cell::RefCell<crate::callbacks::Bank>>,
+    filters: Box<[[Option<usize>; 4]]>,
     slots: Box<[Slot]>,
     transforms: Box<[Option<Running>]>,
     sets: Box<[Box<[Data]>]>,
@@ -677,6 +685,8 @@ impl Default for Bank {
 impl Bank {
     pub fn new() -> Self {
         Self {
+            callbacks: Box::new(std::cell::RefCell::new(crate::callbacks::Bank::new())),
+            filters: vec![[None; 4]; MAX_PATTERNS].into_boxed_slice(),
             slots: (0..MAX_PATTERNS)
                 .map(|_| Slot::new())
                 .collect::<Vec<_>>()
@@ -693,6 +703,8 @@ impl Bank {
         }
     }
     pub fn reset(&mut self) {
+        self.callbacks.get_mut().reset();
+        self.filters.fill([None; 4]);
         for slot in &mut self.slots {
             slot.current.active = false;
             for snapshot in &mut slot.stored {
@@ -884,6 +896,9 @@ impl Bank {
     }
     pub fn release(&mut self, id: u16) -> Result<(), &'static str> {
         let index = usize::from(id);
+        if let Some(filters) = self.filters.get_mut(index) {
+            *filters = [None; 4];
+        }
         let slot = self
             .slots
             .get_mut(index)
@@ -923,6 +938,72 @@ impl Bank {
     pub fn entry(&self, id: Option<u16>, index: usize) -> Option<Entry> {
         let data = self.slots.get(usize::from(id?))?.current.get()?;
         Some(data.entries[data.start + index % (data.end - data.start + 1)])
+    }
+    pub fn add_filter(&mut self, id: u16, callback: Option<usize>) -> Result<(), &'static str> {
+        let filters = self
+            .filters
+            .get_mut(usize::from(id))
+            .ok_or("Invalid filtered pattern")?;
+        if let Some(callback) = callback {
+            if callback >= crate::callbacks::MAX_CALLBACKS {
+                return Err("Invalid pattern callback");
+            }
+            *filters
+                .iter_mut()
+                .find(|filter| filter.is_none())
+                .ok_or("Patterns allow four native filters")? = Some(callback);
+        } else {
+            filters.fill(None);
+        }
+        Ok(())
+    }
+    pub fn has_callbacks(&self, binding: Binding) -> bool {
+        binding.callback.is_some()
+            || binding
+                .values
+                .and_then(|id| self.filters.get(usize::from(id)))
+                .is_some_and(|filters| filters.iter().any(Option::is_some))
+    }
+    pub fn filtered(&self, binding: Binding, value: f64, phase: f64) -> Option<(f64, f64)> {
+        let mut bank = self.callbacks.borrow_mut();
+        let mut arguments = [
+            (value - binding.bias) / binding.scale,
+            1.0,
+            phase
+                .floor()
+                .rem_euclid(self.length(binding.values, 1) as f64),
+        ];
+        if let Some(callback) = binding.callback {
+            let (value, _) = bank.execute(callback, arguments, &[])?;
+            arguments[0] = value?;
+        }
+        if let Some(id) = binding.values
+            && self
+                .filters
+                .get(usize::from(id))
+                .is_some_and(|filters| filters.iter().any(Option::is_some))
+        {
+            let data = self.slots.get(usize::from(id))?.current.get()?;
+            arguments[2] += data.start as f64;
+            let mut values = [0.0; MAX_PATTERN];
+            let length = data.len;
+            for (destination, entry) in values.iter_mut().zip(&data.entries[..length]) {
+                *destination = entry.values[0];
+            }
+            for callback in self.filters[usize::from(id)].iter().flatten() {
+                if let Some((_, next)) = bank.execute(*callback, arguments, &values[..length]) {
+                    arguments = next;
+                }
+            }
+        }
+        let value = binding.output(arguments[0]);
+        if !binding.limits.0.is_finite()
+            || !(binding.limits.0..=binding.limits.1).contains(&value)
+            || arguments[1].abs() > 64.0
+        {
+            return None;
+        }
+        Some((value, arguments[1]))
     }
     pub fn duration(
         &self,

@@ -240,6 +240,7 @@ pub struct ValueSequence {
     tidal: crate::tidal::Cursor,
     pub pattern: ValuePattern,
     index: usize,
+    phase: f64,
     rhythm: usize,
     signal_state: Option<SignalState>,
     current: [f64; 8],
@@ -259,6 +260,7 @@ impl ValueSequence {
             tidal: crate::tidal::Cursor::default(),
             pattern,
             index: 0,
+            phase: 0.0,
             rhythm: 0,
             signal_state: None,
             current: [0.0; 8],
@@ -277,9 +279,11 @@ impl ValueSequence {
         let count = patterns.map_or(self.pattern.value_count, |bank| {
             bank.length(self.pattern.binding.values, self.pattern.value_count)
         });
-        let selected = self
-            .random
-            .index(&self.pattern.random, self.index % count, count);
+        let selected = self.random.index(
+            &self.pattern.random,
+            self.phase.floor().rem_euclid(count as f64) as usize,
+            count,
+        );
         self.index = self.index.wrapping_add(1);
         let entry = patterns.and_then(|bank| bank.entry(self.pattern.binding.values, selected));
         let index = entry
@@ -288,6 +292,7 @@ impl ValueSequence {
         if entry.map_or(self.pattern.rests[index], |entry| {
             entry.count == 0 || entry.source.is_some() && self.pattern.rests[index]
         }) {
+            self.phase += 1.0;
             return None;
         }
         let mut generated = [0.0; 8];
@@ -304,6 +309,19 @@ impl ValueSequence {
                 self.current[usize::from(output)]
             })
         };
+        let (value, increment) =
+            if let Some(bank) = patterns.filter(|bank| bank.has_callbacks(self.pattern.binding)) {
+                match bank.filtered(self.pattern.binding, value, self.phase) {
+                    Some(value) => value,
+                    None => {
+                        self.phase += 1.0;
+                        return None;
+                    }
+                }
+            } else {
+                (value, 1.0)
+            };
+        self.phase += increment;
         Some(
             value
                 * if if let Some(entry) = entry.filter(|entry| entry.source.is_none()) {
@@ -409,7 +427,8 @@ impl ValueSequence {
             .iter()
             .sum();
         let live = patterns.is_some_and(|bank| {
-            bank.entry(self.pattern.binding.values, 0).is_some()
+            bank.has_callbacks(self.pattern.binding)
+                || bank.entry(self.pattern.binding.values, 0).is_some()
                 || bank.entry(self.pattern.binding.timings, 0).is_some()
         });
         if !live && !self.pattern.random.active() && position >= clock.next_at + cycle {
@@ -418,6 +437,7 @@ impl ValueSequence {
             self.index = self
                 .index
                 .wrapping_add((cycles as usize).wrapping_mul(self.pattern.duration_count));
+            self.phase += (cycles as usize).wrapping_mul(self.pattern.duration_count) as f64;
         }
         let mut value = None;
         for _ in 0..MAX_PATTERN {

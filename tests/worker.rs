@@ -27,6 +27,51 @@ fn finish(worker: &mut Worker) -> Result<Completion, String> {
 }
 
 #[test]
+fn isolated_worker_serializes_callbacks_and_failure_reset_cancels_native_work() {
+    let mut worker = ready();
+    worker
+        .submit(
+            "var k=Kick();var t=tr(()=>{k.trigger(.5);console.log(time);return 1/4},'native',{k});"
+                .into(),
+            ".".into(),
+        )
+        .unwrap();
+    let mut engine = Engine::new(8000).unwrap();
+    for command in finish(&mut worker).unwrap().program.audio {
+        engine.apply(command).unwrap();
+    }
+    for _ in 0..4001 {
+        assert!(engine.next_frame().iter().all(|sample| sample.is_finite()));
+    }
+    assert_eq!(engine.callback_snapshot().logs, 2);
+    worker
+        .submit(
+            "var t=tr(()=>{console.log(7);return 1/4},'native');".into(),
+            ".".into(),
+        )
+        .unwrap();
+    for command in finish(&mut worker).unwrap().program.audio {
+        engine.apply(command).unwrap();
+    }
+    engine.next_frame();
+    assert_eq!(engine.callback_snapshot().log[0], 7.0);
+    worker
+        .submit("var phase=0;fn(()=>phase++);".into(), ".".into())
+        .unwrap();
+    assert!(
+        finish(&mut worker)
+            .err()
+            .unwrap()
+            .contains("Inaccessible callback capture")
+    );
+    engine.reset();
+    for _ in 0..8000 {
+        assert_eq!(engine.next_frame(), [0.0; 2]);
+    }
+    assert_eq!(engine.callback_snapshot().calls, 0);
+}
+
+#[test]
 fn isolated_worker_compiles_make_graphs_and_keeps_custom_controls_live() {
     let mut worker = ready();
     worker.submit(
@@ -418,7 +463,7 @@ fn isolated_worker_preserves_compatibility_and_native_settings_across_submission
         ("Kick().trigger(2);", "1"),
         ("s.pan=-.1;", "0"),
         ("s.filterMult=17;", "[0, 16]"),
-        ("s.note(0,1);", "accepts at most 1"),
+        ("s.note(0,1,1/4,0);", "accepts at most 3"),
     ] {
         worker.submit(source.into(), ".".into()).unwrap();
         let error = finish(&mut worker)

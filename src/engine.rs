@@ -656,6 +656,32 @@ pub struct SampleData {
 // Patterns remain inline; boxing them would deallocate on the audio thread.
 #[allow(clippy::large_enum_variant)]
 pub enum AudioCommand {
+    CallbackDefine {
+        id: usize,
+        program: Arc<crate::callbacks::Program>,
+        recurring: bool,
+        run: bool,
+    },
+    CallbackSchedule {
+        id: usize,
+        timings: Arc<[f64]>,
+    },
+    CallbackControl {
+        id: usize,
+        action: SequenceAction,
+    },
+    PatternFilter {
+        id: u16,
+        callback: Option<usize>,
+    },
+    Performance {
+        id: usize,
+        degrees: [f64; MAX_VOICES],
+        count: usize,
+        kind: PitchKind,
+        velocity: f64,
+        duration: f64,
+    },
     Inspect(crate::inspection::Request),
     Analyze {
         source: crate::analysis::Source,
@@ -839,6 +865,7 @@ struct RunningSequence {
     tidal: crate::tidal::Cursor,
     pattern: Sequence,
     note_index: usize,
+    phase: f64,
     duration_index: usize,
     started_seconds: f64,
     signal_state: SignalState,
@@ -853,6 +880,7 @@ struct PendingChord {
     count: usize,
     at: f64,
     velocity: f64,
+    gate: Option<f64>,
 }
 
 #[derive(Clone, Copy)]
@@ -1452,6 +1480,26 @@ impl SynthSlot {
         self.next_voice = (self.next_voice + 1) % self.config.voices;
     }
 
+    fn extra_parameter_value(&mut self, index: usize) -> &mut f64 {
+        match index {
+            0 => &mut self.config.pulsewidth,
+            1 => &mut self.config.detune2,
+            2 => &mut self.config.detune3,
+            3 => &mut self.config.index,
+            4 => &mut self.config.cm_ratio,
+            5 => &mut self.config.feedback,
+            6 => &mut self.config.blend,
+            7 => &mut self.config.sustain_time,
+            8 => &mut self.config.filter_mult,
+            9 => &mut self.config.loudness,
+            10 => &mut self.sampled_loudness_v,
+            11 => &mut self.playback.rate,
+            12 => &mut self.playback.start,
+            13 => &mut self.playback.end,
+            14 => &mut self.playback.loops,
+            _ => unreachable!("validated extended parameter"),
+        }
+    }
     fn update_controls(
         &mut self,
         position: f64,
@@ -1464,25 +1512,10 @@ impl SynthSlot {
                 *value = control.value_with_tempo(position, seconds, bpm);
             }
         }
-        for (index, value) in [
-            (0, &mut self.config.pulsewidth),
-            (1, &mut self.config.detune2),
-            (2, &mut self.config.detune3),
-            (3, &mut self.config.index),
-            (4, &mut self.config.cm_ratio),
-            (5, &mut self.config.feedback),
-            (6, &mut self.config.blend),
-            (7, &mut self.config.sustain_time),
-            (8, &mut self.config.filter_mult),
-            (9, &mut self.config.loudness),
-            (10, &mut self.sampled_loudness_v),
-            (11, &mut self.playback.rate),
-            (12, &mut self.playback.start),
-            (13, &mut self.playback.end),
-            (14, &mut self.playback.loops),
-        ] {
-            if let Some(control) = &mut extra[index] {
-                *value = control.value_with_tempo(position, seconds, bpm);
+        for (index, control) in extra.iter_mut().enumerate() {
+            if let Some(control) = control {
+                *self.extra_parameter_value(index) =
+                    control.value_with_tempo(position, seconds, bpm);
             }
         }
         for (index, value) in [
@@ -1966,6 +1999,8 @@ impl Effect {
 }
 
 pub struct Engine {
+    callback_epochs: [u64; MAX_SYNTHS],
+    callback_epoch: u64,
     sample_rate: f64,
     bpm: f64,
     whole_notes: f64,
@@ -2032,6 +2067,8 @@ impl Engine {
             .try_into()
             .map_err(|_| "Cannot initialize the fixed effect slots")?;
         Ok(Self {
+            callback_epochs: [0; MAX_SYNTHS],
+            callback_epoch: 0,
             sample_rate: f64::from(sample_rate),
             bpm: 120.0,
             whole_notes: 0.0,
@@ -2075,6 +2112,7 @@ impl Engine {
         quantized(self.whole_notes, self.quantize)
     }
     pub fn emergency_stop(&mut self) {
+        self.callback_epochs.fill(0);
         self.analysis.reset();
         self.inspections.reset();
         self.signal_routes.fill(None);
@@ -2218,6 +2256,7 @@ impl Engine {
                 tidal: crate::tidal::Cursor::default(),
                 pattern: *pattern,
                 note_index: 0,
+                phase: 0.0,
                 duration_index: 0,
                 started_seconds: self.seconds,
                 signal_state: SignalState::new(self.seconds),
@@ -2384,7 +2423,6 @@ impl Engine {
             )?;
             return Ok(());
         }
-        let index = parameter.index(effect);
         let mut automation = Automation::new_ref(control, self.whole_notes)?;
         if matches!(automation.source, AutomationSource::Fade { .. }) {
             automation.started_seconds = Some(self.seconds);
@@ -2399,9 +2437,27 @@ impl Engine {
                 0.0,
             )?;
         }
+        self.set_parameter_automation(id, effect, parameter, automation);
+        Ok(())
+    }
+    fn set_parameter_automation(
+        &mut self,
+        id: usize,
+        effect: bool,
+        parameter: Parameter,
+        automation: Automation,
+    ) {
+        let index = parameter.index(effect);
         if effect {
             self.effects[id].set_control(parameter, automation);
         } else {
+            if let AutomationSource::Value(value) = automation.source {
+                if index >= 16 {
+                    *self.synths[id].extra_parameter_value(index - 16) = value;
+                } else if (10..14).contains(&index) {
+                    self.synths[id].sampled[index - 10] = value;
+                }
+            }
             if matches!(
                 parameter,
                 Parameter::Cutoff
@@ -2420,7 +2476,6 @@ impl Engine {
             };
             *target = Some(automation);
         }
-        Ok(())
     }
 
     fn control_sequences(
@@ -2484,7 +2539,60 @@ impl Engine {
     }
 
     pub fn apply_ref(&mut self, command: &AudioCommand) -> Result<(), &'static str> {
+        self.patterns.callbacks.get_mut().context(
+            crate::signals::SignalTime {
+                position: self.whole_notes,
+                seconds: self.seconds,
+                quantize: self.quantize,
+            },
+            self.bpm,
+            self.callback_epochs,
+        );
         match *command {
+            AudioCommand::CallbackDefine {
+                id,
+                ref program,
+                recurring,
+                run,
+            } => {
+                self.patterns
+                    .callbacks
+                    .get_mut()
+                    .define(id, program, recurring)?;
+                if run {
+                    self.patterns
+                        .callbacks
+                        .get_mut()
+                        .execute(id, [0.0, 1.0, 0.0], &[]);
+                    self.drain_callbacks();
+                }
+            }
+            AudioCommand::CallbackSchedule { id, ref timings } => {
+                self.patterns.callbacks.get_mut().schedule(id, timings)?
+            }
+            AudioCommand::CallbackControl { id, action } => {
+                self.patterns.callbacks.get_mut().control(id, action)?
+            }
+            AudioCommand::PatternFilter { id, callback } => {
+                self.patterns.add_filter(id, callback)?
+            }
+            AudioCommand::Performance {
+                id,
+                degrees,
+                count,
+                kind,
+                velocity,
+                duration,
+            } => {
+                self.synths[id].pending = Some(PendingChord {
+                    degrees,
+                    count,
+                    kind,
+                    velocity,
+                    at: self.start_at(),
+                    gate: Some(duration * 240.0 / self.bpm),
+                });
+            }
             AudioCommand::PatternCreate { id, ref initial } => self.patterns.create(id, initial)?,
             AudioCommand::PatternOperation {
                 id,
@@ -2634,6 +2742,8 @@ impl Engine {
             AudioCommand::Transport(running) => self.running = running,
             AudioCommand::Volume(volume) => self.volume = volume,
             AudioCommand::Create { id, config } => {
+                self.callback_epoch = self.callback_epoch.wrapping_add(1).max(1);
+                self.callback_epochs[id] = self.callback_epoch;
                 if let Some(signal) = config.custom_signal {
                     self.signals.check_custom(signal)?;
                 }
@@ -2718,6 +2828,7 @@ impl Engine {
                 let mut degrees = [0.0; MAX_VOICES];
                 degrees[0] = f64::from(degree);
                 self.synths[id].pending = Some(PendingChord {
+                    gate: None,
                     degrees,
                     kind: PitchKind::Degree,
                     count: 1,
@@ -2727,6 +2838,7 @@ impl Engine {
             }
             AudioCommand::Chord { id, degrees, count } => {
                 self.synths[id].pending = Some(PendingChord {
+                    gate: None,
                     degrees: degrees.map(f64::from),
                     kind: PitchKind::Degree,
                     count,
@@ -2736,6 +2848,7 @@ impl Engine {
             }
             AudioCommand::Trigger { id, velocity } => {
                 self.synths[id].pending = Some(PendingChord {
+                    gate: None,
                     degrees: [0.0; MAX_VOICES],
                     kind: PitchKind::Degree,
                     count: 1,
@@ -2747,6 +2860,7 @@ impl Engine {
                 let mut degrees = [0.0; MAX_VOICES];
                 degrees[0] = value;
                 self.synths[id].pending = Some(PendingChord {
+                    gate: None,
                     degrees,
                     kind,
                     count: 1,
@@ -2822,6 +2936,7 @@ impl Engine {
                 }
             }
             AudioCommand::Dispose { id } => {
+                self.callback_epochs[id] = 0;
                 self.analysis.clear_source(id, false);
                 self.inspections.invalidate(id, false);
                 for route in &mut self.signal_routes {
@@ -2908,6 +3023,17 @@ impl Engine {
             self.capture_inspections();
             return [0.0; 2];
         }
+        self.patterns.callbacks.get_mut().begin(
+            crate::signals::SignalTime {
+                position: self.whole_notes,
+                seconds: self.seconds,
+                quantize: self.quantize,
+            },
+            self.bpm,
+            self.callback_epochs,
+        );
+        self.patterns.callbacks.get_mut().tick();
+        self.drain_callbacks();
         if self
             .patterns
             .tick(self.whole_notes, self.seconds, self.bpm, self.quantize)
@@ -3099,7 +3225,7 @@ impl Engine {
                     degrees: chord.degrees,
                     kind: chord.kind,
                     count: chord.count,
-                    gate: None,
+                    gate: chord.gate,
                     velocity: chord.velocity,
                 });
                 event_count += 1;
@@ -3176,7 +3302,7 @@ impl Engine {
                                 .length(notes.pattern.binding.values, notes.pattern.note_count);
                             let selected = notes.random.index(
                                 &notes.pattern.random,
-                                notes.note_index % count,
+                                notes.phase.floor().rem_euclid(count as f64) as usize,
                                 count,
                             );
                             let entry = self.patterns.entry(notes.pattern.binding.values, selected);
@@ -3262,6 +3388,45 @@ impl Engine {
                                     }
                                 } else {
                                     (degree, velocity)
+                                };
+                            let (degree, velocity) =
+                                if degree.is_some() || notes.pattern.binding.callback.is_some() {
+                                    let value = if velocity_target {
+                                        velocity
+                                    } else {
+                                        degree.unwrap_or(0.0)
+                                    };
+                                    let filtered =
+                                        if self.patterns.has_callbacks(notes.pattern.binding) {
+                                            self.patterns.filtered(
+                                                notes.pattern.binding,
+                                                value,
+                                                notes.phase,
+                                            )
+                                        } else {
+                                            Some((value, 1.0))
+                                        };
+                                    if let Some((value, increment)) = filtered {
+                                        notes.phase += increment;
+                                        if velocity_target {
+                                            (if value > 0.0 { Some(0.0) } else { None }, value)
+                                        } else {
+                                            (
+                                                Some(if matches!(kind, PitchKind::Degree) {
+                                                    (value + 0.5).floor()
+                                                } else {
+                                                    value
+                                                }),
+                                                velocity,
+                                            )
+                                        }
+                                    } else {
+                                        notes.phase += 1.0;
+                                        (None, velocity)
+                                    }
+                                } else {
+                                    notes.phase += 1.0;
+                                    (None, velocity)
                                 };
                             if let Some(degree) = degree {
                                 let degree =
@@ -3376,6 +3541,7 @@ impl Engine {
                 );
             }
         }
+        self.drain_callbacks();
         for (id, synth) in self.synths.iter_mut().enumerate() {
             let mut modulation = [0.0; 3];
             let mut frequency_modulated = false;
@@ -3541,6 +3707,65 @@ impl Engine {
     }
     pub fn take_signal_error(&mut self) -> bool {
         std::mem::take(&mut self.signal_error)
+    }
+    pub fn callback_snapshot(&self) -> crate::callbacks::Snapshot {
+        self.patterns.callbacks.borrow().snapshot()
+    }
+    pub fn take_callback_error(&mut self) -> u8 {
+        self.patterns.callbacks.get_mut().take_error()
+    }
+    fn drain_callbacks(&mut self) {
+        while let Some(event) = self.patterns.callbacks.get_mut().pop_event() {
+            self.apply_callback_event(event);
+        }
+        self.patterns.callbacks.get_mut().finish_events();
+    }
+    #[inline(never)]
+    fn apply_callback_event(&mut self, event: crate::callbacks::Event) {
+        use crate::callbacks::Action;
+        let [value, velocity, duration] = event.values;
+        let parameter = match event.action {
+            Action::Rate => Some(Parameter::Rate),
+            Action::Start => Some(Parameter::Start),
+            Action::Pan => Some(Parameter::Pan),
+            Action::Gain => Some(Parameter::Gain),
+            Action::Pick => Some(Parameter::Pick),
+            _ => None,
+        };
+        if let Some(parameter) = parameter {
+            self.set_parameter_automation(event.id, false, parameter, Automation::constant(value));
+        } else {
+            let kind = match event.action {
+                Action::Frequency => PitchKind::Frequency,
+                Action::Continuous => PitchKind::Continuous,
+                _ => PitchKind::Degree,
+            };
+            let pitch = Pitch {
+                root: self.root,
+                scale: self.scale,
+                tuning: self.tuning,
+                offset: self.offset,
+                octave: self.harmony_octave,
+            };
+            self.fire_note(
+                event.id,
+                if matches!(event.action, Action::Trigger) {
+                    0.0
+                } else if matches!(kind, PitchKind::Degree) {
+                    (value + 0.5).floor()
+                } else {
+                    value
+                },
+                kind,
+                (event.count == 3).then_some(duration * 240.0 / self.bpm),
+                pitch,
+                if matches!(event.action, Action::Trigger) {
+                    value
+                } else {
+                    velocity
+                },
+            );
+        }
     }
     fn fire_note(
         &mut self,
