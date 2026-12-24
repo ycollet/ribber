@@ -30,6 +30,10 @@ struct Shared {
     signal_values: [AtomicU64; crate::signals::MAX_SIGNALS],
     signal_versions: [AtomicU64; crate::signals::MAX_SIGNALS],
     signal_epoch: AtomicU64,
+    analysis_values: [AtomicU64; crate::analysis::SOURCES],
+    analysis_versions: [AtomicU64; crate::analysis::SOURCES],
+    analysis_bands: [AtomicU64; crate::analysis::MAX_BANDS],
+    fft_version: AtomicU64,
 }
 
 impl Default for Shared {
@@ -49,6 +53,10 @@ impl Default for Shared {
             signal_values: std::array::from_fn(|_| AtomicU64::new(0)),
             signal_versions: std::array::from_fn(|_| AtomicU64::new(0)),
             signal_epoch: AtomicU64::new(0),
+            analysis_values: std::array::from_fn(|_| AtomicU64::new(0)),
+            analysis_versions: std::array::from_fn(|_| AtomicU64::new(0)),
+            analysis_bands: std::array::from_fn(|_| AtomicU64::new(0)),
+            fft_version: AtomicU64::new(0),
         }
     }
 }
@@ -66,6 +74,17 @@ impl Shared {
         self.signal_epoch.fetch_add(1, Ordering::Release);
     }
     fn signal_snapshot(&self) -> Option<crate::signals::SignalSnapshot> {
+        self.read_snapshot(|| {
+            let versions =
+                std::array::from_fn(|id| self.signal_versions[id].load(Ordering::Acquire));
+            let values = std::array::from_fn(|id| {
+                (versions[id] != 0)
+                    .then(|| f64::from_bits(self.signal_values[id].load(Ordering::Acquire)))
+            });
+            crate::signals::SignalSnapshot { values, versions }
+        })
+    }
+    fn read_snapshot<T>(&self, read: impl FnOnce() -> T) -> Option<T> {
         let generation = self.generation.load(Ordering::Acquire);
         if self.clock_generation.load(Ordering::Acquire) != generation {
             return None;
@@ -74,14 +93,35 @@ impl Shared {
         if !epoch.is_multiple_of(2) {
             return None;
         }
-        let versions = std::array::from_fn(|id| self.signal_versions[id].load(Ordering::Acquire));
-        let values = std::array::from_fn(|id| {
-            (versions[id] != 0)
-                .then(|| f64::from_bits(self.signal_values[id].load(Ordering::Acquire)))
-        });
+        let snapshot = read();
         (epoch == self.signal_epoch.load(Ordering::Acquire)
             && generation == self.generation.load(Ordering::Acquire))
-        .then_some(crate::signals::SignalSnapshot { values, versions })
+        .then_some(snapshot)
+    }
+    fn publish_analysis(&self, snapshot: crate::analysis::Snapshot) {
+        self.signal_epoch.fetch_add(1, Ordering::AcqRel);
+        for id in 0..crate::analysis::SOURCES {
+            self.analysis_values[id].store(snapshot.values[id].to_bits(), Ordering::Relaxed);
+            self.analysis_versions[id].store(snapshot.versions[id], Ordering::Relaxed);
+        }
+        for id in 0..crate::analysis::MAX_BANDS {
+            self.analysis_bands[id].store(snapshot.bands[id].to_bits(), Ordering::Relaxed);
+        }
+        self.fft_version
+            .store(snapshot.fft_version, Ordering::Relaxed);
+        self.signal_epoch.fetch_add(1, Ordering::Release);
+    }
+    fn analysis_snapshot(&self) -> Option<crate::analysis::Snapshot> {
+        self.read_snapshot(|| crate::analysis::Snapshot {
+            values: std::array::from_fn(|id| {
+                f64::from_bits(self.analysis_values[id].load(Ordering::Acquire))
+            }),
+            versions: std::array::from_fn(|id| self.analysis_versions[id].load(Ordering::Acquire)),
+            bands: std::array::from_fn(|id| {
+                f64::from_bits(self.analysis_bands[id].load(Ordering::Acquire))
+            }),
+            fft_version: self.fft_version.load(Ordering::Acquire),
+        })
     }
     fn clock(&self) -> ClockSnapshot {
         let mut clock = ClockSnapshot {
@@ -96,6 +136,7 @@ impl Shared {
             clock.seconds = f64::from_bits(self.seconds.load(Ordering::Acquire));
             clock.position = f64::from_bits(self.position.load(Ordering::Acquire));
             clock.bpm = f64::from_bits(self.bpm.load(Ordering::Acquire));
+            clock.analysis = self.analysis_snapshot();
         }
         clock
     }
@@ -409,6 +450,7 @@ where
                     .seconds
                     .store(engine.seconds().to_bits(), Ordering::Release);
                 shared.bpm.store(engine.bpm().to_bits(), Ordering::Release);
+                shared.publish_analysis(engine.analysis_snapshot());
                 shared.clock_generation.store(generation, Ordering::Release);
             },
             on_error,
@@ -1008,6 +1050,33 @@ mod tests {
         shared.signal_epoch.fetch_add(1, Ordering::Release);
         shared.generation.store(1, Ordering::Release);
         assert!(shared.signal_snapshot().is_none());
+    }
+
+    #[test]
+    fn t22_analysis_publication_rejects_partial_and_stale_generations() {
+        let shared = Shared::default();
+        let mut snapshot = crate::analysis::Snapshot {
+            fft_version: 3,
+            ..Default::default()
+        };
+        snapshot.values[0] = 0.5;
+        snapshot.versions[0] = 2;
+        snapshot.bands[1] = 0.25;
+        shared.publish_analysis(snapshot);
+        assert_eq!(shared.analysis_snapshot(), Some(snapshot));
+        assert_eq!(shared.clock().analysis, Some(snapshot));
+        shared.signal_epoch.fetch_add(1, Ordering::AcqRel);
+        assert!(shared.analysis_snapshot().is_none());
+        shared.signal_epoch.fetch_add(1, Ordering::Release);
+        shared.generation.store(1, Ordering::Release);
+        assert!(shared.analysis_snapshot().is_none());
+        assert!(shared.clock().analysis.is_none());
+        shared.publish_analysis(crate::analysis::Snapshot::default());
+        shared.clock_generation.store(1, Ordering::Release);
+        assert_eq!(
+            shared.analysis_snapshot(),
+            Some(crate::analysis::Snapshot::default())
+        );
     }
 
     #[test]

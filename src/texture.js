@@ -39,8 +39,7 @@ function __ribberStopShapeSequences(shape) {
     geometry.__children.forEach(visit);
   };
   visit(shape);
-  for(const id of ids)if(__ribberSequences.some(entry=>entry.target.kind==="graphic"&&entry.target.id===id))
-    __ribberStopSequences({kind:"shape",id});
+  for(const id of ids)__ribberStopSequences({kind:"shape",id});
 }
 function __ribberInstallTextures(shape) {
   const current=()=>{

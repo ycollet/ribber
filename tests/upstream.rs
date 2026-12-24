@@ -128,6 +128,23 @@ struct Case {
 #[derive(Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 enum Oracle {
+    AudioMapping {
+        property: ribber::geometry::GraphicParameter,
+        multiplier: f64,
+        offset: f64,
+        #[serde(default)]
+        effect: bool,
+    },
+    Fft {
+        window: usize,
+        edges: Vec<f64>,
+    },
+    AudioOutput {
+        source: String,
+        window: usize,
+        multiplier: f64,
+        offset: f64,
+    },
     Textures {
         kinds: Vec<u32>,
         property: Option<ribber::texture::Parameter>,
@@ -408,6 +425,142 @@ fn world(program: Program) -> World {
 
 fn assert_oracle(case: &Case, oracle: &Oracle, mut runtime: Runtime, program: Program) {
     match oracle {
+        Oracle::AudioMapping {
+            property,
+            multiplier,
+            offset,
+            effect,
+        } => {
+            let (id, mapping) = program
+                .graphics
+                .iter()
+                .filter_map(|command| {
+                    if let ribber::geometry::GraphicsCommand::AudioMap {
+                        id,
+                        parameter,
+                        mapping,
+                    } = command
+                        && parameter == property
+                    {
+                        Some((*id, *mapping))
+                    } else {
+                        None
+                    }
+                })
+                .next_back()
+                .expect("Selection must install a native audio mapping");
+            assert_eq!(mapping.multiplier, *multiplier);
+            assert_eq!(mapping.offset, *offset);
+            assert_eq!(mapping.source.effect, *effect);
+            let mut engine = Engine::new(48_000).unwrap();
+            for command in &program.audio {
+                engine.apply_ref(command).unwrap();
+            }
+            let mut world = world(program);
+            let mut peak = 0.0_f64;
+            let mut audible = false;
+            for index in 0..4096 {
+                audible |= engine.next_frame().iter().any(|value| value.abs() > 0.001);
+                if index % 64 != 63 {
+                    continue;
+                }
+                let snapshot = engine.analysis_snapshot();
+                peak = peak.max(snapshot.value(mapping.source));
+                world.set_analysis_snapshot(Some(snapshot));
+                world
+                    .tick_with_tempo(engine.position(), engine.seconds(), engine.bpm())
+                    .unwrap();
+                let expected = mapping.value(Some(snapshot), property.bounds());
+                let actual = world.scene.control_value(id, *property).unwrap();
+                assert!(
+                    (actual - expected).abs() < 1e-5,
+                    "{}: {actual} != {expected}",
+                    case.id
+                );
+            }
+            assert!(audible && peak > 0.001, "{}", case.id);
+        }
+        Oracle::Fft { window, edges } => {
+            let config = program
+                .audio
+                .iter()
+                .filter_map(|command| {
+                    if let ribber::engine::AudioCommand::Fft(config) = command {
+                        Some(*config)
+                    } else {
+                        None
+                    }
+                })
+                .next_back()
+                .unwrap();
+            assert_eq!(config.window, *window);
+            assert_eq!(&config.edges[..config.count], edges);
+            let mut engine = Engine::new(48_000).unwrap();
+            for command in program.audio {
+                engine.apply(command).unwrap();
+            }
+            for command in runtime.evaluate("Sine();").unwrap().audio {
+                engine.apply(command).unwrap();
+            }
+            for _ in 0..window * 2 {
+                engine.next_frame();
+            }
+            let snapshot = engine.analysis_snapshot();
+            assert_eq!(snapshot.fft_version, config.version);
+            assert!(
+                snapshot.bands[..edges.len()]
+                    .iter()
+                    .any(|value| *value > 0.001)
+            );
+            assert!(
+                snapshot
+                    .bands
+                    .iter()
+                    .all(|value| value.is_finite() && (0.0..=1.0).contains(value))
+            );
+        }
+        Oracle::AudioOutput {
+            source,
+            window,
+            multiplier,
+            offset,
+        } => {
+            let analysis = program
+                .audio
+                .iter()
+                .find_map(|command| {
+                    if let ribber::engine::AudioCommand::Analyze {
+                        source,
+                        window: actual,
+                    } = command
+                    {
+                        assert_eq!(actual, window);
+                        Some(*source)
+                    } else {
+                        None
+                    }
+                })
+                .unwrap();
+            let mut engine = Engine::new(48_000).unwrap();
+            for command in program.audio {
+                engine.apply(command).unwrap();
+            }
+            for _ in 0..window * 2 {
+                engine.next_frame();
+            }
+            let snapshot = engine.analysis_snapshot();
+            assert!(snapshot.value(analysis) > 0.001);
+            runtime.set_analysis_snapshot(Some(snapshot)).unwrap();
+            let probe = runtime
+                .evaluate(&format!(
+                    "console.log([{source}.__out,{source}.out({multiplier},{offset},{window})]);"
+                ))
+                .unwrap();
+            assert!(probe.audio.is_empty());
+            let values: Vec<f64> = serde_json::from_str(&probe.logs[0].1).unwrap();
+            assert_eq!(values[0], snapshot.value(analysis));
+            assert_eq!(values[1], (values[0] * multiplier).abs() + offset);
+        }
         Oracle::Textures {
             kinds,
             property,

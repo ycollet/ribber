@@ -97,6 +97,21 @@ pub enum Root {
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(tag = "op", rename_all = "lowercase", deny_unknown_fields)]
 pub enum ScriptCommand {
+    Analyze {
+        source: crate::analysis::Source,
+        window: usize,
+    },
+    Fft {
+        config: crate::analysis::FftConfig,
+    },
+    FftStop,
+    AudioMap {
+        id: u32,
+        parameter: GraphicParameter,
+        source: crate::analysis::Source,
+        multiplier: f64,
+        offset: f64,
+    },
     TextureCreate {
         id: u32,
         texture: crate::texture::Texture,
@@ -733,6 +748,42 @@ impl Program {
         let mut last_camera = None;
         for command in commands {
             let audio = match command {
+                ScriptCommand::Analyze { source, window } => {
+                    source.validate().map_err(str::to_owned)?;
+                    crate::analysis::validate_window(window).map_err(str::to_owned)?;
+                    Some(AudioCommand::Analyze { source, window })
+                }
+                ScriptCommand::Fft { config } => {
+                    config.validate(384_000).map_err(str::to_owned)?;
+                    Some(AudioCommand::Fft(config))
+                }
+                ScriptCommand::FftStop => Some(AudioCommand::FftStop),
+                ScriptCommand::AudioMap {
+                    id,
+                    parameter,
+                    source,
+                    multiplier,
+                    offset,
+                } => {
+                    let mapping = crate::analysis::Mapping {
+                        source,
+                        multiplier,
+                        offset,
+                    };
+                    mapping.validate().map_err(str::to_owned)?;
+                    SequenceTarget::Graphic {
+                        id,
+                        property: parameter,
+                    }
+                    .validate()
+                    .map_err(str::to_owned)?;
+                    program.graphics.push(GraphicsCommand::AudioMap {
+                        id,
+                        parameter,
+                        mapping,
+                    });
+                    None
+                }
                 ScriptCommand::PatternCreate {
                     id: slot,
                     initial,
@@ -1761,6 +1812,8 @@ impl Runtime {
             .eval(Source::from_bytes(concat!(
                 include_str!("bootstrap.js"),
                 "\n",
+                include_str!("analysis.js"),
+                "\n",
                 include_str!("drums.js"),
                 "\n",
                 include_str!("sampler.js"),
@@ -1855,6 +1908,19 @@ impl Runtime {
             .eval(Source::from_bytes(&source))
             .map_err(|error| format!("JavaScript onframe: {error}"))?;
         self.collect()
+    }
+    pub fn set_analysis_snapshot(
+        &mut self,
+        snapshot: Option<crate::analysis::Snapshot>,
+    ) -> Result<(), String> {
+        let snapshot = serde_json::to_string(&snapshot.unwrap_or_default())
+            .map_err(|error| format!("Cannot serialize audio analysis: {error}"))?;
+        self.context
+            .eval(Source::from_bytes(&format!(
+                "__ribberAnalysisSnapshot={snapshot};"
+            )))
+            .map_err(|error| format!("Cannot synchronize audio analysis: {error}"))?;
+        Ok(())
     }
     pub fn sync_clock(
         &mut self,

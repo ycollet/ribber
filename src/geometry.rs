@@ -338,7 +338,7 @@ impl Scene {
                     .is_some_and(|texture| texture.strength > 0.0)
         })
     }
-    fn control_value(&self, id: u32, parameter: GraphicParameter) -> Option<f64> {
+    pub fn control_value(&self, id: u32, parameter: GraphicParameter) -> Option<f64> {
         if parameter.scene_parameter() {
             if id != crate::lighting::CONTROL_ID {
                 return None;
@@ -810,6 +810,11 @@ impl GraphicParameter {
 
 #[derive(Clone, Debug)]
 pub enum GraphicsCommand {
+    AudioMap {
+        id: u32,
+        parameter: GraphicParameter,
+        mapping: crate::analysis::Mapping,
+    },
     TextureCreate {
         id: u32,
         texture: crate::texture::Texture,
@@ -879,13 +884,21 @@ pub struct World {
     patterns: crate::live_patterns::Bank,
     signal_snapshot: Option<crate::signals::SignalSnapshot>,
     signal_routes: Vec<(usize, u32, GraphicParameter, f64)>,
+    analysis_snapshot: Option<crate::analysis::Snapshot>,
+    audio_maps: Vec<(u32, GraphicParameter, crate::analysis::Mapping, bool)>,
 }
 
 impl World {
     fn controlled_values(&self) -> Vec<(u32, GraphicParameter, f64)> {
         self.controls
             .iter()
-            .filter_map(|(id, parameter, _)| {
+            .map(|(id, parameter, _)| (id, parameter))
+            .chain(
+                self.audio_maps
+                    .iter()
+                    .map(|(id, parameter, _, _)| (id, parameter)),
+            )
+            .filter_map(|(id, parameter)| {
                 self.scene
                     .control_value(*id, *parameter)
                     .map(|value| (*id, *parameter, value))
@@ -930,6 +943,9 @@ impl World {
             GraphicsCommand::Stop => {
                 for (_, _, clock, _) in &mut self.sequences {
                     clock.running = false;
+                }
+                for (_, _, _, running) in &mut self.audio_maps {
+                    *running = false;
                 }
             }
             GraphicsCommand::PatternCreate { id, initial } => {
@@ -1080,6 +1096,7 @@ impl World {
                 self.restore_controls(&values)?;
             }
             GraphicsCommand::Clear => {
+                self.audio_maps.clear();
                 *self.scene.settings = Default::default();
                 self.scene.animation_time = 0.0;
                 self.scene.camera.fog = 0.025;
@@ -1125,6 +1142,8 @@ impl World {
                 if let Control::Value(value) = *control {
                     self.scene.apply_control(id, parameter, value)?;
                 }
+                self.audio_maps
+                    .retain(|entry| entry.0 != id || entry.1 != parameter);
                 match &*control {
                     Control::Signal(signal) => self
                         .signals
@@ -1184,6 +1203,46 @@ impl World {
                     return Err("At most 64 graphics property controls are supported".into());
                 }
             }
+            GraphicsCommand::AudioMap {
+                id,
+                parameter,
+                mapping,
+            } => {
+                mapping.validate().map_err(str::to_owned)?;
+                SequenceTarget::Graphic {
+                    id,
+                    property: parameter,
+                }
+                .validate()
+                .map_err(str::to_owned)?;
+                if (parameter.texture_parameter().is_some() || parameter.scene_parameter())
+                    && self.scene.control_value(id, parameter).is_none()
+                {
+                    return Err("Audio mapping target was cleared or does not exist".into());
+                }
+                let replacing = self
+                    .audio_maps
+                    .iter()
+                    .any(|entry| entry.0 == id && entry.1 == parameter);
+                if !replacing && self.audio_maps.len() == 64 {
+                    return Err("At most 64 audio-to-graphics mappings are supported".into());
+                }
+                self.scene.apply_control(
+                    id,
+                    parameter,
+                    mapping.value(self.analysis_snapshot, parameter.bounds()),
+                )?;
+                self.controls
+                    .retain(|entry| entry.0 != id || entry.1 != parameter);
+                self.sequences
+                    .retain(|entry| entry.0 != id || entry.1 != parameter);
+                self.signal_routes
+                    .retain(|entry| entry.1 != id || entry.2 != parameter);
+                self.audio_maps
+                    .retain(|entry| entry.0 != id || entry.1 != parameter);
+                self.audio_maps.push((id, parameter, mapping, true));
+                self.scene.sync_preview();
+            }
             GraphicsCommand::SequenceControl {
                 target,
                 number,
@@ -1235,6 +1294,24 @@ impl World {
                     delay,
                 }
                 .validate()?;
+                if number.is_none() {
+                    for (id, parameter, _, running) in &mut self.audio_maps {
+                        if target.matches(SequenceTarget::Graphic {
+                            id: *id,
+                            property: *parameter,
+                        }) {
+                            *running = matches!(action, SequenceAction::Start);
+                        }
+                    }
+                    if matches!(action, SequenceAction::Clear) {
+                        self.audio_maps.retain(|(id, parameter, _, _)| {
+                            !target.matches(SequenceTarget::Graphic {
+                                id: *id,
+                                property: *parameter,
+                            })
+                        });
+                    }
+                }
                 for (id, parameter, clock, _) in &mut self.sequences {
                     if target.matches(SequenceTarget::Graphic {
                         id: *id,
@@ -1319,6 +1396,15 @@ impl World {
             self.scene
                 .apply_control(*id, *parameter, control.value(position, seconds))?;
         }
+        for (id, parameter, mapping, running) in &self.audio_maps {
+            if *running {
+                self.scene.apply_control(
+                    *id,
+                    *parameter,
+                    mapping.value(self.analysis_snapshot, parameter.bounds()),
+                )?;
+            }
+        }
         for (index, (_, id, parameter, _)) in self.signal_routes.iter().enumerate() {
             if self.signal_routes[..index]
                 .iter()
@@ -1344,6 +1430,9 @@ impl World {
     }
     pub fn set_signal_snapshot(&mut self, snapshot: Option<crate::signals::SignalSnapshot>) {
         self.signal_snapshot = snapshot;
+    }
+    pub fn set_analysis_snapshot(&mut self, snapshot: Option<crate::analysis::Snapshot>) {
+        self.analysis_snapshot = snapshot;
     }
     pub fn set_sample_rate(&mut self, rate: u32) {
         self.signals.set_sample_rate(rate);

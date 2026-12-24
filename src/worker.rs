@@ -19,6 +19,8 @@ pub struct ClockSnapshot {
     pub volume: f64,
     pub running: bool,
     pub sample_rate: u32,
+    #[serde(default)]
+    pub analysis: Option<crate::analysis::Snapshot>,
 }
 
 impl Default for ClockSnapshot {
@@ -30,6 +32,7 @@ impl Default for ClockSnapshot {
             volume: 0.8,
             running: true,
             sample_rate: 48_000,
+            analysis: None,
         }
     }
 }
@@ -366,6 +369,7 @@ fn serve_requests(reader: impl BufRead, writer: &mut impl Write) -> Result<(), S
             Action::Evaluate { source, clock } => {
                 if let Some(clock) = clock {
                     runtime.set_sample_rate(clock.sample_rate)?;
+                    runtime.set_analysis_snapshot(clock.analysis)?;
                     runtime.sync_clock(
                         clock.seconds,
                         clock.position,
@@ -378,6 +382,7 @@ fn serve_requests(reader: impl BufRead, writer: &mut impl Write) -> Result<(), S
             }
             Action::Frame { clock } => {
                 runtime.set_sample_rate(clock.sample_rate)?;
+                runtime.set_analysis_snapshot(clock.analysis)?;
                 runtime.frame(
                     clock.seconds,
                     clock.position,

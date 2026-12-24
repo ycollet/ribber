@@ -227,6 +227,7 @@ impl App {
         let clock = self.clock();
         let mut staged = self.world.clone();
         staged.set_sample_rate(clock.sample_rate);
+        staged.set_analysis_snapshot(clock.analysis);
         staged.set_signal_snapshot(self.audio.as_ref().and_then(AudioOutput::signal_snapshot));
         let result = (|| {
             for command in program.graphics {
@@ -500,6 +501,7 @@ impl eframe::App for App {
         }
         let clock = self.clock();
         self.volume = clock.volume;
+        self.world.set_analysis_snapshot(clock.analysis);
         self.world
             .set_signal_snapshot(self.audio.as_ref().and_then(AudioOutput::signal_snapshot));
         if let Err(error) = self

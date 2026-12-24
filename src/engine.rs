@@ -654,6 +654,12 @@ pub struct SampleData {
 // Patterns remain inline; boxing them would deallocate on the audio thread.
 #[allow(clippy::large_enum_variant)]
 pub enum AudioCommand {
+    Analyze {
+        source: crate::analysis::Source,
+        window: usize,
+    },
+    Fft(crate::analysis::FftConfig),
+    FftStop,
     VoiceParam {
         id: usize,
         voice: usize,
@@ -1939,6 +1945,7 @@ pub struct Engine {
     patterns: crate::live_patterns::Bank,
     voice_controls: crate::voices::Bank,
     signal_error: bool,
+    analysis: crate::analysis::Bank,
     signal_routes: Box<[Option<(usize, SequenceTarget, f64)>]>,
 }
 
@@ -2003,6 +2010,7 @@ impl Engine {
             patterns: crate::live_patterns::Bank::new(),
             voice_controls: crate::voices::Bank::new(),
             signal_error: false,
+            analysis: crate::analysis::Bank::default(),
             signal_routes: vec![None; crate::signals::MAX_SIGNALS].into_boxed_slice(),
         })
     }
@@ -2019,6 +2027,7 @@ impl Engine {
         quantized(self.whole_notes, self.quantize)
     }
     pub fn emergency_stop(&mut self) {
+        self.analysis.reset();
         self.signal_routes.fill(None);
         self.signals.reset();
         self.patterns.reset();
@@ -2522,6 +2531,11 @@ impl Engine {
                 )?;
             }
             AudioCommand::Clear => self.emergency_stop(),
+            AudioCommand::Analyze { source, window } => self.analysis.configure(source, window)?,
+            AudioCommand::Fft(config) => self
+                .analysis
+                .configure_fft(config, self.sample_rate as u32)?,
+            AudioCommand::FftStop => self.analysis.stop_fft(),
             AudioCommand::Tempo(bpm) => self.bpm = bpm,
             AudioCommand::Root(root) => self.root = root,
             AudioCommand::Scale(scale) => {
@@ -2536,6 +2550,7 @@ impl Engine {
             AudioCommand::Transport(running) => self.running = running,
             AudioCommand::Volume(volume) => self.volume = volume,
             AudioCommand::Create { id, config } => {
+                self.analysis.clear_source(id, false);
                 self.clear_sequences(SequenceTarget::Synth { id })?;
                 self.voice_controls.clear_synth(id);
                 self.extra_controls[id].fill(None);
@@ -2719,6 +2734,7 @@ impl Engine {
                 }
             }
             AudioCommand::Dispose { id } => {
+                self.analysis.clear_source(id, false);
                 for route in &mut self.signal_routes {
                     if route.is_some_and(|route| matches!(route.1,SequenceTarget::Param { id: target, effect: false, .. } if target == id)) { *route = None; }
                 }
@@ -2742,12 +2758,14 @@ impl Engine {
                 self.apply_parameter(id, effect, parameter, control)?;
             }
             AudioCommand::Effect { id, config } => {
+                self.analysis.clear_source(id, true);
                 self.clear_sequences(SequenceTarget::Effect { id })?;
                 self.effects[id].reset();
                 self.effects[id].active = true;
                 self.effects[id].config = config;
             }
             AudioCommand::EffectStop { id } => {
+                self.analysis.clear_source(id, true);
                 for route in &mut self.signal_routes {
                     if route.is_some_and(|route| matches!(route.1,SequenceTarget::Param { id: target, effect: true, .. } if target == id)) { *route = None; }
                 }
@@ -3290,6 +3308,7 @@ impl Engine {
                 (modulation, frequency_modulated),
                 self.voice_controls.rows(id),
             );
+            self.analysis.tap(id, false, signal);
             synth.routes.send(signal, &mut sends, &mut mix);
         }
         for id in self.effect_order {
@@ -3317,11 +3336,14 @@ impl Engine {
                 self.bpm,
                 modulation,
             );
+            self.analysis.tap(id, true, signal);
             self.effects[id].routes.send(signal, &mut sends, &mut mix);
         }
         self.whole_notes += self.bpm / (240.0 * self.sample_rate);
         self.seconds += 1.0 / self.sample_rate;
-        mix.map(|sample| (sample * self.volume).tanh() as f32)
+        let frame = mix.map(|sample| (sample * self.volume).tanh() as f32);
+        self.analysis.master(frame, self.sample_rate);
+        frame
     }
     pub fn next_sample(&mut self) -> f32 {
         let [left, right] = self.next_frame();
@@ -3329,6 +3351,9 @@ impl Engine {
     }
     pub fn signal_snapshot(&self) -> crate::signals::SignalSnapshot {
         self.signals.snapshot()
+    }
+    pub fn analysis_snapshot(&self) -> crate::analysis::Snapshot {
+        self.analysis.snapshot()
     }
     pub fn take_signal_error(&mut self) -> bool {
         std::mem::take(&mut self.signal_error)

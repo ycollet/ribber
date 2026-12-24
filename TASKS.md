@@ -609,16 +609,25 @@ The complete introduction validates; the Tidal tutorial explicitly rejects cutof
 
 FFT means fast Fourier transform, a method for measuring frequency content.
 
-- [ ] Add per-instrument/effect `.out(multiplier, offset, windowSize)` and required `__out` behavior.
-- [ ] Add `FFT.start`, configurable windows, bands, and low/mid/high analysis.
-- [ ] Allow supported graphics properties to receive audio sources directly.
-- [ ] Add `.map(source, multiplier, offset)` and mutable mapping controls.
-- [ ] Define analysis latency, smoothing, bounds, and effect-bus sampling.
+- [x] Add per-instrument/effect `.out(multiplier, offset, windowSize)` and required `__out` behavior.
+- [x] Add `FFT.start`, configurable windows, bands, and low/mid/high analysis.
+- [x] Allow supported graphics properties to receive audio sources directly.
+- [x] Add `.map(source, multiplier, offset)` and mutable mapping controls.
+- [x] Define analysis latency, smoothing, bounds, and effect-bus sampling.
 
 **Example:** `sphere.radius.map(kick, 4, 1)`.
 **Acceptance:** analyzed native audio drives geometry predictably without blocking either engine.
 **Evidence:** [mapping.js], [fractal_fun.js], [hydra.js], [p5.js], [texture.js].
 **Dependencies:** T06, T17-T20.
+
+**Verification:** native source/effect taps, FFT traces, worker snapshots, clipping, replacement, stopping, and slot reuse.
+All 24 source taps and eight FFT bands fit the existing 128 KiB audio-thread stack.
+Allocation tracking confirms rendering and reset allocate and reclaim no analysis storage.
+FFT processing uses at most 128 work steps per audio sample.
+The complete unchanged mapping tutorial validates.
+Thirteen unchanged selections verify native mappings, textures, FFT windows/bands, and numeric outputs.
+Hydra, p5, and remote Freesound integrations remain separate tasks.
+See [analysis timing and sampling](DOCUMENTATION.md#analysis-timing-and-sampling) for bounds, smoothing, latency, and tap positions.
 
 ### T23: Improve the native console and object inspection
 

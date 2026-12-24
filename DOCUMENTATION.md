@@ -1137,6 +1137,138 @@ Pinned tuning references:
 - [bach2.js](https://github.com/gibber-cc/gibber/blob/f4ec1cce11134ca793eb82b2d73d600b5834f4b2/playground/resources/tune.json/bach2.js), blob `120f7f07559de97349bc531940fa66b41fee89a4`.
 - [slendro.js](https://github.com/gibber-cc/gibber/blob/f4ec1cce11134ca793eb82b2d73d600b5834f4b2/playground/resources/tune.json/slendro.js), blob `9a19dfee7940da81c58eceb950c892e4191ce9a1`.
 
+## Audio analysis and audiovisual mapping
+
+Rust measures native instrument and effect output without running JavaScript in the audio callback.
+Root mean square (RMS) measures average signal energy over a sample window.
+Source meters report RMS values from zero through one.
+Ribber's RMS smoothing differs from Gibber's amplitude follower.
+
+Assign an audio source directly, then change its mapping controls:
+
+```javascript
+kick = Kick().trigger.seq(1, 1/4)
+sphere = Sphere().render()
+sphere.radius = kick
+sphere.radius.multiplier = 4
+sphere.radius.offset = 1
+```
+
+Alternatively, `sphere.radius.map(kick, 4, 1)` sets all three values together.
+Native mappings require no `onframe` callback.
+They support geometry, texture, camera, fog, blur, and inversion properties.
+For example, `sphere.texture.time.map(kick, 20, 0)` maps an attached texture.
+Each property clips mapped values to its existing bounds.
+For example, a mapped sphere radius cannot exceed four.
+Mapping coefficients must be finite numbers from -10000 through 10000.
+
+`.out(multiplier, offset, windowSize)` returns a number from the latest published analysis.
+Its default multiplier is one.
+Its default offset is zero.
+The initial source window contains 1024 samples.
+Omitting the window keeps that source's current setting.
+The numeric result uses `abs(RMS * multiplier) + offset`.
+
+```javascript
+onframe = () => {
+  sphere.radius = kick.out(2, 1, 512)
+}
+```
+
+`kick.__out` exposes the unscaled meter and activates analysis when first read.
+For example, `console.log(kick.__out)` reads the latest available measurement.
+`.follow(multiplier, offset, windowSize)` returns a reusable callback.
+For example, `meter = kick.follow(2, 1); console.log(meter())` reads scaled output.
+`.out(2, 1, 512, true)` also returns a callback.
+Callbacks preserve signed multipliers.
+For example, `kick.follow(-1, 1)()` reverses the meter's direction.
+
+FFT means fast Fourier transform, a method for measuring frequency content.
+`FFT.start()` measures the final stereo mix.
+The default window contains 512 samples.
+The default bands cover frequencies below 150 Hz, 150–1400 Hz, and remaining frequencies.
+
+```javascript
+FFT.start()
+FFT.windowSize *= 2
+onframe = () => {
+  sphere.radius = 1 + FFT.low * 2
+}
+```
+
+`FFT.low`, `FFT.mid`, and `FFT.high` return normalized RMS band energy.
+A Hann window softens sample-block edges before frequency analysis.
+The zero-frequency bin does not contribute to the bands.
+Custom upper boundaries expose `FFT[0]` through `FFT[7]`.
+The named getters alias the first three custom bands.
+
+```javascript
+FFT.start([100, 500, 2000, 22050])
+onframe = () => {
+  sphere.radius = 1 + FFT[1] * 2
+}
+```
+
+Band boundaries must increase and cannot exceed half the current sample rate.
+For example, 24000 Hz is the maximum boundary at 48000 samples per second.
+`FFT.stop()` clears the bands.
+For example, call `FFT.stop()` before switching to instrument-only mappings.
+
+### Analysis timing and sampling
+
+All windows must be powers of two from 64 through 8192 samples.
+For example, `kick.out(1, 0, 64)` sharpens transient responses.
+Changing a source window resets its history for every mapping using that source.
+FFT window or band changes also reset pending analysis.
+For example, `FFT.windowSize = 128` starts a fresh, shorter measurement.
+
+Source histories start with silence.
+Their energy changes immediately as samples arrive.
+Old energy disappears after one window.
+For example, 1024 samples span 21.33 milliseconds at 48000 Hz.
+FFT needs a complete window and at most another quarter-window of processing.
+For example, 512 samples require at most 13.34 milliseconds at 48000 Hz.
+Publication adds an audio-buffer interval and a graphics-frame interval.
+Worker callbacks read the latest available snapshot.
+For example, a cached `.out()` number stays unchanged; a `.follow()` callback reads each new snapshot.
+
+Each audio sample performs at most 128 FFT processing steps.
+Double buffers protect captured audio during processing.
+Audio rendering allocates no analysis storage and reclaims none.
+Tests exercise all 24 source taps and eight FFT bands on a 128 KiB audio-thread stack.
+
+Instrument taps measure output after voice processing, gain, and pan.
+They run before routing gains and attached effect chains.
+Effect taps measure summed inputs after that effect's processing, gain, and pan.
+They also run before outgoing routing gains.
+For example, `kick.connect(verb, .5); sphere.radius.map(verb, 4, 1)` measures the effect's processed output.
+FFT measures master output after gain and limiting, before optional direct-current filtering.
+Direct-current filtering removes a signal's constant offset.
+For example, `Out.gain = 0` leaves source meters active while subsequent FFT windows become silent.
+
+### Mapping lifecycle
+
+Sequence stopping keeps existing sound and effect tails measurable.
+Transport pause freezes analysis histories and values.
+`shape.stop()` freezes mappings in that subtree, including attached textures.
+For example, `sphere.stop()` holds its current mapped radius.
+Constant assignments and sequences replace a property's mapping.
+For example, `sphere.radius = 1.25` detaches its audio source.
+`Graphics.clear()` removes native mappings.
+`Gibber.clear()` also clears meters and stops FFT.
+For example, `Gibber.clear(); FFT.start()` starts fresh master analysis.
+
+Source versions prevent disposed instruments from driving old mappings after slot reuse.
+For example, disposing a mapped kick reduces its native mapping to the clipped offset.
+Source getters and callbacks reject disposed instruments.
+Graphics property getters retain assignment-time snapshots, like other native controls.
+For example, `Number(sphere.radius)` does not inspect a running native mapping.
+Use `kick.__out` or FFT getters for current analysis.
+
+The complete unchanged `mapping.js` now validates.
+Native tests verify thirteen unchanged selections across mappings, textures, FFT, and numeric outputs.
+Hydra, p5, and remote Freesound integrations remain separate tasks.
+
 ## Graphics and animation
 
 ```javascript
@@ -1851,6 +1983,10 @@ Local WAV reads are intentionally available.
 | Nodes per signal, including generated outputs | 32 |
 | Signal parameter sequences | 64 |
 | Signal connections per output engine | 64 |
+| Audio analysis sources | 16 instruments and 8 effects |
+| Audio-to-graphics mappings | 64 |
+| FFT bands | 8 |
+| Analysis window samples | Powers of two, 64–8192 |
 | Emitted commands per evaluation | 64 |
 | Queued audio batches | 4 |
 | Retained sample buffers per session | 64 |

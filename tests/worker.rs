@@ -114,6 +114,62 @@ fn isolated_worker_converts_samples_using_the_audio_clock_snapshot() {
     assert_eq!(program.logs[0].1, "[96000,192000]");
     assert!(matches!(program.audio[0],AudioCommand::Create {config,..} if config.decay==0.25));
 }
+
+#[test]
+fn isolated_worker_observes_generation_checked_audio_analysis() {
+    let mut worker = ready();
+    worker
+        .submit(
+            "s=Sine();s.out();FFT.start();onframe=()=>console.log([s.__out,s.out(4,1),FFT.mid]);"
+                .into(),
+            ".".into(),
+        )
+        .unwrap();
+    let program = finish(&mut worker).unwrap().program;
+    let source = program
+        .audio
+        .iter()
+        .find_map(|command| {
+            if let AudioCommand::Analyze { source, .. } = command {
+                Some(*source)
+            } else {
+                None
+            }
+        })
+        .unwrap();
+    let fft = program
+        .audio
+        .iter()
+        .find_map(|command| {
+            if let AudioCommand::Fft(config) = command {
+                Some(*config)
+            } else {
+                None
+            }
+        })
+        .unwrap();
+    let mut snapshot = ribber::analysis::Snapshot {
+        fft_version: fft.version,
+        ..Default::default()
+    };
+    snapshot.versions[source.slot()] = source.version;
+    snapshot.values[source.slot()] = 0.25;
+    snapshot.bands[1] = 0.5;
+    worker
+        .frame(
+            ClockSnapshot {
+                analysis: Some(snapshot),
+                ..Default::default()
+            },
+            ".".into(),
+        )
+        .unwrap();
+    let frame = finish(&mut worker).unwrap().program;
+    assert!(frame.audio.is_empty());
+    assert_eq!(frame.logs[0].1, "[0.25,2,0.5]");
+    worker.frame(ClockSnapshot::default(), ".".into()).unwrap();
+    assert_eq!(finish(&mut worker).unwrap().program.logs[0].1, "[0,1,0]");
+}
 #[test]
 fn isolated_worker_serializes_extended_synthesis_settings_and_controls() {
     let mut worker = ready();

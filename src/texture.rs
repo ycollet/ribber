@@ -33,6 +33,17 @@ impl Parameter {
             Self::Time => (-1000.0, 1000.0),
         }
     }
+    fn validate(self, value: f64) -> Result<(), String> {
+        let (min, max) = self.bounds();
+        // Stored precision keeps clipped mappings and restored snapshots inside their rounded bounds.
+        let value = value as f32;
+        if !value.is_finite() || !(min as f32..=max as f32).contains(&value) {
+            return Err(format!(
+                "Texture property must be finite and in [{min}, {max}]"
+            ));
+        }
+        Ok(())
+    }
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize)]
@@ -58,12 +69,7 @@ impl Texture {
         if matches!(parameter, Parameter::Radius) && self.kind != 2 {
             return Err("Only dots textures support radius".into());
         }
-        let (min, max) = parameter.bounds();
-        if !value.is_finite() || !(min..=max).contains(&value) {
-            return Err(format!(
-                "Texture property must be finite and in [{min}, {max}]"
-            ));
-        }
+        parameter.validate(value)?;
         let value = value as f32;
         match parameter {
             Parameter::Scale => self.scale = value,
@@ -83,11 +89,9 @@ impl Texture {
             Parameter::Strength,
             Parameter::Time,
         ] {
-            let (min, max) = parameter.bounds();
-            let value = self.value(parameter);
-            if !value.is_finite() || !(min..=max).contains(&value) {
-                return Err("Invalid texture coefficient".into());
-            }
+            parameter
+                .validate(self.value(parameter))
+                .map_err(|_| "Invalid texture coefficient".to_string())?;
         }
         Ok(())
     }
