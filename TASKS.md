@@ -771,12 +771,12 @@ Unchanged tutorial selections pass with local test banks; original source defect
 
 ### T30: Separate source defects and update native tutorial guidance
 
-- [ ] Record the missing closing brace in `soundfont.js`, line 62.
-- [ ] Record `s4,decay` at line 60 separately from the intended `s4.decay`.
-- [ ] Keep upstream source unchanged in audit fixtures; store corrections as explicit adaptations.
-- [ ] Identify placeholders, delayed sections, independent blocks, and deliberately failing examples.
-- [ ] Replace browser-console, server/CORS, and browser-shortcut instructions with native guidance.
-- [ ] Update `DOCUMENTATION.md` as tasks land, preserving the concise README.
+- [x] Record the missing closing brace in `soundfont.js`, line 62.
+- [x] Record `s4,decay` at line 60 separately from the intended `s4.decay`.
+- [x] Keep upstream source unchanged in audit fixtures; store corrections as explicit adaptations.
+- [x] Identify placeholders, delayed sections, independent blocks, and deliberately failing examples.
+- [x] Replace browser-console, server/CORS, and browser-shortcut instructions with native guidance.
+- [x] Update `DOCUMENTATION.md` as tasks land, preserving the concise README.
 
 **Example:** `Soundfont('Timpani', {bank:3})` corrects the syntax error without proving sound bank support.
 CORS means Cross-Origin Resource Sharing, a browser access rule.
@@ -784,6 +784,13 @@ Native local-file examples do not need those browser-server instructions.
 **Acceptance:** every adapted tutorial declares its prerequisites, changes, and supported execution boundaries.
 `keymappings.js` must not count as implemented merely because its comments parse.
 **Evidence:** [soundfont.js], [sampler.js], [keymappings.js], [patternfilters.js], [intro.tutorial.js].
+
+**Completed:** Manifest schema two separates reference-only documents from executable validation.
+Six native adaptations declare prerequisites, ordered source edits, and execution boundaries.
+Tests distinguish syntax correction, licensed assets, property assignment, decay conversion, and delayed filter installation.
+The corpus verifies all 37 original source hashes without modifying pinned files.
+Native guidance replaces browser instructions and preserves deliberate failures and independent tutorial stages.
+Offline help exposes the new guidance; the README remains unchanged at forty lines.
 
 ## Existing foundations to retain
 

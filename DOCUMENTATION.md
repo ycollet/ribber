@@ -2657,6 +2657,136 @@ Ribber does not silently switch root, envelopes, waveform, or filtering when com
 For example, select `Theory.root = "A4"` and `Synth({waveform: "saw", gain: .5})` explicitly.
 Select `filterModel: 1` explicitly for a native ladder approximation, not an exact upstream sound.
 
+## Native tutorial guidance
+
+Treat upstream tutorials as interactive sections, not single programs.
+Pinned files retain their original bytes, comments, source defects, and asset references.
+[`compatibility/gibber/manifest.json`](compatibility/gibber/manifest.json) uses schema version two to separate original validation from explicit native adaptations.
+Each adaptation declares prerequisites, ordered line edits, and supported execution boundaries.
+Edits apply only to selected source in the test harness.
+Ribber does not automatically rewrite imported scripts.
+For example, copy the declared Timpani correction into your own script rather than editing the pinned fixture.
+
+### Source defects versus native limitations
+
+| Source | Finding | Native treatment |
+| --- | --- | --- |
+| `soundfont.js:62` | Missing closing options brace | Add `}` before `)`; still require a licensed bank |
+| `soundfont.js:60` | `s4,decay` assigns global `decay`, not the instrument property | Replace the comma with a period |
+| `soundfont.js:46,60,63` | Historical decay values count 44,100 samples per second | Convert sample counts to seconds separately |
+| `patternfilters.js:121` | The example deliberately captures inaccessible local `phase` | Keep the expected error; do not silently repair it |
+| `patternfilters.js:137` | The comment incorrectly calls the shared-global filter failing | The native numeric-global version works |
+
+The comma defect parses successfully but leaves the instrument's decay unchanged.
+Correcting that comma alone still leaves an out-of-range sample-count assignment.
+For example, use `s4.decay = 10`, not `s4.decay = 44100 * 10`.
+The Timpani correction needs both valid syntax and native units:
+
+```javascript
+var verb = Reverb('space').bus();
+var s5 = Soundfont('Timpani', {bank:3}).connect(verb,.1);
+s5.decay = 4;
+s5.note.tidal('<[-14 -14*3] [-12 -12*3]>');
+```
+
+Provide a licensed local SF2 bank with program 47 in catalog entry three.
+See [native sound banks](#native-sound-banks) for the required catalog and license files.
+The syntax correction alone proves neither bank availability nor faithful upstream synthesis.
+The unchanged whole Soundfont tutorial still reports its original line-62 syntax error.
+For example, checking that pinned file remains an intentional negative check.
+
+### Declared adaptations
+
+The manifest records these native selections:
+
+| Case identifier | Prerequisites | Changes and boundaries |
+| --- | --- | --- |
+| `native-adapted-soundfont-strings` | Fresh session; licensed program 48 in bank three | Fix property assignment and decay units; run lines 25 and 56-60 |
+| `native-adapted-soundfont-timpani` | Fresh session; licensed program 47 in bank three | Fix brace and decay units; run lines 25 and 62-64 |
+| `native-adapted-sampler-local` | Fresh session; permitted `sample.wav` beside the script | Replace only the URL placeholder; load, list, and trigger |
+| `native-adapted-pattern-delay` | Fresh session; retain the same synth | Replace console guidance; install the filter after hearing setup |
+| `native-adapted-pattern-shared-phase` | Fresh session; initialize numeric global state | Correct the misleading comment; run only the final shared-global block |
+| `native-adapted-intro-line` | Fresh session; native editor for keyboard interaction | Keep the Box statement unchanged; headless checks verify geometry only |
+
+Ranges use inclusive, one-based upstream line numbers.
+The harness checks every edit's exact preceding text before applying it.
+Multiple edits to one line run in their declared order.
+For example, the strings adaptation first fixes the comma, then converts the resulting assignment to seconds.
+Original whole-file checks never apply these edits.
+
+Run the adaptation checks without downloading assets:
+
+```sh
+cargo test --test upstream native_tutorial_adaptations --locked -- --nocapture
+```
+
+Tests create their own synthetic WAV and SF2 data in temporary directories.
+They do not supply or redistribute the tutorial's commercial or third-party sample banks.
+Your own scripts still require their declared local assets.
+For example, supplying a test bank inside the harness does not make `JCLive` available in the editor.
+
+### Placeholders, stages, and independent blocks
+
+| Tutorial | Execution boundary |
+| --- | --- |
+| `sampler.js` | Replace the line-36 file placeholder; supply local files and directories explicitly |
+| `patternfilters.js` | Run lines 16-18 first; later install lines 23-27 in the same session |
+| `intro.tutorial.js` | Try Box at line 18 separately from the graphics block at lines 31-37 |
+| `intro.tutorial.js` audio | Run drums at lines 59-61; later add bass at 64-65 and hat at 77-78 |
+| `effects.js`, `steps.js`, `arp.js` | Try independent sections in fresh sessions instead of accumulating every instrument or effect |
+| `temporalrecursion.js` | Later notes depend on the existing piano and loaded assets; twenty voices remain unsupported |
+
+- Use the clear shortcut between independent demonstrations.
+- Keep the same session between setup and a dependent later stage.
+
+For example, clearing after `syn.note.seq(...)` retires the `ptrn` handle needed by the later filter.
+Native tests verify delayed filter installation without resetting the running sequence's phase.
+The final `global.phase` filter works because native callbacks share numeric state.
+The earlier local `phase` capture remains an intentional failure.
+For example, run the final block independently instead of including the preceding negative example.
+
+Whitespace-only lines can join neighboring statements into one execution block.
+For example, the space-only line between graphics setup and `onframe` keeps them together.
+Do not treat a whole-file pass as proof that every interactive stage or shortcut behaves correctly.
+For example, `keymappings.js` contains reference comments, not executable shortcut tests.
+
+### Replace browser instructions
+
+Use Ribber's native console instead of browser developer tools.
+For example, `console.log(Clock.bpm)` appears in the native console; `Console.clear()` clears its history.
+Native callback logs capture the latest event at display refresh, rather than printing every audio callback.
+See [native console and object inspection](#native-console-and-object-inspection).
+
+Local WAV playback needs no web server or browser cross-origin configuration.
+CORS means Cross-Origin Resource Sharing, a browser access rule.
+Replace the tutorial's loopback HTTP placeholder with an explicit local file:
+
+```javascript
+var s = Sampler('sample.wav');
+Sampler.list();
+s.note(1);
+```
+
+Keep `sample.wav` beside your script and ensure you may use its audio.
+`Sampler.list()` lists local assets through Ribber's console.
+Named server directories, remote listings, and the ninety-file kit are not bundled.
+For example, supply your own bounded `kicks` directory instead of expecting Gibber's server collection.
+Optional HTTPS and Freesound preparation use [native remote sample guidance](#optional-remote-samples).
+They require their documented consent, license metadata, cache limits, and service prerequisites.
+
+Use [native execution and navigation shortcuts](#execution-display-and-navigation-shortcuts), not browser console key combinations.
+For example, Shift+Enter runs the current line immediately, while Ctrl/Cmd+Enter schedules it for the next bar.
+Alt+Enter selects a blank-line block; Shift+Alt+Enter executes that block immediately.
+For example, select only `Box().render()` to avoid also executing an unrelated audio section.
+**Run** executes the whole document immediately.
+Ctrl/Cmd+Period clears audiovisuals and pending execution; Ctrl/Cmd+H hides or reveals code and the native console.
+For example, Ctrl/Cmd+Backslash clears only console history without clearing audio.
+On macOS, Option replaces Alt.
+Native font, camera, and preload controls retain their documented focus and consent rules.
+For example, loading a registered preload into the editor does not automatically execute it.
+Reference-only keyboard documents never count as implemented features merely because their comments parse.
+Native editor and session-control tests supply the separate interaction evidence.
+
 ## Upstream example coverage
 
 [`compatibility/gibber/manifest.json`](compatibility/gibber/manifest.json) records all 37 pinned examples and their Git blob identifiers.
@@ -2670,8 +2800,9 @@ Run the offline corpus and native behavior checks:
 cargo test --test upstream --test features --locked -- --nocapture
 ```
 
-Whole-file checks use a fresh process for each file.
-The manifest also defines 66 isolated tutorial cases through inclusive, one-based line ranges.
+Executable whole-file checks use a fresh process for each file.
+Reference-only documents remain a separate outcome and do not enter executable validation.
+The manifest defines isolated tutorial cases through inclusive, one-based line ranges.
 For example, `graphics-sphere` selects line 26 from `graphics.intro.js`.
 Native checks cover audio, musical onsets, geometry sequences, frame callbacks, and the full acid harmony cycle.
 T07 adds unchanged FM, Conga, Pluck, Bleep, and Earshred tutorial selections with native audio checks.
@@ -2685,7 +2816,7 @@ The whole Monosynth and envelope tutorials now validate.
 For example, `arpeggio-native-degree-limit` records the preserved 28-degree bound.
 The cases distinguish supported behavior, known gaps, and blocked sections.
 For example, `mutable-octave` confirms that assigning `-2` lowers the native pitch by two octaves.
-Known gaps must not count as supported features.
+Known gaps and reference-only documents must not count as supported features.
 
 On a machine with a native graphics processing unit, also run the rendered tutorial check:
 

@@ -48,6 +48,111 @@ fn unchanged_soundfont_tutorial_selections_play_with_licensed_local_banks() {
     assert!((0..1000).any(|_| engine.next_frame()[0].abs() > 0.001));
 }
 
+fn adapted_case(id: &str) -> Case {
+    manifest()
+        .cases
+        .into_iter()
+        .find(|case| case.id == id)
+        .unwrap()
+}
+
+#[test]
+fn soundfont_comma_defect_and_native_decay_conversion_remain_separate_changes() {
+    let case = adapted_case("native-adapted-soundfont-strings");
+    let directory = tempfile::tempdir().unwrap();
+    soundfont_fixture::create(directory.path());
+    let runtime = || {
+        let mut runtime = Runtime::new().unwrap();
+        runtime.set_base_dir(directory.path().into());
+        runtime
+    };
+    let mut original = runtime();
+    original
+        .evaluate(&selection(&case.path, &case.ranges))
+        .unwrap();
+    original
+        .evaluate("if(Number(s4.decay)!==1 || decay!==441000)throw Error('comma expression');")
+        .unwrap();
+
+    let mut property_only = adapted_case(&case.id);
+    property_only
+        .adaptation
+        .as_mut()
+        .unwrap()
+        .changes
+        .truncate(1);
+    let error = runtime()
+        .evaluate(&case_source(&property_only))
+        .err()
+        .unwrap();
+    assert!(error.contains("120"), "{error}");
+
+    let mut corrected = runtime();
+    let program = corrected.evaluate(&case_source(&case)).unwrap();
+    corrected
+        .evaluate(
+            "if(Number(s4.decay)!==10 || typeof decay!=='undefined')throw Error('corrected assignment');",
+        )
+        .unwrap();
+    assert_audio(&render(program, 16000));
+}
+
+#[test]
+fn soundfont_brace_correction_does_not_supply_licensed_assets() {
+    let case = adapted_case("native-adapted-soundfont-timpani");
+    let directory = tempfile::tempdir().unwrap();
+    let mut runtime = Runtime::new().unwrap();
+    runtime.set_base_dir(directory.path().into());
+    assert!(
+        runtime
+            .evaluate(&selection(&case.path, &[[62, 62]]))
+            .err()
+            .unwrap()
+            .contains("got ')'")
+    );
+    assert!(
+        runtime
+            .evaluate(&case_source(&case))
+            .err()
+            .unwrap()
+            .contains("provide licensed local banks")
+    );
+
+    soundfont_fixture::create(directory.path());
+    let mut runtime = Runtime::new().unwrap();
+    runtime.set_base_dir(directory.path().into());
+    let program = runtime.evaluate(&case_source(&case)).unwrap();
+    runtime
+        .evaluate(
+            "if(Number(s5.decay)!==4 || s5.soundfont.program!==47)throw Error('native Timpani');",
+        )
+        .unwrap();
+    assert_audio(&render(program, 16000));
+}
+
+#[test]
+fn delayed_filter_installation_preserves_the_running_sequence_phase() {
+    let mut runtime = Runtime::new().unwrap();
+    let mut engine = Engine::new(8000).unwrap();
+    for ranges in [[[16, 18]], [[23, 27]]] {
+        let program = runtime
+            .evaluate(&selection("playground/examples/patternfilters.js", &ranges))
+            .unwrap();
+        for command in program.audio {
+            engine.apply(command).unwrap();
+        }
+        if ranges[0][0] == 16 {
+            let samples = (0..8000).map(|_| engine.next_frame()).collect::<Vec<_>>();
+            assert_audio(&samples);
+            assert_eq!(engine.callback_snapshot().calls, 0);
+        }
+    }
+    engine.next_frame();
+    let snapshot = engine.callback_snapshot();
+    assert_eq!(snapshot.calls, 1);
+    assert_eq!(snapshot.filter, [2.0, 1.0, 1.0]);
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Manifest {
@@ -88,6 +193,7 @@ enum ExampleKind {
 #[serde(tag = "outcome", rename_all = "snake_case", deny_unknown_fields)]
 enum Validation {
     Pass,
+    ReferenceOnly,
     Unsupported {
         diagnostic: String,
         source_line: Option<usize>,
@@ -101,6 +207,9 @@ impl Validation {
     fn assert_result(&self, name: &str, error: Option<&str>) {
         match self {
             Self::Pass => assert!(error.is_none(), "{name}: {error:?}"),
+            Self::ReferenceOnly => panic!(
+                "{name}: reference documents need native UI evidence, not executable validation"
+            ),
             Self::Unsupported { diagnostic, .. } | Self::SourceError { diagnostic } => {
                 let error = error.unwrap_or_else(|| {
                     panic!("{name} now validates; review its disposition and native behavior")
@@ -131,6 +240,7 @@ struct Annotation {
     kind: AnnotationKind,
     tasks: Vec<String>,
     detail: String,
+    source_line: Option<usize>,
 }
 
 #[derive(Deserialize)]
@@ -144,6 +254,10 @@ enum AnnotationKind {
     SourceDefect,
     ExternalAsset,
     UnsupportedIntegration,
+    Placeholder,
+    DelayedSection,
+    IndependentBlock,
+    NativeGuidance,
 }
 
 #[derive(Debug, Deserialize)]
@@ -163,6 +277,33 @@ struct Case {
     coverage: Coverage,
     validation: Validation,
     oracle: Option<Oracle>,
+    adaptation: Option<Adaptation>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Adaptation {
+    prerequisites: Vec<String>,
+    changes: Vec<SourceEdit>,
+    boundaries: Vec<String>,
+    assets: Assets,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum Assets {
+    None,
+    LocalWav,
+    Soundfont,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SourceEdit {
+    line: usize,
+    from: String,
+    to: String,
+    reason: String,
 }
 
 #[derive(Deserialize)]
@@ -277,6 +418,10 @@ fn fixture(path: &str) -> PathBuf {
 
 fn selection(path: &str, ranges: &[[usize; 2]]) -> String {
     let source = fs::read_to_string(fixture(path)).unwrap();
+    select_source(path, &source, ranges)
+}
+
+fn select_source(path: &str, source: &str, ranges: &[[usize; 2]]) -> String {
     let lines: Vec<_> = source.lines().collect();
     let mut selected = String::new();
     assert!(
@@ -291,6 +436,56 @@ fn selection(path: &str, ranges: &[[usize; 2]]) -> String {
         }
     }
     selected
+}
+
+fn case_source(case: &Case) -> String {
+    let source = fs::read_to_string(fixture(&case.path)).unwrap();
+    let Some(adaptation) = &case.adaptation else {
+        return select_source(&case.path, &source, &case.ranges);
+    };
+    assert!(
+        !adaptation.prerequisites.is_empty() && !adaptation.boundaries.is_empty(),
+        "{}",
+        case.id
+    );
+    assert!(
+        adaptation
+            .prerequisites
+            .iter()
+            .chain(&adaptation.boundaries)
+            .all(|text| !text.trim().is_empty()),
+        "{}",
+        case.id
+    );
+    let mut lines = source.lines().map(str::to_owned).collect::<Vec<_>>();
+    for edit in &adaptation.changes {
+        assert!(
+            case.ranges
+                .iter()
+                .any(|[start, end]| (*start..=*end).contains(&edit.line)),
+            "{}",
+            case.id
+        );
+        assert!(
+            !edit.reason.trim().is_empty() && edit.from != edit.to,
+            "{}",
+            case.id
+        );
+        assert!(
+            !edit.from.contains('\n') && !edit.to.contains('\n'),
+            "{}",
+            case.id
+        );
+        assert_eq!(
+            lines[edit.line - 1],
+            edit.from,
+            "{} at line {}",
+            case.id,
+            edit.line
+        );
+        lines[edit.line - 1].clone_from(&edit.to);
+    }
+    select_source(&case.path, &lines.join("\n"), &case.ranges)
 }
 
 fn assert_blob(path: PathBuf, expected: &str) {
@@ -309,7 +504,7 @@ fn assert_blob(path: PathBuf, expected: &str) {
 #[test]
 fn corpus_preserves_all_pinned_sources_and_records_every_disposition() {
     let manifest = manifest();
-    assert_eq!(manifest.schema_version, 1);
+    assert_eq!(manifest.schema_version, 2);
     let pin = include_str!("../compatibility/upstream.toml");
     assert!(pin.contains(&format!("repository = \"{}\"", manifest.repository)));
     assert!(pin.contains(&format!("commit = \"{}\"", manifest.commit)));
@@ -335,12 +530,15 @@ fn corpus_preserves_all_pinned_sources_and_records_every_disposition() {
     for example in &manifest.examples {
         assert_blob(fixture(&example.path), &example.git_blob);
         if matches!(example.kind, ExampleKind::Reference) {
+            assert!(matches!(example.validation, Validation::ReferenceOnly));
             assert!(
                 manifest.annotations.iter().any(|a| {
                     a.path == example.path && matches!(a.kind, AnnotationKind::ReferenceOnly)
                 }),
                 "Reference-only files must not imply executable coverage"
             );
+        } else {
+            assert!(!matches!(example.validation, Validation::ReferenceOnly));
         }
         if matches!(example.validation, Validation::SourceError { .. }) {
             assert!(
@@ -355,6 +553,9 @@ fn corpus_preserves_all_pinned_sources_and_records_every_disposition() {
     for annotation in &manifest.annotations {
         assert!(paths.contains(&annotation.path));
         assert!(!annotation.detail.is_empty() && !annotation.tasks.is_empty());
+        if let Some(line) = annotation.source_line {
+            selection(&annotation.path, &[[line, line]]);
+        }
         for task in &annotation.tasks {
             assert!(tasks.contains(&format!("### {task}:")), "{task}");
         }
@@ -363,7 +564,14 @@ fn corpus_preserves_all_pinned_sources_and_records_every_disposition() {
     for case in &manifest.cases {
         assert!(ids.insert(&case.id), "Duplicate case {}", case.id);
         assert!(paths.contains(&case.path));
-        selection(&case.path, &case.ranges);
+        case_source(case);
+        if case.adaptation.is_some() {
+            assert!(
+                include_str!("../DOCUMENTATION.md").contains(&case.id),
+                "{} needs native guidance",
+                case.id
+            );
+        }
         match case.coverage {
             Coverage::Supported | Coverage::KnownGap => {
                 assert!(matches!(case.validation, Validation::Pass));
@@ -380,6 +588,13 @@ fn corpus_preserves_all_pinned_sources_and_records_every_disposition() {
 #[test]
 fn whole_files_match_recorded_validation_not_a_compatibility_percentage() {
     for example in manifest().examples {
+        if matches!(example.kind, ExampleKind::Reference) {
+            println!(
+                "{}: reference only; native UI behavior needs separate evidence",
+                example.path
+            );
+            continue;
+        }
         if example.path == "playground/examples/random.js" {
             let error = seeded_whole_file(&example.path).err();
             example
@@ -1083,8 +1298,23 @@ fn assert_oracle(case: &Case, oracle: &Oracle, mut runtime: Runtime, program: Pr
 
 #[test]
 fn isolated_tutorial_cases_check_native_behavior_and_expose_known_gaps() {
-    for case in manifest().cases {
+    for case in manifest()
+        .cases
+        .into_iter()
+        .filter(|case| case.adaptation.is_none())
+    {
         assert_case(&case);
+    }
+}
+
+#[test]
+fn native_tutorial_adaptations_declare_prerequisites_and_verify_behavior() {
+    for case in manifest()
+        .cases
+        .iter()
+        .filter(|case| case.adaptation.is_some())
+    {
+        assert_case(case);
     }
 }
 
@@ -1101,20 +1331,54 @@ fn unchanged_video_selections_verify_native_rendering_and_retained_gaps() {
 
 #[test]
 fn unchanged_callback_selections_verify_native_state_timing_and_filters() {
-    for case in manifest()
-        .cases
-        .iter()
-        .filter(|case| matches!(case.oracle, Some(Oracle::Callbacks { .. })))
-    {
+    for case in manifest().cases.iter().filter(|case| {
+        case.adaptation.is_none() && matches!(case.oracle, Some(Oracle::Callbacks { .. }))
+    }) {
         assert_case(case);
     }
 }
 
 fn assert_case(case: &Case) {
     let mut runtime = Runtime::new().unwrap();
-    runtime.set_base_dir(root().join("examples"));
+    let assets = case.adaptation.as_ref().map(|adaptation| {
+        let directory = tempfile::tempdir().unwrap();
+        match adaptation.assets {
+            Assets::None => {}
+            Assets::Soundfont => {
+                soundfont_fixture::create(directory.path());
+            }
+            Assets::LocalWav => {
+                let samples = render(
+                    Runtime::new()
+                        .unwrap()
+                        .evaluate("Sine({frequency:220,gain:.5})")
+                        .unwrap(),
+                    2000,
+                );
+                let mut writer = hound::WavWriter::create(
+                    directory.path().join("sample.wav"),
+                    hound::WavSpec {
+                        channels: 1,
+                        sample_rate: 8000,
+                        bits_per_sample: 32,
+                        sample_format: hound::SampleFormat::Float,
+                    },
+                )
+                .unwrap();
+                for sample in samples {
+                    writer.write_sample(sample[0]).unwrap();
+                }
+                writer.finalize().unwrap();
+            }
+        }
+        directory
+    });
+    runtime.set_base_dir(assets.as_ref().map_or_else(
+        || root().join("examples"),
+        |directory| directory.path().into(),
+    ));
     runtime.evaluate("Gibber.seed=42;").unwrap();
-    let result = runtime.evaluate(&selection(&case.path, &case.ranges));
+    let result = runtime.evaluate(&case_source(case));
     case.validation
         .assert_result(&case.id, result.as_ref().err().map(String::as_str));
     if let Some(oracle) = &case.oracle {

@@ -1,5 +1,5 @@
 {
-  "schema_version": 1,
+  "schema_version": 2,
   "repository": "https://github.com/gibber-cc/gibber",
   "commit": "f4ec1cce11134ca793eb82b2d73d600b5834f4b2",
   "license": { "path": "LICENSE", "git_blob": "7f50309b9081ba624268d4306f4800e2bbd06318" },
@@ -16,7 +16,7 @@
     { "path": "playground/examples/hydra.js", "git_blob": "57436d90a40a39ea95b531028665a08abce528a7", "kind": "tutorial", "validation": { "outcome": "unsupported", "diagnostic": "trigger velocity must be a finite number in [0, 1]", "source_line": 70 } },
     { "path": "playground/examples/intro.js", "git_blob": "c8215b5a906e5e7dfb09cddc7115622febac7183", "kind": "script", "validation": { "outcome": "pass" } },
     { "path": "playground/examples/intro.tutorial.js", "git_blob": "202f3d22c0cce04b6327a5d4906b8b9dff10419d", "kind": "tutorial", "validation": { "outcome": "pass" } },
-    { "path": "playground/examples/keymappings.js", "git_blob": "8f7df039d6206265731ef42286023fbd61a172f5", "kind": "reference", "validation": { "outcome": "pass" } },
+    { "path": "playground/examples/keymappings.js", "git_blob": "8f7df039d6206265731ef42286023fbd61a172f5", "kind": "reference", "validation": { "outcome": "reference_only" } },
     { "path": "playground/examples/make.js", "git_blob": "167bdf202520e78389f29cc4bf1ea649dca393de", "kind": "tutorial", "validation": { "outcome": "pass" } },
     { "path": "playground/examples/mapping.js", "git_blob": "12989bcfb3ec3c5426ecb65bc6dc2e6aa1f864fb", "kind": "tutorial", "validation": { "outcome": "pass" } },
     { "path": "playground/examples/meld.js", "git_blob": "ec14c3dd4f17656179c94de26e5725128a5bb7ef", "kind": "script", "validation": { "outcome": "pass" } },
@@ -66,8 +66,8 @@
     { "path": "playground/examples/keymappings.js", "kind": "reference_only", "tasks": ["T23", "T24", "T30"], "detail": "Native tests cover execution scopes, bar timing, clear/display/font/camera controls, focused editor/help behavior, and explicit preload consent. Parsing these comments alone proves no shortcut behavior." },
     { "path": "playground/examples/patternfilters.js", "kind": "deliberate_failure", "tasks": ["T26", "T30"], "detail": "Native filters now reach the deliberate inaccessible phase capture at line 121. Isolated cases verify output, fractional increments, annotation metadata, and shared numeric globals." },
     { "path": "playground/examples/sequencing.js", "kind": "tutorial_state", "tasks": ["T30"], "detail": "Later blocks reuse syn after stop and depend on earlier tutorial setup." },
-    { "path": "playground/examples/soundfont.js", "kind": "source_error", "tasks": ["T30"], "detail": "Line 62 lacks the closing object brace. Keep the original bytes unchanged." },
-    { "path": "playground/examples/soundfont.js", "kind": "source_defect", "tasks": ["T30"], "detail": "Line 60 uses s4,decay instead of s4.decay." },
+    { "path": "playground/examples/soundfont.js", "kind": "source_error", "tasks": ["T30"], "source_line": 62, "detail": "Line 62 lacks the closing object brace. Correcting syntax alone does not supply a licensed bank." },
+    { "path": "playground/examples/soundfont.js", "kind": "source_defect", "tasks": ["T30"], "source_line": 60, "detail": "The comma expression assigns global decay, not s4.decay. A separate adaptation converts historical sample counts to seconds." },
     { "path": "playground/examples/sampler.js", "kind": "external_asset", "tasks": ["T16", "T28", "T30"], "detail": "The URL is a user-supplied placeholder. Named sample directories and audio files are not bundled fixtures." },
     { "path": "playground/examples/freesound.js", "kind": "external_asset", "tasks": ["T28"], "detail": "Freesound searches require network access, service credentials, licensed samples, and asynchronous loading." },
     { "path": "playground/examples/fractal_fun.js", "kind": "external_asset", "tasks": ["T28"], "detail": "The Freesound query requires remote samples; this corpus does not download audio." },
@@ -78,7 +78,14 @@
     { "path": "playground/examples/hydra.js", "kind": "semantic_gap", "tasks": ["T27"], "detail": "Native use, oscillators, noise, kaleidoscopes, modulation, and bounded numeric callbacks run offline. The tutorial first exceeds native trigger bounds. Audio and FFT mappings require follow descriptors instead of browser closures." },
     { "path": "playground/examples/p5.js", "kind": "semantic_gap", "tasks": ["T27"], "detail": "Native colors, rectangles, translation, and compiled drawing callbacks run offline. Closure variables require explicit numeric captures through P5.draw. Browser canvas APIs remain excluded." },
     { "path": "playground/examples/multithreaded.js", "kind": "unsupported_integration", "tasks": ["T26"], "detail": "Bounded run, fn, and Seq execute native instructions. Browser this and nested global.main remain excluded. global.main runs only in the isolated script worker." },
-    { "path": "playground/examples/temporalrecursion.js", "kind": "semantic_gap", "tasks": ["T26"], "detail": "Named native recursions support captured instrument IDs, numeric state, math, and note arguments. Global arrays and zero-period clock helpers remain explicit gaps. Remote sources remain T28-T29." }
+    { "path": "playground/examples/temporalrecursion.js", "kind": "semantic_gap", "tasks": ["T26"], "detail": "Named native recursions support captured instrument IDs, numeric state, math, and note arguments. Global arrays and zero-period clock helpers remain explicit gaps. Remote sources remain T28-T29." },
+    { "path": "playground/examples/sampler.js", "kind": "placeholder", "tasks": ["T30"], "source_line": 36, "detail": "The loopback HTTP URL names a placeholder file. Native adaptations use an explicitly supplied local WAV instead." },
+    { "path": "playground/examples/patternfilters.js", "kind": "delayed_section", "tasks": ["T26", "T30"], "source_line": 20, "detail": "Evaluate lines 16-18 first, let the sequence play, then add lines 23-27 without rerunning setup." },
+    { "path": "playground/examples/temporalrecursion.js", "kind": "delayed_section", "tasks": ["T28", "T29", "T30"], "source_line": 231, "detail": "Later notes depend on the earlier piano and loaded assets. Native local Soundfont loading completes during evaluation; twenty voices remain rejected." },
+    { "path": "playground/examples/intro.tutorial.js", "kind": "independent_block", "tasks": ["T24", "T30"], "source_line": 18, "detail": "Run the box, graphics block, and audio setup separately. Later bass and hat lines retain the earlier session." },
+    { "path": "playground/examples/patternfilters.js", "kind": "source_defect", "tasks": ["T26", "T30"], "source_line": 137, "detail": "The comment incorrectly calls the shared-global filter failing. Numeric native globals work; the local phase capture at line 121 deliberately fails." },
+    { "path": "playground/examples/sampler.js", "kind": "native_guidance", "tasks": ["T16", "T28", "T30"], "detail": "Local WAV playback needs no server or browser cross-origin configuration. Sampler.list reads local directories and reports through Ribber's console." },
+    { "path": "playground/examples/keymappings.js", "kind": "native_guidance", "tasks": ["T23", "T24", "T30"], "detail": "Use native execution, console, display, camera, and preload controls documented in DOCUMENTATION.md. Browser developer-tool shortcuts are not Ribber features." }
   ],
   "cases": [
     { "id": "native-video-p5-rectangles", "path": "playground/examples/p5.js", "ranges": [[27,27],[34,45]], "coverage": "supported", "validation": { "outcome": "pass" }, "oracle": { "kind": "video", "mode": 1, "rectangles": 11, "nodes": 0 } },
@@ -233,6 +240,103 @@
     { "id": "earshred-effect-chain", "path": "playground/examples/effects.js", "ranges": [[42,49]], "coverage": "supported", "validation": { "outcome": "pass" }, "oracle": { "kind": "audio" } },
     { "id": "soundfont-local-assets-required", "path": "playground/examples/soundfont.js", "ranges": [[25,29]], "coverage": "blocked", "validation": { "outcome": "unsupported", "diagnostic": "provide licensed local banks" } },
     { "id": "soundfont-twenty-voices-rejected", "path": "playground/examples/temporalrecursion.js", "ranges": [[226,229]], "coverage": "blocked", "validation": { "outcome": "unsupported", "diagnostic": "one to eight voices" } },
-    { "id": "soundfont-source-error", "path": "playground/examples/soundfont.js", "ranges": [[62,62]], "coverage": "blocked", "validation": { "outcome": "source_error", "diagnostic": "expected one of ',' or '}', got ')' in object literal" } }
+    { "id": "soundfont-source-error", "path": "playground/examples/soundfont.js", "ranges": [[62,62]], "coverage": "blocked", "validation": { "outcome": "source_error", "diagnostic": "expected one of ',' or '}', got ')' in object literal" } },
+    {
+      "id": "native-adapted-soundfont-strings",
+      "path": "playground/examples/soundfont.js",
+      "ranges": [[25,25],[56,60]],
+      "coverage": "supported",
+      "validation": { "outcome": "pass" },
+      "oracle": { "kind": "audio" },
+      "adaptation": {
+        "prerequisites": ["A fresh session.", "A licensed local SF2 bank with program 48 in catalog entry three."],
+        "assets": "soundfont",
+        "changes": [
+          { "line": 60, "from": "s4,decay = 44100 * 10", "to": "s4.decay = 44100 * 10", "reason": "Assign the instrument property instead of creating global decay." },
+          { "line": 60, "from": "s4.decay = 44100 * 10", "to": "s4.decay = 10", "reason": "Native parent decay uses seconds rather than historical 44100 Hz sample counts." }
+        ],
+        "boundaries": ["Evaluate only the listed ranges together.", "The reverb line supplies the later connection target.", "Other banks, the malformed Timpani block, and sample-count assignments remain excluded."]
+      }
+    },
+    {
+      "id": "native-adapted-soundfont-timpani",
+      "path": "playground/examples/soundfont.js",
+      "ranges": [[25,25],[62,64]],
+      "coverage": "supported",
+      "validation": { "outcome": "pass" },
+      "oracle": { "kind": "audio" },
+      "adaptation": {
+        "prerequisites": ["A fresh session.", "A licensed local SF2 bank with program 47 in catalog entry three."],
+        "assets": "soundfont",
+        "changes": [
+          { "line": 62, "from": "s5 = Soundfont('Timpani', { bank:3 ).connect( verb, .1 )", "to": "s5 = Soundfont('Timpani', { bank:3 }).connect( verb, .1 )", "reason": "Close the options object before closing the constructor call." },
+          { "line": 63, "from": "s5.decay = 44100 * 4", "to": "s5.decay = 4", "reason": "Native parent decay uses seconds." }
+        ],
+        "boundaries": ["Evaluate only the reverb setup and corrected Timpani block together.", "Fixing the brace alone does not supply assets or convert decay units.", "The unchanged whole tutorial remains a source-error fixture."]
+      }
+    },
+    {
+      "id": "native-adapted-sampler-local",
+      "path": "playground/examples/sampler.js",
+      "ranges": [[36,36],[51,51],[63,63]],
+      "coverage": "supported",
+      "validation": { "outcome": "pass" },
+      "oracle": { "kind": "audio" },
+      "adaptation": {
+        "prerequisites": ["A fresh session.", "A local sample.wav file beside the script, with permission to use its audio."],
+        "assets": "local_wav",
+        "changes": [
+          { "line": 36, "from": "s = Sampler('http://127.0.0.1:8080/yourSammpleName.wav')", "to": "s = Sampler('sample.wav')", "reason": "Replace the server placeholder with an explicit local asset." }
+        ],
+        "boundaries": ["Load, list, and trigger only the selected lines.", "No web server, browser console, or cross-origin settings are required.", "Named server directories and the ninety-file kit are not bundled or silently substituted."]
+      }
+    },
+    {
+      "id": "native-adapted-pattern-delay",
+      "path": "playground/examples/patternfilters.js",
+      "ranges": [[16,27]],
+      "coverage": "supported",
+      "validation": { "outcome": "pass" },
+      "oracle": { "kind": "callbacks", "frames": 8001, "calls": 2, "filter": [2,1,1] },
+      "adaptation": {
+        "prerequisites": ["A fresh session.", "Keep the same session when adding the filter."],
+        "assets": "none",
+        "changes": [
+          { "line": 21, "from": "// make sure to have the console open to see", "to": "// Native logs capture the latest event without stopping audio rendering.", "reason": "Use Ribber's captured native logs instead of browser developer tools." },
+          { "line": 22, "from": "// the filter in action.", "to": "", "reason": "Remove the continuation of the replaced browser-oriented instruction." }
+        ],
+        "boundaries": ["Evaluate lines 16-18 first to hear the unfiltered sequence.", "After listening, evaluate lines 23-27 in the same session.", "The combined selection verifies output; a separate staged test verifies delayed installation.", "Do not include the deliberate inaccessible phase capture at lines 112-125."]
+      }
+    },
+    {
+      "id": "native-adapted-pattern-shared-phase",
+      "path": "playground/examples/patternfilters.js",
+      "ranges": [[129,142]],
+      "coverage": "supported",
+      "validation": { "outcome": "pass" },
+      "oracle": { "kind": "callbacks", "frames": 4001, "calls": 3, "filter": [1,1,1] },
+      "adaptation": {
+        "prerequisites": ["A fresh session.", "Run shared-state initialization before installing the filter."],
+        "assets": "none",
+        "changes": [
+          { "line": 137, "from": "// ... so this filter fails.", "to": "// Native filters can access shared numeric globals.", "reason": "Correct the misleading failure comment without changing the working filter." }
+        ],
+        "boundaries": ["Evaluate only the final shared-global block.", "The earlier local phase capture remains an intentional negative example.", "Shared numeric globals do not enable arbitrary JavaScript access inside audio rendering."]
+      }
+    },
+    {
+      "id": "native-adapted-intro-line",
+      "path": "playground/examples/intro.tutorial.js",
+      "ranges": [[18,18]],
+      "coverage": "supported",
+      "validation": { "outcome": "pass" },
+      "oracle": { "kind": "geometry", "kinds": [1] },
+      "adaptation": {
+        "prerequisites": ["A fresh session.", "Use the native editor for keyboard execution; headless checks verify geometry only."],
+        "assets": "none",
+        "changes": [],
+        "boundaries": ["The Box statement is unchanged.", "Shift+Enter runs the current line immediately; Ctrl/Cmd+Enter waits for the next bar.", "Clear before independently trying the graphics block at lines 31-37.", "Later audio sections preserve their earlier setup; whole-document validation does not verify keyboard interaction."]
+      }
+    }
   ]
 }

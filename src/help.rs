@@ -353,6 +353,7 @@ mod tests {
             ("sampler trigger", "Audio and patterns"),
             ("onframe quality", "Graphics and animation"),
             ("--seconds --output", "Headless validation and recording"),
+            ("brace prerequisites", "Native tutorial guidance"),
         ] {
             viewer.query = query.into();
             assert!(
