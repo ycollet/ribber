@@ -112,7 +112,7 @@ fn t16_sample_collections_preserve_order_and_fail_before_publishing_handles() {
         if(!s.files[0].endsWith('z.wav'))throw Error('file order');s.dispose();").unwrap();
     for source in [
         "Sampler(['kit/z.wav','missing.wav']);",
-        "Sampler('https://example.com/audio.wav');",
+        "Sampler('http://example.com/audio.wav');",
         "Sampler({files:['kit/z.wav'],start:.8,end:.2});",
         "Sampler('kit/z.wav',{rate:17});",
         "Sampler[5]('kit',{voices:2});",

@@ -726,11 +726,20 @@ Strict linting, full regressions, native graphics checks, release builds, and st
 
 ### T28: Decide optional remote sample support
 
-- [ ] Decide whether URL samples and Freesound belong in the supported scope.
-- [ ] If accepted, define consent, authentication, query limits, progress, errors, and offline caching.
-- [ ] Review sample attribution, redistribution licenses, and supported audio codecs.
-- [ ] Support ID/text/options/raw-query forms and voice-count shorthand only after those decisions.
-- [ ] Provide local alternatives for browser/server-dependent tutorial instructions.
+- [x] Decide whether URL samples and Freesound belong in the supported scope.
+- [x] If accepted, define consent, authentication, query limits, progress, errors, and offline caching.
+- [x] Review sample attribution, redistribution licenses, and supported audio codecs.
+- [x] Support ID/text/options/raw-query forms and voice-count shorthand only after those decisions.
+- [x] Provide local alternatives for browser/server-dependent tutorial instructions.
+
+**Implemented:** optional native HTTPS downloads with per-request editor approval and a shared preparation command.
+ID, text, options, raw queries, and one-to-eight voice shorthand reuse native sampler controls.
+Banks contain one to eight sounds; larger requests fail without clipping.
+Freesound credentials stay outside scripts; previews avoid original-download authentication.
+Licensed, integrity-checked cache entries load offline; pending samples stay silent.
+Native limits bound decoding, network work, cache size, and pending requests.
+Cancellation and instrument tickets reject stale completions without resetting healthy audio.
+Documentation explains codecs, attribution, API terms, and local WAV replacements.
 
 **Example:** `Freesound({query:'beat', count:50})`.
 No external credentials or network dependency should enter the default offline workflow.

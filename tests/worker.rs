@@ -25,7 +25,38 @@ fn finish(worker: &mut Worker) -> Result<Completion, String> {
         thread::sleep(Duration::from_millis(2));
     }
 }
-
+#[test]
+fn uncached_remote_constructors_only_emit_bounded_native_requests() {
+    let mut worker = ready();
+    worker.submit("var a=Freesound[3](4048);a.note.seq([1,-.5],1/4);a.loops=1;\
+                var b=Freesound('crickets');var c=Freesound({query:'atari -loop',sort:'downloads',max:2,count:5});\
+                var d=Freesound('query=kick&sort=rating_desc&filter=duration:[0 TO .25]',{count:2});\
+                if(a.length!==1||a.maxVoices!==3||c.length!==5||d.length!==2)throw Error('bank');".into(),".".into()).unwrap();
+    let program = finish(&mut worker).unwrap().program;
+    assert_eq!(program.remote_samples.len(), 4);
+    assert!(
+        program
+            .audio
+            .iter()
+            .any(|command| matches!(command, AudioCommand::SampleTicket { ticket: 1, .. }))
+    );
+    assert!(
+        !program
+            .audio
+            .iter()
+            .any(|command| matches!(command, AudioCommand::SampleSlot { .. }))
+    );
+    for source in [
+        "Freesound({query:'beat',count:50})",
+        "Freesound(0)",
+        "Freesound('query=kick&token=secret')",
+        "Freesound({query:'kick',max:11})",
+        "Freesound[3]('kick',{voices:2})",
+    ] {
+        worker.submit(source.into(), ".".into()).unwrap();
+        assert!(finish(&mut worker).is_err(), "{source}");
+    }
+}
 #[test]
 fn isolated_worker_serializes_native_video_without_a_javascript_frame_handler() {
     let mut worker = ready();

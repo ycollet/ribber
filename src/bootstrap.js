@@ -2147,7 +2147,7 @@ Graphics=__ribberGuard(Graphics,"Graphics");
 var camera=Graphics.camera;
 Gibber=__ribberGuard(Gibber,"Gibber");
 for(const [name,maximum] of Object.entries({Synth:2,Monosynth:2,FM:2,PolySynth:2,PolyFM:2,PolyMono:2,
-  Sine:1,Pluck:1,Conga:1,PolyConga:1,Kick:2,Snare:2,Hat:1,Drums:1,Sampler:2,
+  Sine:1,Pluck:1,Conga:1,PolyConga:1,Kick:2,Snare:2,Hat:1,Drums:1,Sampler:2,Freesound:2,
   Delay:2,Reverb:2,Freeverb:2,Filter:1,Distortion:2,BitCrusher:1,Bus2:2,Pattern:1,Euclid:3,lfo:5,sine:3,gen:1,cycle:1,beats:1,
   phasor:3,accum:3,noise:0,sah:3,btof:1,btos:1,stob:1,mstos:1,btoms:1,ms:1,samples:1,time:1,Material:6,Vec3:3,Light:2,Background:1,Fog:2,Blur:1,Invert:1,Sphere:1,Box:3,
   Torus:2,Torus82:2,Plane:2,Twist:2,Repeat:2,Julia:1,Mandelbulb:1,Texture:2,RoundUnion:3,RoundIntersection:3,StairsUnion2:18,

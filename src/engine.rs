@@ -763,6 +763,16 @@ pub enum AudioCommand {
         index: usize,
         data: Arc<SampleData>,
     },
+    SampleTicket {
+        id: usize,
+        ticket: u64,
+    },
+    RemoteSampleSlot {
+        id: usize,
+        index: usize,
+        ticket: u64,
+        data: Arc<SampleData>,
+    },
     Note {
         id: usize,
         degree: i32,
@@ -1350,6 +1360,7 @@ fn poly_blep(phase: f64, step: f64) -> f64 {
 
 #[derive(Clone)]
 struct SynthSlot {
+    waiting_samples: bool,
     config: SynthConfig,
     voices: [Voice; MAX_VOICES],
     next_voice: usize,
@@ -1368,6 +1379,7 @@ struct SynthSlot {
 impl Default for SynthSlot {
     fn default() -> Self {
         Self {
+            waiting_samples: false,
             config: SynthConfig::default(),
             voices: [Voice::default(); MAX_VOICES],
             next_voice: 0,
@@ -1397,6 +1409,7 @@ impl SynthSlot {
         self.config.filter = true;
     }
     fn reset(&mut self, config: SynthConfig) {
+        self.waiting_samples = false;
         self.config = config;
         self.voices.fill(Voice::default());
         self.next_voice = 0;
@@ -1423,6 +1436,9 @@ impl SynthSlot {
         velocity: f64,
         values: crate::voices::Values,
     ) {
+        if self.waiting_samples {
+            return;
+        }
         let config = values.config(self.config);
         let gate = values.get(Parameter::Hold).unwrap_or(gate);
         let gate = if config.use_adsr {
@@ -1999,6 +2015,7 @@ impl Effect {
 }
 
 pub struct Engine {
+    sample_tickets: [u64; MAX_SYNTHS],
     callback_epochs: [u64; MAX_SYNTHS],
     callback_epoch: u64,
     sample_rate: f64,
@@ -2068,6 +2085,7 @@ impl Engine {
             .map_err(|_| "Cannot initialize the fixed effect slots")?;
         Ok(Self {
             callback_epochs: [0; MAX_SYNTHS],
+            sample_tickets: [0; MAX_SYNTHS],
             callback_epoch: 0,
             sample_rate: f64::from(sample_rate),
             bpm: 120.0,
@@ -2113,6 +2131,7 @@ impl Engine {
     }
     pub fn emergency_stop(&mut self) {
         self.callback_epochs.fill(0);
+        self.sample_tickets.fill(0);
         self.analysis.reset();
         self.inspections.reset();
         self.signal_routes.fill(None);
@@ -2120,6 +2139,7 @@ impl Engine {
         self.patterns.reset();
         self.voice_controls.reset();
         for synth in self.synths.iter_mut() {
+            synth.waiting_samples = false;
             synth.pending = None;
             synth.voices.fill(Voice::default());
             synth.routes = Routes::default();
@@ -2742,6 +2762,7 @@ impl Engine {
             AudioCommand::Transport(running) => self.running = running,
             AudioCommand::Volume(volume) => self.volume = volume,
             AudioCommand::Create { id, config } => {
+                self.sample_tickets[id] = 0;
                 self.callback_epoch = self.callback_epoch.wrapping_add(1).max(1);
                 self.callback_epochs[id] = self.callback_epoch;
                 if let Some(signal) = config.custom_signal {
@@ -2813,6 +2834,29 @@ impl Engine {
             }
             AudioCommand::Sample { id, ref data } => {
                 self.synths[id].samples[0] = Some(data.clone())
+            }
+            AudioCommand::SampleTicket { id, ticket } => {
+                if id >= MAX_SYNTHS || ticket == 0 {
+                    return Err("Invalid remote sample ticket");
+                }
+                self.sample_tickets[id] = ticket;
+                self.synths[id].waiting_samples = true;
+            }
+            AudioCommand::RemoteSampleSlot {
+                id,
+                index,
+                ticket,
+                ref data,
+            } => {
+                if id >= MAX_SYNTHS || index >= 8 {
+                    return Err("Invalid remote sample slot");
+                }
+                if ticket != 0 && self.sample_tickets[id] == ticket {
+                    self.synths[id].samples[index] = Some(data.clone());
+                    if index == 0 {
+                        self.synths[id].waiting_samples = false;
+                    }
+                }
             }
             AudioCommand::SampleSlot {
                 id,
@@ -2936,6 +2980,7 @@ impl Engine {
                 }
             }
             AudioCommand::Dispose { id } => {
+                self.sample_tickets[id] = 0;
                 self.callback_epochs[id] = 0;
                 self.analysis.clear_source(id, false);
                 self.inspections.invalidate(id, false);
@@ -3833,6 +3878,56 @@ impl Engine {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn remote_sample_tickets_reject_replaced_disposed_and_cleared_instruments() {
+        let mut engine = engine_with_rate(
+            "var s=Sampler('https://example.invalid/t28.wav');s.trigger(1);",
+            8000,
+        );
+        assert!((0..100).all(|_| engine.next_frame().iter().all(|v| *v == 0.0)));
+        let data = Arc::new(SampleData {
+            sample_rate: 8000,
+            samples: vec![0.5; 64].into_boxed_slice(),
+        });
+        let attach = |ticket| AudioCommand::RemoteSampleSlot {
+            id: 0,
+            index: 0,
+            ticket,
+            data: data.clone(),
+        };
+        engine.apply(attach(2)).unwrap();
+        assert!(engine.synths[0].samples[0].is_none());
+        engine.apply(attach(1)).unwrap();
+        assert!(engine.synths[0].samples[0].is_some());
+        assert!(engine.next_frame().iter().all(|v| *v == 0.0));
+        engine
+            .apply(AudioCommand::Trigger {
+                id: 0,
+                velocity: 1.0,
+            })
+            .unwrap();
+        assert!((0..100).any(|_| engine.next_frame().iter().any(|v| v.abs() > 0.01)));
+        engine
+            .apply(AudioCommand::Create {
+                id: 0,
+                config: SynthConfig::default(),
+            })
+            .unwrap();
+        engine.apply(attach(1)).unwrap();
+        assert!(engine.synths[0].samples[0].is_none());
+        engine
+            .apply(AudioCommand::SampleTicket { id: 0, ticket: 3 })
+            .unwrap();
+        engine.apply(AudioCommand::Dispose { id: 0 }).unwrap();
+        engine.apply(attach(3)).unwrap();
+        assert!(engine.synths[0].samples[0].is_none());
+        engine
+            .apply(AudioCommand::SampleTicket { id: 0, ticket: 4 })
+            .unwrap();
+        engine.apply(AudioCommand::Clear).unwrap();
+        engine.apply(attach(4)).unwrap();
+        assert!(engine.synths[0].samples[0].is_none());
+    }
     #[test]
     fn t21_native_tidal_events_match_pinned_positions_and_fractional_controls() {
         let mut engine = engine_with_rate(

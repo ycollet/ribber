@@ -284,8 +284,9 @@ impl AudioOutput {
             return Ok(());
         }
         let incoming = commands.iter().filter_map(|command| {
-            if let AudioCommand::Sample { data, .. } | AudioCommand::SampleSlot { data, .. } =
-                command
+            if let AudioCommand::Sample { data, .. }
+            | AudioCommand::SampleSlot { data, .. }
+            | AudioCommand::RemoteSampleSlot { data, .. } = command
             {
                 Some(data)
             } else {

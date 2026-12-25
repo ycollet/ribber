@@ -19,6 +19,7 @@ pub mod patterns;
 mod percussion;
 pub mod preload;
 pub mod random;
+pub mod remote_samples;
 mod sampler;
 pub mod scripting;
 pub mod sequencing;

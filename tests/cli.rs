@@ -5,6 +5,49 @@ fn cli() -> Command {
 }
 
 #[test]
+fn remote_cli_requires_cache_or_explicit_approval() {
+    let directory = tempfile::tempdir().unwrap();
+    let script = directory.path().join("remote.js");
+    fs::write(
+        &script,
+        "Sampler('https://example.invalid/t28.wav').trigger(1)",
+    )
+    .unwrap();
+    for command in ["check", "render"] {
+        let mut process = cli();
+        process
+            .env("RIBBER_SAMPLE_CACHE", directory.path().join("cache"))
+            .arg(command)
+            .arg(&script);
+        if command == "render" {
+            process
+                .arg("--output")
+                .arg(directory.path().join("remote.wav"));
+        }
+        let output = process.output().unwrap();
+        assert!(!output.status.success());
+        assert!(String::from_utf8_lossy(&output.stderr).contains("never downloads"));
+    }
+    let output = cli()
+        .args(["samples", "4048", "--cache"])
+        .arg(directory.path().join("cache"))
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("explicit approval"));
+    assert!(!directory.path().join("remote.wav").exists());
+    assert!(!directory.path().join("cache").exists());
+    let output = cli()
+        .env_remove("FREESOUND_API_KEY")
+        .args(["samples", "4048", "--allow-network", "--cache"])
+        .arg(directory.path().join("cache"))
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("FREESOUND_API_KEY outside scripts"));
+}
+
+#[test]
 fn native_video_examples_validate_through_the_isolated_cli_worker() {
     for name in ["native-p5.js", "native-hydra.js"] {
         let output = cli()

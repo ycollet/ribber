@@ -31,6 +31,21 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
+    /// Prepare licensed remote samples for offline scripts.
+    Samples {
+        /// A HTTPS URL, numeric Freesound ID, text query, or JSON options.
+        source: String,
+        #[arg(long)]
+        allow_network: bool,
+        #[arg(long)]
+        allow_noncommercial: bool,
+        #[arg(long, value_enum)]
+        license: Option<ribber::remote_samples::License>,
+        #[arg(long, default_value = "")]
+        author: String,
+        #[arg(long)]
+        cache: Option<PathBuf>,
+    },
     /// Evaluate and validate a script without opening a window or audio device.
     Check { script: PathBuf },
 
@@ -49,6 +64,43 @@ fn run(cli: Cli) -> Result<(), String> {
         return worker::serve();
     }
     match cli.command {
+        Some(Command::Samples {
+            source,
+            allow_network,
+            allow_noncommercial,
+            license,
+            author,
+            cache,
+        }) => {
+            use ribber::remote_samples::{Approval, Cache, Fetcher, Query};
+            let query = if source.contains("://") {
+                Query::Url { url: source }
+            } else {
+                ribber::remote_samples::freesound(
+                    serde_json::from_str(&source).unwrap_or(serde_json::Value::String(source)),
+                    serde_json::json!({}),
+                )?
+            };
+            let cache = Cache::new(cache.unwrap_or_else(Cache::default_path));
+            let (record, _) = Fetcher::new(cache).fetch(
+                &query,
+                &Approval {
+                    network: allow_network,
+                    noncommercial: allow_noncommercial,
+                    license,
+                    author,
+                },
+                &AtomicBool::new(false),
+                |text| println!("{text}"),
+            )?;
+            for asset in record.assets {
+                println!(
+                    "{} | {} | {} | {}",
+                    asset.name, asset.author, asset.source, asset.license_url
+                );
+            }
+            Ok(())
+        }
         Some(Command::Check { script }) => {
             let source = editor::read_script(&script)?;
             let executable = std::env::current_exe()
@@ -58,6 +110,9 @@ fn run(cli: Cli) -> Result<(), String> {
                 source,
                 script.parent().unwrap_or(std::path::Path::new(".")).into(),
             )?;
+            if !program.remote_samples.is_empty() {
+                return Err("Uncached remote samples require editor approval or `ribber samples SOURCE --allow-network`; check never downloads".into());
+            }
             for (error, message) in &program.logs {
                 if *error {
                     eprintln!("{message}");
@@ -89,6 +144,9 @@ fn run(cli: Cli) -> Result<(), String> {
                 script.parent().unwrap_or(std::path::Path::new(".")).into(),
             )?;
             let mut engine = Engine::new(48_000)?;
+            if !program.remote_samples.is_empty() {
+                return Err("Uncached remote samples require editor approval or `ribber samples SOURCE --allow-network`; render never downloads".into());
+            }
             for command in program.audio {
                 engine.apply(command)?;
             }

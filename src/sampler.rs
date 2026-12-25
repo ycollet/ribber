@@ -90,7 +90,53 @@ pub(crate) fn register(context: &mut Context) -> Result<(), String> {
                 Ok(JsValue::from(JsString::from(result)))
             }),
         )
-        .map_err(|error| format!("Cannot initialize sample loading: {error}"))
+        .map_err(|error| format!("Cannot initialize sample loading: {error}"))?;
+    context
+        .register_global_builtin_callable(
+            js_string!("__ribberRemoteSamples"),
+            3,
+            NativeFunction::from_fn_ptr(|_, args, context| {
+                let text = |index: usize, context: &mut Context| {
+                    args.get(index)
+                        .ok_or_else(|| {
+                            JsNativeError::typ()
+                                .with_message("Remote sample arguments are required")
+                        })?
+                        .to_string(context)
+                        .map(|v| v.to_std_string_escaped())
+                };
+                let source = text(0, context)?;
+                let options = text(1, context)?;
+                let kind = text(2, context)?;
+                let parse = |value: &str| {
+                    serde_json::from_str::<serde_json::Value>(value)
+                        .map_err(|e| JsNativeError::typ().with_message(e.to_string()))
+                };
+                let query = if kind == "url" {
+                    crate::remote_samples::Query::Url {
+                        url: parse(&source)?
+                            .as_str()
+                            .ok_or_else(|| JsNativeError::typ().with_message("URL must be text"))?
+                            .into(),
+                    }
+                } else {
+                    crate::remote_samples::freesound(parse(&source)?, parse(&options)?)
+                        .map_err(|e| JsNativeError::typ().with_message(e))?
+                };
+                query
+                    .validate()
+                    .map_err(|e| JsNativeError::typ().with_message(e))?;
+                let cached = crate::remote_samples::Cache::default_cache()
+                    .lookup(&query)
+                    .map_err(|e| JsNativeError::typ().with_message(e))?;
+                let files = cached.map(|(_, paths)| paths);
+                let result =
+                    serde_json::to_string(&serde_json::json!({"query":query,"files":files}))
+                        .map_err(|e| JsNativeError::typ().with_message(e.to_string()))?;
+                Ok(JsValue::from(JsString::from(result)))
+            }),
+        )
+        .map_err(|e| format!("Cannot initialize remote sample cache: {e}"))
 }
 
 pub(crate) fn set_base_dir(context: &Context, path: PathBuf) {

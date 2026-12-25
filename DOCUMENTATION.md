@@ -234,8 +234,8 @@ It decodes samples outside the interface and audio threads.
 Relative sample paths resolve beside the opened script.
 Unsaved/bundled scripts resolve paths against the working directory.
 For example, `Sampler("kick.wav").trigger(1)` plays a sample beside your saved script.
-Other codecs and browser addresses are unsupported.
-For example, `Sampler("https://example.com/drum.wav")` reports disabled network loading.
+Local files require WAV; remote sources use the optional workflow below.
+For example, `Sampler("https://example.com/drum.wav")` asks before downloading an uncached sample.
 Files require one or two channels, 8000–384000 Hz, and two frames through ten seconds.
 For example, a mono 8000 Hz WAV containing one second of audio is valid.
 Ribber decodes every requested file before publishing a sampler handle.
@@ -288,6 +288,88 @@ Ribber interpolates samples and converts file rates to the output device's sampl
 For example, an 8000 Hz WAV plays at normal speed on a 48000 Hz device when both rates equal `1`.
 Named upstream sample catalogs remain separate work.
 For example, `Sampler("cr7030")` requires your own local directory with that name.
+
+### Optional remote samples
+
+The default workflow stays offline and needs no credentials.
+For example, `Sampler("kick.wav").note(1)` uses your own licensed local WAV.
+Uncached remote constructors request approval in the editor; they never download inside JavaScript evaluation or audio rendering.
+For example, `Sampler("https://example.com/kick.wav")` asks for network approval, its license, and its author.
+Closing the approval window denies access and logs an error.
+For example, choose **Deny** to keep your current audio session running without the new sample.
+The editor permits four pending requests and one active download.
+For example, cancel an active request before approving another.
+
+Freesound accepts IDs, text, options, and bounded raw queries:
+
+```javascript
+var a = Freesound(4048);
+var b = Freesound("crickets");
+var c = Freesound[2]({query:"atari -loop",sort:"downloads",max:2,count:5});
+var d = Freesound("query=kick&sort=rating_desc&filter=duration:[0 TO .25]",{count:2});
+```
+
+Simple text queries default to one single-event sound, at most half a second.
+For example, `{query:"drums",single:false,filename:false,max:5,count:2}` permits longer recordings.
+Banks contain one to eight sounds; voice shorthand permits one to eight voices.
+For example, `Freesound({query:"beat",count:50})` reports a limit error instead of clipping the bank.
+Search text permits 256 bytes; raw queries permit 1024 bytes and only `query`, `sort`, and `filter`.
+For example, authentication parameters in a raw query produce an error.
+Set `FREESOUND_API_KEY` in the native process environment, never in scripts.
+For example, launch Ribber from a shell that already provides your registered API key.
+Ribber uses preview audio; original downloads and their OAuth authentication are outside this scope.
+See [Freesound authentication and downloads](https://freesound.org/docs/api/overview.html).
+Freesound provides free API access for noncommercial purposes; commercial API use requires a separate agreement.
+For example, review [Freesound API terms](https://freesound.org/docs/api/terms_of_use.html) before distributing a commercial integration.
+
+Prepare the exact query through the shared native downloader:
+
+```sh
+ribber samples '{"query":"kick","count":2,"max":1,"single":false}' --allow-network
+ribber check examples/remote-samples.js
+ribber samples 'https://example.com/kick.wav' --allow-network --license cc-by --author 'Example creator'
+```
+
+The first command prepares `examples/remote-samples.js`; the second checks it entirely offline.
+Run `ribber samples SOURCE` without network approval to inspect an existing cache entry and its attribution.
+For example, `ribber samples 4048` prints the cached sound's creator, source, and license.
+The cache defaults to `$HOME/.ribber/sample-cache`; `RIBBER_SAMPLE_CACHE` overrides its location.
+For example, launch both preparation and Ribber with `RIBBER_SAMPLE_CACHE=/path/to/cache`.
+The preparation command also accepts `--cache /path/to/cache`.
+`check` and `render` reject uncached requests and never download.
+For example, prepare your query before `ribber render script.js --output mix.wav`.
+
+Creative Commons Zero (CC0) permits reuse without required attribution.
+Creative Commons Attribution (CC BY) requires creator attribution and the original license.
+For example, preserve the manifest's creator, source link, license link, and conversion notice when sharing a CC BY sample.
+Creative Commons Attribution Noncommercial (CC BY-NC) also prohibits commercial use without separate permission.
+For example, enable the editor's noncommercial checkbox or pass `--allow-noncommercial` for an eligible project.
+Other licenses fail explicitly; samples do not inherit Ribber's MIT license.
+See [Freesound licensing guidance](https://freesound.org/help/faq/).
+
+Remote decoding supports WAV, MP3, Ogg Vorbis, and FLAC.
+For example, a supported stereo preview becomes a mono floating-point WAV in the licensed cache.
+Decoder components use Mozilla Public License 2.0; Ribber's own code remains MIT.
+For example, packages include decoder notices and link to [Symphonia's source](https://crates.io/crates/symphonia/0.5.5).
+Files permit ten seconds, 8000–384000 Hz, and eight MiB before and after decoding.
+For example, a longer recording fails without publishing a cache manifest.
+Banks permit 32 MiB; the cache permits 512 MiB and 4096 entries per directory.
+Requests use a 30-second work deadline and ten-second network timeouts; cancellation stops attachment immediately.
+For example, canceling never attaches an already queued completion to a replacement instrument.
+Unavailable services, invalid credentials, unsupported licenses, and missing cached assets produce explicit errors.
+For example, repeat preparation with `--allow-network` to repair a missing or corrupt cached sample.
+Redirects are unsupported; provide the final public HTTPS address.
+
+Pending samplers expose the requested `.length`, but their `.files` array stays empty.
+For example, a pending two-sample bank allows `drums.pick.seq([0,1],1/4)`.
+Pending triggers stay silent and do not replay after loading.
+For example, keep a sequence running or trigger again after the editor reports successful loading.
+Reevaluating the constructor loads cached files offline and exposes their paths in `.files`.
+For example, rerun `var drums=Freesound("kick")` after preparation.
+Use local WAV paths instead of the upstream browser server, browser console, and cross-origin access instructions.
+For example, replace `Sampler("http://127.0.0.1:8080/kick.wav")` with `Sampler("kick.wav")`.
+The pinned Freesound tutorial still exceeds eight sounds in its raw-query section.
+For example, adapt its ten-sample request to `count:2` and use valid pick indices.
 
 ### Effect chains and stereo buses
 
@@ -1601,7 +1683,7 @@ Use `kick.__out` or FFT getters for current analysis.
 
 The complete unchanged `mapping.js` now validates.
 Native tests verify thirteen unchanged selections across mappings, textures, FFT, and numeric outputs.
-Hydra, p5, and remote Freesound integrations remain separate tasks.
+Native Hydra and p5 alternatives work; remote Freesound samples require the optional licensed workflow.
 
 ## Native console and object inspection
 
@@ -1908,9 +1990,9 @@ Fractal geometry also applies these safety limits when you select ordinary quali
 For example, `Mandelbulb().render("fractal.high",false)` selects a detailed, static preview.
 `Graphics.quality = "fractal.low"` selects the same bounded settings.
 Selecting ordinary quality removes the fractal preset: `julia.render("high")`.
-Native procedural textures work; external sample loading remains T28 work.
+Native procedural textures work; optional external samples require explicit download approval.
 The unchanged graphics introduction and lighting tutorials now validate completely.
-The fractal demonstration's geometry selection works, but its Freesound request still blocks the complete script.
+The fractal demonstration requests random indices 0–14 from a one-sample bank, which blocks the complete script.
 
 ### Procedural textures and shared handles
 
@@ -2453,7 +2535,7 @@ T09 adds nine unchanged scale, tuning, Roman-suffix, and pitch-entry selections.
 T11 adds nine selections for mutable arpeggios, waveform-first LFOs, additive modulation, noise, and sample-and-hold.
 T12 adds eleven selections for weighted patterns, immediate sampling, random generators, chords, and envelope controls.
 Random checks use seed `42` without changing the pinned source.
-For example, the seeded whole `random.js` check reaches its unsupported Freesound call at line `76`.
+For example, the seeded whole `random.js` check rejects its fifty-sample Freesound request at line `76`.
 The whole Monosynth and envelope tutorials now validate.
 For example, `arpeggio-native-degree-limit` records the preserved 28-degree bound.
 The cases distinguish supported behavior, known gaps, and blocked sections.

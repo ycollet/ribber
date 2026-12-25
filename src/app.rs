@@ -134,6 +134,8 @@ pub struct App {
     callback_logs: u64,
     controls: crate::controls::Controls,
     preload: crate::preload::Preload,
+    downloads: crate::remote_samples::Downloads,
+    sample_approval: crate::remote_samples::Approval,
     execution_timing: crate::controls::Timing,
     scheduled: Option<Box<ScheduledProgram>>,
     worker: Option<Worker>,
@@ -178,6 +180,8 @@ impl App {
             callback_logs: 0,
             controls: crate::controls::Controls::default(),
             preload: crate::preload::Preload::default(),
+            downloads: crate::remote_samples::Downloads::default(),
+            sample_approval: crate::remote_samples::Approval::default(),
             execution_timing: crate::controls::Timing::Immediate,
             scheduled: None,
             worker: Some(Worker::spawn(&executable)?),
@@ -298,6 +302,8 @@ impl App {
         )
     }
     fn reset(&mut self) {
+        self.downloads.cancel();
+        self.sample_approval = crate::remote_samples::Approval::default();
         self.callback_logs = 0;
         self.scheduled = None;
         self.execution_timing = crate::controls::Timing::Immediate;
@@ -482,6 +488,11 @@ impl App {
             return;
         }
         self.world = staged.unwrap();
+        for request in program.remote_samples {
+            if let Err(error) = self.downloads.enqueue(request) {
+                self.log(true, error);
+            }
+        }
         self.world
             .set_signal_snapshot(self.audio.as_ref().and_then(AudioOutput::signal_snapshot));
         self.has_onframe = program.has_onframe;
@@ -746,6 +757,91 @@ impl App {
                 });
             });
         self.preload.asking &= open;
+    }
+
+    fn sample_consent(&mut self, ctx: &egui::Context) {
+        if let Some(result) = self.downloads.poll() {
+            match result {
+                Ok((request, data)) => {
+                    let commands = data
+                        .into_iter()
+                        .enumerate()
+                        .map(
+                            |(index, data)| crate::engine::AudioCommand::RemoteSampleSlot {
+                                id: request.id,
+                                index,
+                                ticket: request.ticket,
+                                data,
+                            },
+                        )
+                        .collect::<Vec<_>>();
+                    let result = self
+                        .audio
+                        .as_mut()
+                        .ok_or_else(|| {
+                            "Audio unavailable; cached samples can load after Retry audio"
+                                .to_string()
+                        })
+                        .and_then(|audio| audio.send(&commands));
+                    match result {
+                        Ok(()) => self.log(
+                            false,
+                            format!(
+                                "Loaded {}. Trigger it again or keep its sequence running.",
+                                request.query.label()
+                            ),
+                        ),
+                        Err(error) => self.log(true, error),
+                    }
+                }
+                Err(error) => self.log(true, error),
+            }
+            self.sample_approval = crate::remote_samples::Approval::default();
+        }
+        if self.downloads.active.is_some() {
+            egui::Window::new("Sample download")
+                .collapsible(false)
+                .show(ctx, |ui| {
+                    ui.label(&self.downloads.progress);
+                    if ui.button("Cancel downloads").clicked() {
+                        self.downloads.cancel();
+                    }
+                });
+            ctx.request_repaint_after(std::time::Duration::from_millis(50));
+        } else if let Some(request) = self.downloads.pending.first().cloned() {
+            let mut open = true;
+            let mut deny = false;
+            let mut download = false;
+            egui::Window::new("Approve remote samples?")
+                .collapsible(false)
+                .open(&mut open)
+                .show(ctx, |ui| {
+                ui.label(request.query.label());
+                ui.label("Download licensed audio into the local cache. This approval applies only to this request.");
+                ui.checkbox(&mut self.sample_approval.noncommercial, "Allow CC BY-NC samples for noncommercial use");
+                if matches!(request.query, crate::remote_samples::Query::Url { .. }) {
+                    ui.label("Confirm the source license and author before downloading.");
+                    for license in [crate::remote_samples::License::Cc0, crate::remote_samples::License::CcBy, crate::remote_samples::License::CcByNc] {
+                        ui.radio_value(&mut self.sample_approval.license, Some(license), format!("{license:?}"));
+                    }
+                    ui.text_edit_singleline(&mut self.sample_approval.author);
+                } else {
+                    ui.label("Authentication uses FREESOUND_API_KEY outside scripts. Previews do not require OAuth.");
+                }
+                ui.horizontal(|ui| {
+                    download=ui.button("Download once").clicked();
+                    deny=ui.button("Deny").clicked();
+                });
+            });
+            if deny || !open {
+                self.downloads.pending.remove(0);
+                self.sample_approval = crate::remote_samples::Approval::default();
+                self.log(true, "Remote sample access denied; sampler remains silent.");
+            } else if download {
+                self.sample_approval.network = true;
+                self.downloads.start(self.sample_approval.clone());
+            }
+        }
     }
 
     fn show_editor(&mut self, ui: &mut egui::Ui, shortcut: bool) -> (Option<String>, usize) {
@@ -1174,6 +1270,7 @@ impl eframe::App for App {
         let (selection, selection_line) = self.show_workspace(ui, clock.seconds as f32, shortcut);
         self.help.show(ctx);
         self.preload_consent(ctx);
+        self.sample_consent(ctx);
         let clock = self.clock();
         if run_all || shortcut {
             if !ready {
@@ -1281,6 +1378,41 @@ mod tests {
     use super::*;
 
     #[test]
+    fn remote_download_failures_do_not_reset_the_live_scene() {
+        let ctx = egui::Context::default();
+        let mut app = app(&ctx);
+        let mut runtime = crate::scripting::Runtime::new().unwrap();
+        let initial = runtime.evaluate("Sphere().render();").unwrap();
+        app.world = app
+            .stage(&initial.graphics, ClockSnapshot::default())
+            .unwrap();
+        let directory = tempfile::tempdir().unwrap();
+        app.downloads
+            .enqueue(crate::remote_samples::Request {
+                id: 0,
+                ticket: 1,
+                query: crate::remote_samples::Query::Url {
+                    url: format!(
+                        "https://example.invalid/{}.wav",
+                        directory.path().file_name().unwrap().to_string_lossy()
+                    ),
+                },
+            })
+            .unwrap();
+        app.downloads
+            .start(crate::remote_samples::Approval::default());
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while app.downloads.active.is_some() {
+            let _ = ctx.run_ui(egui::RawInput::default(), |ui| app.sample_consent(ui.ctx()));
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert_eq!(app.world.scene.nodes.len(), 1);
+        assert!(!app.console.entries.is_empty());
+        assert!(app.worker.is_none());
+    }
+
+    #[test]
     fn native_video_runtime_errors_do_not_reset_the_live_session() {
         let ctx = egui::Context::default();
         let mut app = app(&ctx);
@@ -1304,6 +1436,8 @@ mod tests {
             callback_logs: 0,
             controls: crate::controls::Controls::default(),
             preload: crate::preload::Preload::default(),
+            downloads: crate::remote_samples::Downloads::default(),
+            sample_approval: crate::remote_samples::Approval::default(),
             execution_timing: crate::controls::Timing::Immediate,
             scheduled: None,
             worker: None,

@@ -24,6 +24,7 @@ fn default_drum_kit_size() -> usize {
 }
 
 pub struct Program {
+    pub remote_samples: Vec<crate::remote_samples::Request>,
     pub audio: Vec<AudioCommand>,
     pub graphics: Vec<GraphicsCommand>,
     pub scene: Option<Scene>,
@@ -264,6 +265,9 @@ pub enum ScriptCommand {
         path: PathBuf,
         #[serde(skip)]
         data: Option<Arc<SampleData>>,
+    },
+    RemoteSample {
+        request: crate::remote_samples::Request,
     },
     Note {
         id: usize,
@@ -797,6 +801,7 @@ impl Program {
             ));
         }
         let mut program = Self {
+            remote_samples: Vec::new(),
             audio: Vec::new(),
             graphics: Vec::new(),
             scene: None,
@@ -1280,6 +1285,22 @@ impl Program {
                         id: slot,
                         data: load_sample(&path)?,
                     })
+                }
+                ScriptCommand::RemoteSample { request } => {
+                    id(request.id, MAX_SYNTHS, "Synth")?;
+                    request.query.validate()?;
+                    if request.ticket == 0
+                        || request.ticket > 9_007_199_254_740_991
+                        || program.remote_samples.len() >= 4
+                    {
+                        return Err("Remote sample requests require valid tickets and at most four pending banks".into());
+                    }
+                    let command = AudioCommand::SampleTicket {
+                        id: request.id,
+                        ticket: request.ticket,
+                    };
+                    program.remote_samples.push(request);
+                    Some(command)
                 }
                 ScriptCommand::SampleSlot {
                     id: slot,
