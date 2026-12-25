@@ -24,6 +24,7 @@ mod sampler;
 pub mod scripting;
 pub mod sequencing;
 pub mod signals;
+pub mod soundfont;
 mod syntax;
 pub mod texture;
 pub mod tidal;

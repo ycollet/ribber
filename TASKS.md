@@ -750,10 +750,10 @@ Previously cached, licensed samples can work offline.
 
 ### T29: Decide native sound bank support
 
-- [ ] Decide supported sound bank formats and a native playback strategy.
-- [ ] Review bank licenses and distribution/download sizes.
-- [ ] Add instrument/bank selection, loading, listing, decay units, and polyphonic playback if accepted.
-- [ ] Review the twenty-voice piano request without silently clipping voice counts.
+- [x] Decide supported sound bank formats and a native playback strategy.
+- [x] Review bank licenses and distribution/download sizes.
+- [x] Add instrument/bank selection, loading, listing, decay units, and polyphonic playback if accepted.
+- [x] Review the twenty-voice piano request without silently clipping voice counts.
 
 **Example:** `Soundfont('Acoustic Grand Piano', {bank:4})`.
 The tutorial names Asprin, Chaos, FluidR3, GeneralUserGS, and JCLive banks.
@@ -761,6 +761,13 @@ These assets are not automatically covered by Ribber's MIT license.
 **Acceptance:** licensed local banks play offline and expose bounded loading and voice behavior.
 **Evidence:** [soundfont.js], [temporalrecursion.js].
 **Dependencies:** T02, T07, T14, T16, T30.
+
+**Completed:** Licensed local 16-bit SF2 banks use shared immutable data and Ribber's existing native voices.
+Catalog selection, direct files, preset listing, loading, seconds-based decay, and one through eight voices work offline.
+Twenty-voice requests fail before loading; banks remain separately licensed and unbundled.
+Documentation records bank sizes, license findings, resource bounds, and incomplete SF2 synthesis features.
+Synthetic-bank tests cover native playback, worker isolation, offline rendering, and allocation-free rendering on a 128 KiB stack.
+Unchanged tutorial selections pass with local test banks; original source defects remain separately recorded.
 
 ### T30: Separate source defects and update native tutorial guidance
 

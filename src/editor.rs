@@ -133,6 +133,8 @@ pub const COMPLETIONS: &[&str] = &[
     "Sampler({files:[\"kick.wav\",\"snare.wav\"]})",
     "Sampler.list(\"samples\")",
     "Freesound({query:\"kick\",count:2,max:1})",
+    "Soundfont(\"Acoustic Grand Piano\",{bank:0})",
+    "Soundfont.list()",
     "Delay({time:0.25,feedback:0.4})",
     "Reverb(\"space\")",
     "Filter({cutoff:1200})",
@@ -723,9 +725,8 @@ fn receiver_kind<'a>(source: &str, receiver: &'a str) -> &'a str {
             .unwrap_or("");
         match name {
             "Synth" | "Sine" | "FM" | "Monosynth" | "Pluck" | "Kick" | "Hat" | "Snare"
-            | "Sampler" | "Freesound" | "Clap" | "Conga" | "PolySynth" | "PolyFM" | "PolyMono" => {
-                "instrument"
-            }
+            | "Sampler" | "Freesound" | "Soundfont" | "Clap" | "Conga" | "PolySynth" | "PolyFM"
+            | "PolyMono" => "instrument",
             "Drums" | "EDrums" => "kit",
             "Bus2" | "Delay" | "Reverb" | "Freeverb" | "Filter" | "Distortion" | "BitCrusher" => {
                 "effect"

@@ -9,6 +9,38 @@ use std::{
     time::{Duration, Instant},
 };
 
+#[path = "common/soundfont.rs"]
+mod soundfont_fixture;
+
+#[test]
+fn isolated_worker_prepares_local_soundfonts_and_reuses_loaded_handles() {
+    let directory = tempfile::tempdir().unwrap();
+    soundfont_fixture::create(directory.path());
+    let mut worker = ready();
+    let mut engine = Engine::new(8000).unwrap();
+    for source in [
+        "var piano=Soundfont(0,{bank:4});piano.chord.seq([0,2,4],1/16);",
+        "piano.load('Timpani',3);piano.note(0);",
+    ] {
+        worker
+            .submit(source.into(), directory.path().into())
+            .unwrap();
+        for command in finish(&mut worker).unwrap().program.audio {
+            engine.apply(command).unwrap();
+        }
+        assert!((0..1000).any(|_| engine.next_frame()[0].abs() > 0.01));
+    }
+    worker
+        .submit("Soundfont({maxVoices:20})".into(), directory.path().into())
+        .unwrap();
+    assert!(
+        finish(&mut worker)
+            .err()
+            .unwrap()
+            .contains("one to eight voices")
+    );
+}
+
 fn ready() -> Worker {
     let mut worker = Worker::spawn(Path::new(env!("CARGO_BIN_EXE_ribber"))).unwrap();
     while !worker.ready() {

@@ -269,6 +269,12 @@ pub enum ScriptCommand {
     RemoteSample {
         request: crate::remote_samples::Request,
     },
+    Soundfont {
+        id: usize,
+        spec: Option<crate::soundfont::Spec>,
+        #[serde(skip)]
+        data: Option<Arc<crate::soundfont::Instrument>>,
+    },
     Note {
         id: usize,
         value: i32,
@@ -811,6 +817,7 @@ impl Program {
         };
         let mut last_camera = None;
         let mut camera_target_changed = false;
+        let mut soundfonts = crate::soundfont::Budget::default();
         for command in commands {
             let audio = match command {
                 ScriptCommand::Performance {
@@ -1285,6 +1292,22 @@ impl Program {
                         id: slot,
                         data: load_sample(&path)?,
                     })
+                }
+                ScriptCommand::Soundfont {
+                    id: slot,
+                    spec,
+                    data,
+                } => {
+                    id(slot, MAX_SYNTHS, "Synth")?;
+                    let data = match (data, spec) {
+                        (Some(data), _) => Some(data),
+                        (None, Some(spec)) => Some(crate::soundfont::prepare(&spec)?),
+                        (None, None) => None,
+                    };
+                    if let Some(data) = &data {
+                        soundfonts.admit(data)?;
+                    }
+                    Some(AudioCommand::Soundfont { id: slot, data })
                 }
                 ScriptCommand::RemoteSample { request } => {
                     id(request.id, MAX_SYNTHS, "Synth")?;
@@ -2154,6 +2177,7 @@ impl Runtime {
             )
             .map_err(|error| format!("Cannot initialize random generators: {error}"))?;
         crate::sampler::register(&mut context)?;
+        crate::soundfont::register(&mut context)?;
         context
             .eval(Source::from_bytes(concat!(
                 include_str!("bootstrap.js"),
@@ -2167,6 +2191,8 @@ impl Runtime {
                 include_str!("drums.js"),
                 "\n",
                 include_str!("sampler.js"),
+                "\n",
+                include_str!("soundfont.js"),
                 "\n",
                 include_str!("geometry.js"),
                 "\n",
@@ -2184,6 +2210,7 @@ impl Runtime {
     }
     pub fn set_base_dir(&mut self, path: PathBuf) {
         crate::sampler::set_base_dir(&self.context, path.clone());
+        crate::soundfont::set_base_dir(&self.context, path.clone());
         self.base_dir = path;
     }
     pub fn set_sample_rate(&mut self, sample_rate: u32) -> Result<(), String> {
@@ -2199,6 +2226,7 @@ impl Runtime {
     }
     pub fn evaluate_raw(&mut self, source: &str) -> Result<(Vec<ScriptCommand>, bool), String> {
         crate::sampler::begin(&self.context);
+        crate::soundfont::begin(&self.context);
         if source.len() > 64 * 1024 {
             return Err("Scripts must be at most 64 KiB".into());
         }
@@ -2229,8 +2257,17 @@ impl Runtime {
             if let ScriptCommand::SampleSlot { path, data, .. } = command {
                 *data = crate::sampler::prepared(&self.context, path);
             }
+            if let ScriptCommand::Soundfont {
+                spec: Some(spec),
+                data,
+                ..
+            } = command
+            {
+                *data = crate::soundfont::prepared(&self.context, spec);
+            }
         }
         crate::sampler::begin(&self.context);
+        crate::soundfont::begin(&self.context);
         if commands.len() > MAX_COMMANDS {
             return Err(format!(
                 "A script may emit at most {MAX_COMMANDS} commands per evaluation"

@@ -8,6 +8,46 @@ use ribber::{
 use serde::Deserialize;
 use sha1::{Digest, Sha1};
 
+#[path = "common/soundfont.rs"]
+mod soundfont_fixture;
+
+#[test]
+fn unchanged_soundfont_tutorial_selections_play_with_licensed_local_banks() {
+    let directory = tempfile::tempdir().unwrap();
+    soundfont_fixture::create(directory.path());
+    let mut runtime = Runtime::new().unwrap();
+    runtime.set_base_dir(directory.path().into());
+    let source = selection(
+        "playground/examples/soundfont.js",
+        &[[25, 29], [34, 35], [56, 59]],
+    );
+    let program = runtime.evaluate(&source).unwrap();
+    let assets: Vec<_> = program
+        .audio
+        .iter()
+        .filter_map(|command| {
+            if let ribber::engine::AudioCommand::Soundfont {
+                data: Some(data), ..
+            } = command
+            {
+                Some(data.spec.clone())
+            } else {
+                None
+            }
+        })
+        .collect();
+    assert_eq!(assets.len(), 3);
+    assert_eq!(
+        assets.iter().map(|asset| asset.program).collect::<Vec<_>>(),
+        [0, 0, 48]
+    );
+    let mut engine = Engine::new(8000).unwrap();
+    for command in program.audio {
+        engine.apply(command).unwrap();
+    }
+    assert!((0..1000).any(|_| engine.next_frame()[0].abs() > 0.001));
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Manifest {

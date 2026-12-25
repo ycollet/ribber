@@ -1,5 +1,43 @@
 use std::{fs, process::Command};
 
+#[path = "common/soundfont.rs"]
+mod soundfont_fixture;
+
+#[test]
+fn licensed_soundfonts_check_and_render_offline_through_the_cli() {
+    let directory = tempfile::tempdir().unwrap();
+    soundfont_fixture::create(directory.path());
+    let script = directory.path().join("soundfont.js");
+    let output = directory.path().join("soundfont.wav");
+    fs::write(&script, include_str!("../examples/native-soundfont.js")).unwrap();
+    let checked = cli().arg("check").arg(&script).output().unwrap();
+    assert!(
+        checked.status.success(),
+        "{}",
+        String::from_utf8_lossy(&checked.stderr)
+    );
+    let rendered = cli()
+        .arg("render")
+        .arg(&script)
+        .arg("--output")
+        .arg(&output)
+        .args(["--seconds", "0.25"])
+        .output()
+        .unwrap();
+    assert!(
+        rendered.status.success(),
+        "{}",
+        String::from_utf8_lossy(&rendered.stderr)
+    );
+    let mut reader = hound::WavReader::open(output).unwrap();
+    assert!(
+        reader
+            .samples::<f32>()
+            .map(Result::unwrap)
+            .any(|sample| sample.abs() > 0.01)
+    );
+}
+
 fn cli() -> Command {
     Command::new(env!("CARGO_BIN_EXE_ribber"))
 }

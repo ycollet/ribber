@@ -773,6 +773,10 @@ pub enum AudioCommand {
         ticket: u64,
         data: Arc<SampleData>,
     },
+    Soundfont {
+        id: usize,
+        data: Option<Arc<crate::soundfont::Instrument>>,
+    },
     Note {
         id: usize,
         degree: i32,
@@ -1050,6 +1054,7 @@ pub fn validate_routing(commands: &[AudioCommand]) -> Result<(), String> {
 
 #[derive(Clone, Copy)]
 struct Voice {
+    soundfont: crate::soundfont::Voice,
     phase: f64,
     mod_phase: f64,
     fm_memory: f64,
@@ -1083,6 +1088,7 @@ struct Voice {
 impl Default for Voice {
     fn default() -> Self {
         Self {
+            soundfont: crate::soundfont::Voice::default(),
             phase: 0.0,
             mod_phase: 0.0,
             fm_memory: 0.0,
@@ -1143,6 +1149,7 @@ impl Voice {
         frequency: Option<f64>,
         sample: Option<&SampleData>,
         playback: crate::sampler::Playback,
+        soundfont: Option<&crate::soundfont::Instrument>,
     ) -> f64 {
         if !self.active {
             return 0.0;
@@ -1202,7 +1209,18 @@ impl Voice {
         self.noise ^= self.noise << 5;
         let noise = f64::from(self.noise) / f64::from(u32::MAX) * 2.0 - 1.0;
         let strength = self.level * self.velocity * config.loudness * self.loudness_v;
-        let signal = if let Some(sample) = sample {
+        let signal = if let Some(soundfont) = soundfont {
+            match self
+                .soundfont
+                .sample(soundfont, rate, frequency, self.releasing)
+            {
+                Some(value) => value,
+                None => {
+                    self.active = false;
+                    0.0
+                }
+            }
+        } else if let Some(sample) = sample {
             match self
                 .sample_cursor
                 .sample(sample, playback, rate, self.frequency)
@@ -1360,6 +1378,7 @@ fn poly_blep(phase: f64, step: f64) -> f64 {
 
 #[derive(Clone)]
 struct SynthSlot {
+    soundfont: Option<Arc<crate::soundfont::Instrument>>,
     waiting_samples: bool,
     config: SynthConfig,
     voices: [Voice; MAX_VOICES],
@@ -1379,6 +1398,7 @@ struct SynthSlot {
 impl Default for SynthSlot {
     fn default() -> Self {
         Self {
+            soundfont: None,
             waiting_samples: false,
             config: SynthConfig::default(),
             voices: [Voice::default(); MAX_VOICES],
@@ -1409,6 +1429,7 @@ impl SynthSlot {
         self.config.filter = true;
     }
     fn reset(&mut self, config: SynthConfig) {
+        self.soundfont = None;
         self.waiting_samples = false;
         self.config = config;
         self.voices.fill(Voice::default());
@@ -1474,6 +1495,9 @@ impl SynthSlot {
         };
         self.voices[self.next_voice].trigger(frequency, gate, velocity);
         let voice = &mut self.voices[self.next_voice];
+        if let Some(soundfont) = &self.soundfont {
+            voice.soundfont.trigger(soundfont, frequency, velocity);
+        }
         voice.direct_frequency = matches!(kind, PitchKind::Frequency);
         if matches!(kind, PitchKind::Pick) {
             self.sampled[0] = degree;
@@ -1641,6 +1665,7 @@ impl SynthSlot {
                 frequency,
                 self.samples[voice.sample_index].as_deref(),
                 self.playback,
+                self.soundfont.as_deref(),
             ) * voice.gain_v
                 * values.get(Parameter::Gain).unwrap_or(1.0);
             if values.get(Parameter::Saturation).is_some() && config.saturation > 0.0 {
@@ -2139,6 +2164,7 @@ impl Engine {
         self.patterns.reset();
         self.voice_controls.reset();
         for synth in self.synths.iter_mut() {
+            synth.soundfont = None;
             synth.waiting_samples = false;
             synth.pending = None;
             synth.voices.fill(Voice::default());
@@ -2834,6 +2860,18 @@ impl Engine {
             }
             AudioCommand::Sample { id, ref data } => {
                 self.synths[id].samples[0] = Some(data.clone())
+            }
+            AudioCommand::Soundfont { id, ref data } => {
+                if id >= MAX_SYNTHS {
+                    return Err("Soundfont instrument is outside its native range");
+                }
+                let synth = &mut self.synths[id];
+                synth.voices.fill(Voice::default());
+                synth.pending = None;
+                synth.samples.fill(None);
+                synth.soundfont = data.clone();
+                synth.waiting_samples = data.is_none();
+                self.sample_tickets[id] = 0;
             }
             AudioCommand::SampleTicket { id, ticket } => {
                 if id >= MAX_SYNTHS || ticket == 0 {

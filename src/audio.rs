@@ -184,13 +184,27 @@ impl Shared {
     }
 }
 
+enum Asset {
+    Sample(Arc<SampleData>),
+    Soundfont(Arc<crate::soundfont::Instrument>),
+}
+impl Asset {
+    fn same(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Sample(a), Self::Sample(b)) => Arc::ptr_eq(a, b),
+            (Self::Soundfont(a), Self::Soundfont(b)) => Arc::ptr_eq(a, b),
+            _ => false,
+        }
+    }
+}
+
 pub struct AudioOutput {
     _stream: cpal::Stream,
     producer: Producer<Arc<CommandBatch>>,
     shared: Arc<Shared>,
     errors: Receiver<cpal::StreamError>,
-    assets: Vec<Arc<SampleData>>,
-    retired: Vec<(u64, Vec<Arc<SampleData>>)>,
+    assets: Vec<Asset>,
+    retired: Vec<(u64, Vec<Asset>)>,
     in_flight: Vec<Arc<CommandBatch>>,
     pub description: String,
 }
@@ -288,17 +302,38 @@ impl AudioOutput {
             | AudioCommand::SampleSlot { data, .. }
             | AudioCommand::RemoteSampleSlot { data, .. } = command
             {
-                Some(data)
+                Some(Asset::Sample(data.clone()))
+            } else if let AudioCommand::Soundfont {
+                data: Some(data), ..
+            } = command
+            {
+                Some(Asset::Soundfont(data.clone()))
             } else {
                 None
             }
         });
         for data in incoming {
-            if !self.assets.iter().any(|asset| Arc::ptr_eq(asset, data)) {
+            if !self.assets.iter().any(|asset| asset.same(&data)) {
                 if self.assets.len() == 64 {
-                    return Err("At most 64 sample buffers per session; Reset reclaims them".into());
+                    return Err("At most 64 native sample or preset assets per session; Reset reclaims them".into());
                 }
-                self.assets.push(data.clone());
+                if let Asset::Soundfont(font) = &data {
+                    let retained = self
+                        .assets
+                        .iter()
+                        .chain(self.retired.iter().flat_map(|(_, assets)| assets))
+                        .filter_map(|asset| match asset {
+                            Asset::Soundfont(data) => Some(data.as_ref()),
+                            Asset::Sample(_) => None,
+                        });
+                    let bytes = crate::soundfont::Instrument::retained_bytes(
+                        std::iter::once(font.as_ref()).chain(retained),
+                    );
+                    if bytes > 256 * 1024 * 1024 {
+                        return Err("Native sound banks may retain at most 256 MiB per session; Reset reclaims them".into());
+                    }
+                }
+                self.assets.push(data);
             }
         }
         let mut batch = CommandBatch::new(commands)?;

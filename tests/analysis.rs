@@ -9,6 +9,46 @@ use std::{
     cell::Cell,
 };
 
+#[path = "common/soundfont.rs"]
+mod soundfont_fixture;
+
+#[test]
+fn soundfont_voices_never_allocate_or_reclaim_on_the_small_audio_stack() {
+    let directory = tempfile::tempdir().unwrap();
+    soundfont_fixture::create(directory.path());
+    let mut runtime = Runtime::new().unwrap();
+    runtime.set_base_dir(directory.path().into());
+    let mut engine = Box::new(Engine::new(8000).unwrap());
+    let commands = runtime
+        .evaluate(
+            "for(var i=0;i<16;i++){var s=Soundfont(0);s.chord.seq([0,2,4,6,8,10,12,14],1/16);}",
+        )
+        .unwrap()
+        .audio;
+    std::thread::Builder::new()
+        .stack_size(128 * 1024)
+        .spawn(move || {
+            TRACK_MEMORY.set(true);
+            for command in &commands {
+                engine.apply_ref(command).unwrap();
+            }
+            let mut audible = false;
+            for _ in 0..5000 {
+                let frame = engine.next_frame();
+                assert!(frame.iter().all(|value| value.is_finite()));
+                audible |= frame[0].abs() > 0.01;
+            }
+            engine.reset();
+            TRACK_MEMORY.set(false);
+            assert_eq!(MEMORY_EVENTS.get(), 0);
+            assert!(audible);
+            assert_eq!(engine.next_frame(), [0.0; 2]);
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+}
+
 thread_local! {
     static TRACK_MEMORY: Cell<bool> = const { Cell::new(false) };
     static MEMORY_EVENTS: Cell<usize> = const { Cell::new(0) };

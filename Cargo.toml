@@ -29,6 +29,7 @@ tempfile = "3"
 ureq = { version = "2.12", default-features = false, features = ["tls"] }
 url = "2"
 wgpu = { version = "29", default-features = false, features = ["std", "wgsl", "metal", "dx12", "vulkan", "gles"] }
+rustysynth = "1"
 
 [dev-dependencies]
 naga = { version = "29", features = ["wgsl-in"] }

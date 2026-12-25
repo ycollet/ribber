@@ -48,7 +48,7 @@
     { "path": "playground/examples/steps.js", "kind": "tutorial_state", "tasks": ["T15", "T30"], "detail": "Run the tutorial sections independently. Repeated kit construction and final transformations exceed the sixty-four-command batch limit." },
     { "path": "playground/examples/intro.js", "kind": "semantic_gap", "tasks": ["T15", "T21"], "detail": "The complete unchanged script validates. Native tests cover fractional trigger Tidal and musical event positions." },
     { "path": "playground/examples/tidal.js", "kind": "deliberate_failure", "tasks": ["T21"], "detail": "Line 83 requests cutoff 1.5 outside the supported zero-to-one range. Isolated selections verify later stochastic and graphics patterns." },
-    { "path": "playground/examples/temporalrecursion.js", "kind": "semantic_gap", "tasks": ["T14", "T29"], "detail": "The Soundfont example requests twenty voices. Native instruments reject counts above eight. Soundfont needs separate implementation and assets." },
+    { "path": "playground/examples/temporalrecursion.js", "kind": "semantic_gap", "tasks": ["T14", "T29"], "detail": "The Soundfont example requests twenty voices. Native Soundfont rejects counts above eight before loading. Licensed local SF2 playback uses seconds-based decay." },
     { "path": "playground/examples/pattern.js", "kind": "semantic_gap", "tasks": ["T13"], "detail": "Native transformations preserve array identity and event phase. Worker arrays show manual edits, not scheduled native progress. Slots one to seven hold snapshots." },
     { "path": "playground/examples/random.js", "kind": "semantic_gap", "tasks": ["T12"], "detail": "Seeded native random patterns work. Impossible uniqueness requests fail instead of silently allowing repeats. Native pulsewidth bounds remain unchanged." },
     { "path": "playground/examples/arp.js", "kind": "semantic_gap", "tasks": ["T11"], "detail": "Mutable graphs work. Native note degrees remain bounded to 28. The final amplitude sequence reaches 32." },
@@ -73,7 +73,7 @@
     { "path": "playground/examples/fractal_fun.js", "kind": "external_asset", "tasks": ["T28"], "detail": "The Freesound query requires remote samples; this corpus does not download audio." },
     { "path": "playground/examples/random.js", "kind": "external_asset", "tasks": ["T28"], "detail": "The Freesound section requires a remote sample collection." },
     { "path": "playground/examples/picksomesamples.js", "kind": "external_asset", "tasks": ["T16"], "detail": "cr7030 and bleeps sample directories are not included in the source corpus." },
-    { "path": "playground/examples/soundfont.js", "kind": "external_asset", "tasks": ["T29"], "detail": "The five named sound banks need separate licenses and assets." },
+    { "path": "playground/examples/soundfont.js", "kind": "external_asset", "tasks": ["T29"], "detail": "Native Soundfont supports licensed local 16-bit SF2 banks through soundfonts.json. Banks remain separately licensed and unbundled. The 148398306-byte FluidR3 GM bank exceeds the 64 MiB file limit. Tutorial decay values need conversion from samples to seconds." },
     { "path": "playground/examples/temporalrecursion.js", "kind": "external_asset", "tasks": ["T28", "T29"], "detail": "Later sections require Freesound samples and a sound bank; they also wait for loading." },
     { "path": "playground/examples/hydra.js", "kind": "semantic_gap", "tasks": ["T27"], "detail": "Native use, oscillators, noise, kaleidoscopes, modulation, and bounded numeric callbacks run offline. The tutorial first exceeds native trigger bounds. Audio and FFT mappings require follow descriptors instead of browser closures." },
     { "path": "playground/examples/p5.js", "kind": "semantic_gap", "tasks": ["T27"], "detail": "Native colors, rectangles, translation, and compiled drawing callbacks run offline. Closure variables require explicit numeric captures through P5.draw. Browser canvas APIs remain excluded." },
@@ -231,6 +231,8 @@
     { "id": "native-pluck", "path": "playground/examples/multithreaded.js", "ranges": [[91,91]], "coverage": "supported", "validation": { "outcome": "pass" }, "oracle": { "kind": "audio" } },
     { "id": "bleep-constructor-input", "path": "playground/examples/effects.js", "ranges": [[34,36]], "coverage": "supported", "validation": { "outcome": "pass" }, "oracle": { "kind": "audio" } },
     { "id": "earshred-effect-chain", "path": "playground/examples/effects.js", "ranges": [[42,49]], "coverage": "supported", "validation": { "outcome": "pass" }, "oracle": { "kind": "audio" } },
+    { "id": "soundfont-local-assets-required", "path": "playground/examples/soundfont.js", "ranges": [[25,29]], "coverage": "blocked", "validation": { "outcome": "unsupported", "diagnostic": "provide licensed local banks" } },
+    { "id": "soundfont-twenty-voices-rejected", "path": "playground/examples/temporalrecursion.js", "ranges": [[226,229]], "coverage": "blocked", "validation": { "outcome": "unsupported", "diagnostic": "one to eight voices" } },
     { "id": "soundfont-source-error", "path": "playground/examples/soundfont.js", "ranges": [[62,62]], "coverage": "blocked", "validation": { "outcome": "source_error", "diagnostic": "expected one of ',' or '}', got ')' in object literal" } }
   ]
 }

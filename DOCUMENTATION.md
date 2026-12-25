@@ -2217,7 +2217,7 @@ For example, `pad.voices[0].Q = .75` overrides that voice's captured resonance.
 Voice allocation still cycles through the fixed slots and replaces busy notes.
 Counts above eight fail rather than truncate.
 The twenty-voice Soundfont example in `temporalrecursion.js` remains unsupported.
-Soundfont also requires separate implementation and licensed sound banks.
+Soundfont now plays licensed local banks within the same eight-voice limit.
 
 `spread(amount)` distributes voices across stereo channels.
 The range is `0` to `1`.
@@ -2228,6 +2228,151 @@ Single-voice instruments remain centered.
 The instrument's `pan` still controls its final channel balance.
 Spread resets individual pan overrides and stops their pan sequences without retiring restart handles.
 For example, `pad.spread(.25)` restores a centered quarter-width group after manual pan edits.
+
+### Native sound banks
+
+`Soundfont` plays local SoundFont 2 (SF2) banks without a browser or network.
+SF2 stores instrument presets and sampled audio in one file.
+For example, `Soundfont('Acoustic Grand Piano', {bank:4})` selects a piano from local catalog entry four.
+Ribber supports uncompressed 16-bit sample data.
+It rejects compressed SoundFont 3 (SF3) banks and banks containing 24-bit sample extensions.
+No banks ship with Ribber, and Soundfont never downloads them.
+
+Place `soundfonts.json`, a licensed bank, and its original license beside your script:
+
+```json
+{
+  "schema": 1,
+  "banks": [
+    {
+      "index": 4,
+      "name": "My licensed bank",
+      "file": "bank.sf2",
+      "license": "LICENSE-bank.txt",
+      "source": "https://example.com/bank"
+    }
+  ]
+}
+```
+
+The catalog accepts one to five entries with unique indices from zero through four.
+Paths resolve beside the script, including scripts opened through the editor.
+The optional `source` records an HTTPS reference; Ribber does not fetch it.
+HTTPS means Hypertext Transfer Protocol Secure.
+License files must contain nonempty UTF-8 text.
+UTF-8 is the text encoding used by Ribber.
+Keep all required notices and verify permissions for the exact bank you provide.
+A license file's presence does not certify its contents or sample rights.
+
+Choose instruments by their General MIDI name, actual preset name, or zero-based program number:
+
+```javascript
+var piano = Soundfont('Acoustic Grand Piano', {bank:4, decay:2});
+piano.chord([0,2,4,6]);
+piano.load('String Ensemble 1',4).note.seq([0,2,4],1/4);
+```
+
+General MIDI defines 128 standard instrument programs.
+MIDI means Musical Instrument Digital Interface.
+Program zero selects its acoustic piano.
+`bank` selects a catalog entry, not an SF2 MIDI bank.
+`presetBank` selects the bank inside that SF2 file.
+For example, `Soundfont(0,{bank:4,presetBank:128})` selects program zero from the file's percussion bank.
+Missing presets fail explicitly.
+Direct files also work without a catalog:
+
+```javascript
+var piano = Soundfont(0,{file:'bank.sf2',license:'LICENSE-bank.txt'});
+```
+
+`Soundfont.list()` returns the 128 canonical General MIDI names without loading assets.
+`Soundfont.list({bank:4})` lists the configured file's actual names, programs, and MIDI banks.
+For example, `Soundfont.list({bank:4,presetBank:128})` lists only its percussion-bank presets.
+Listings also appear in Ribber's console.
+`Soundfont()` and `Soundfont('')` list names and create silent, unloaded handles.
+For example, `Soundfont({maxVoices:8}).load(0,4)` loads an initially silent handle.
+Loading stops old notes and clears pending chords before replacing their sample regions.
+Existing note sequences continue with the new preset.
+The frozen `piano.soundfont` object identifies its selected files, catalog name, program, source, and MIDI bank.
+
+Soundfont uses the existing native envelopes, filters, note scheduling, routing, analysis, and voice controls.
+For example, `Soundfont[4](0,{bank:4}).spread(.15)` selects four native voices.
+Counts range from one through eight; eight is the default.
+Busy voices use the existing replacement policy.
+Requests above eight fail before bank lookup, without clipping.
+The temporal-recursion tutorial's twenty-voice request therefore remains unsupported.
+Parent `decay` uses seconds.
+For example, replace the tutorial's `44100 * 8` assignment with `piano.decay = 8`.
+Dividing those historical sample counts by `44100` gives the same conversion.
+`btos(8)` already returns seconds and needs no additional division.
+Individual voice envelope controls retain their documented sample units.
+
+Bank decoding and preset preparation run outside audio rendering.
+Immutable banks share their sample storage.
+Rendering uses fixed voice layers without allocating or reclaiming assets.
+Reset retires assets after the audio thread acknowledges its new generation.
+
+| Resource | Native limit |
+| --- | --- |
+| Each encoded bank | 64 MiB |
+| Bank data per evaluation | 128 MiB, counting shared banks once |
+| Distinct prepared presets per evaluation | 16 |
+| Retained bank data, including pending retirement | 256 MiB, counting shared banks once |
+| Combined retained sample and preset assets | 64 until Reset |
+| Catalog or license file | 64 KiB |
+| Parsed presets / instruments | 1,024 / 2,048 |
+| Regions per selected preset | 256 |
+| Overlapping regions per key and velocity | 4 |
+
+MiB means mebibytes; KiB means kibibytes.
+One MiB contains 1,048,576 bytes.
+For example, a 65 MiB bank fails before decoding.
+Presets exceeding the overlap limit fail rather than dropping layers.
+
+This is bounded native sample playback, not a complete SF2 synthesizer.
+RustySynth parses immutable bank data; Ribber's existing voices render it.
+Key and velocity regions, pitch tuning, interpolation, attenuation, and sample loops work.
+For example, loop-until-note-off samples stop looping when their native envelope enters release.
+Ribber ignores bank envelopes, modulators, built-in effects, and original stereo positioning.
+Linked left/right regions mix into mono before native voice spreading.
+For example, use `.spread(.5)` and native `Reverb` instead of expecting bank-specific stereo effects.
+Banks relying on advanced modulation will sound different.
+
+#### Bank licenses and sizes
+
+The tutorial names Asprin, Chaos, FluidR3, GeneralUserGS, and JCLive.
+The source collection spells its first file `Aspirin.sf2`.
+These are separately licensed assets, not automatically covered by Ribber's MIT license.
+The following sizes describe specific source files, not every edition:
+
+| Bank | Encoded bytes | License review |
+| --- | ---: | --- |
+| Aspirin | 16,188,642 | Bank-specific grant not verified; not distributed |
+| Chaos | 12,189,088 | Bank-specific grant not verified; not distributed |
+| FluidR3 GM 3.1 | 148,398,306 | MIT; exceeds Ribber's 64 MiB bank limit |
+| GeneralUserGS, source collection edition | 31,279,314 | Own license; retain notices and inherited sample rights |
+| JCLive | 52,489,526 | Bank-specific grant not verified; not distributed |
+
+[The source collection](https://github.com/surikov/webaudiofontdata/tree/master/sf2) records four files and their sizes.
+[Debian's FluidR3 source inventory](https://sources.debian.org/src/fluid-soundfont/3.1-5.3/) records the FluidR3 GM file.
+[Its copyright record](https://sources.debian.org/src/fluid-soundfont/3.1-5.3/debian/copyright/) quotes the author's MIT grant.
+[GeneralUser's original license](https://github.com/surikov/webaudiofontdata/blob/master/sf2/GeneralUserGS_LICENSE.txt) permits private and commercial use.
+It preserves inherited rights and discusses uncertain historical sample provenance.
+[The maintained GeneralUser license](https://github.com/mrbumpy409/GeneralUser-GS/blob/main/documentation/LICENSE.txt) provides further context.
+For example, keep the GeneralUser license with your local bank instead of substituting Ribber's MIT license.
+No review here authorizes redistribution of an unverified bank.
+
+[`examples/native-soundfont.js`](examples/native-soundfont.js) requires a licensed catalog entry four.
+After supplying its local assets, validate and render it offline:
+
+```sh
+ribber check examples/native-soundfont.js
+ribber render examples/native-soundfont.js --seconds 4 --output piano.wav
+```
+
+Pinned tutorials remain unchanged.
+The original `soundfont.js` still contains the line-62 syntax error and the separate `s4,decay` defect.
+The native example avoids those defects and uses seconds-based decay.
 
 ### Native sound models
 
