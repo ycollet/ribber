@@ -739,6 +739,7 @@ mod tests {
         let owner = batch.clone();
         let mut engine = Engine::new(8000).unwrap();
         std::thread::Builder::new()
+            .name("audio-custom-capacity".into())
             .stack_size(128 * 1024)
             .spawn(move || {
                 for command in batch.commands().iter() {

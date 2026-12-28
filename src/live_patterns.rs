@@ -15,208 +15,6 @@ fn one() -> f64 {
     1.0
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::{sequencing::SequenceTarget, signals::SignalTime};
-
-    fn raw(values: &[f64]) -> RawData {
-        RawData {
-            entries: values
-                .iter()
-                .map(|value| RawEntry {
-                    values: vec![*value],
-                    source: None,
-                    gate: true,
-                    masks: vec![],
-                    seconds: false,
-                    chord: false,
-                })
-                .collect(),
-            start: 0,
-            end: values.len() - 1,
-        }
-    }
-    fn bank(values: &[f64]) -> Bank {
-        let mut bank = Bank::new();
-        let initial = RawInitial {
-            current: raw(values),
-            stored: (0..STORES)
-                .map(|index| (index == 0).then(|| raw(values)))
-                .collect(),
-        }
-        .compile()
-        .unwrap();
-        bank.bind(
-            SequenceTarget::Note { id: 0 },
-            0,
-            Binding {
-                values: Some(0),
-                limits: (-28.0, 28.0),
-                ..Default::default()
-            },
-            (1, values.len()),
-        )
-        .unwrap();
-        bank.create(0, &initial).unwrap();
-        bank
-    }
-    fn apply(bank: &mut Bank, raw: RawOperation) {
-        let (operation, data) = raw.compile().unwrap();
-        bank.apply(0, operation, data.as_ref()).unwrap();
-    }
-    fn sequence(bank: &mut Bank, operation: RawOperation, duration: f64, position: f64) {
-        let kind = operation.compile().unwrap().0.kind;
-        let sequence = RawSequence {
-            operations: vec![operation],
-            durations: vec![duration],
-            schedule: Schedule::default(),
-            random: Default::default(),
-        }
-        .compile(kind)
-        .unwrap();
-        bank.sequence(
-            0,
-            kind,
-            &sequence,
-            SignalTime {
-                position,
-                seconds: position * 2.0,
-                quantize: 0.0,
-            },
-        )
-        .unwrap();
-    }
-    #[test]
-    fn t13_snapshots_and_ranges_restore_without_changing_absolute_phase() {
-        let mut bank = bank(&[0.0, 1.0, 2.0, 3.0]);
-        apply(&mut bank, RawOperation::Rotate { amount: 1 });
-        apply(&mut bank, RawOperation::Range { start: 1, end: 2 });
-        apply(&mut bank, RawOperation::Store { slot: 1 });
-        apply(&mut bank, RawOperation::Transpose { amount: 2.0 });
-        assert_eq!(bank.entry(Some(0), 5).unwrap().values[0], 3.0);
-        apply(&mut bank, RawOperation::Switch { slot: 1 });
-        assert_eq!(bank.entry(Some(0), 5).unwrap().values[0], 1.0);
-        apply(&mut bank, RawOperation::Reset);
-        assert_eq!(bank.entry(Some(0), 5).unwrap().values[0], 2.0);
-        apply(
-            &mut bank,
-            RawOperation::Set {
-                data: raw(&[4.0, 5.0, 6.0]),
-            },
-        );
-        assert_eq!(bank.entry(Some(0), 5).unwrap().values[0], 6.0);
-        assert_eq!(bank.length(Some(0), 4), 3);
-    }
-    #[test]
-    fn t13_transform_replay_is_chronological_and_reused_slots_keep_registration_order() {
-        let mut bank = bank(&[1.0]);
-        sequence(&mut bank, RawOperation::Transpose { amount: 1.0 }, 1.0, 0.0);
-        sequence(&mut bank, RawOperation::Scale { amount: 2.0 }, 2.0, 0.0);
-        bank.tick(2.0, 4.0, 120.0, 0.0).unwrap();
-        assert_eq!(bank.entry(Some(0), 0).unwrap().values[0], 12.0);
-        bank.control(
-            0,
-            Kind::Transpose,
-            Some(0),
-            SequenceAction::Clear,
-            0.0,
-            SignalTime {
-                position: 2.0,
-                seconds: 4.0,
-                quantize: 0.0,
-            },
-        )
-        .unwrap();
-        sequence(&mut bank, RawOperation::Transpose { amount: 1.0 }, 1.0, 4.0);
-        bank.tick(4.0, 8.0, 120.0, 0.0).unwrap();
-        assert_eq!(bank.entry(Some(0), 0).unwrap().values[0], 25.0);
-    }
-    #[test]
-    fn t13_invalid_edits_are_atomic_and_clearing_a_consumer_releases_its_limits() {
-        let mut bank = bank(&[0.0]);
-        bank.bind(
-            SequenceTarget::Param {
-                id: 0,
-                effect: false,
-                parameter: crate::engine::Parameter::Gain,
-            },
-            0,
-            Binding {
-                values: Some(0),
-                limits: (0.0, 1.0),
-                ..Default::default()
-            },
-            (1, 1),
-        )
-        .unwrap();
-        let (operation, data) = RawOperation::Set { data: raw(&[2.0]) }.compile().unwrap();
-        assert!(bank.apply(0, operation, data.as_ref()).is_err());
-        assert_eq!(bank.entry(Some(0), 0).unwrap().values[0], 0.0);
-        bank.detach(
-            SequenceTarget::Param {
-                id: 0,
-                effect: false,
-                parameter: crate::engine::Parameter::Gain,
-            },
-            Some(0),
-        )
-        .unwrap();
-        bank.apply(0, operation, data.as_ref()).unwrap();
-        assert_eq!(bank.entry(Some(0), 0).unwrap().values[0], 2.0);
-        let rest = RawData {
-            entries: vec![RawEntry {
-                values: vec![],
-                source: None,
-                gate: false,
-                masks: vec![],
-                seconds: false,
-                chord: false,
-            }],
-            start: 0,
-            end: 0,
-        }
-        .compile()
-        .unwrap();
-        let (operation, _) = RawOperation::Set { data: raw(&[1.0]) }.compile().unwrap();
-        bank.bind(
-            SequenceTarget::Note { id: 1 },
-            0,
-            Binding {
-                timings: Some(0),
-                ..Default::default()
-            },
-            (1, 1),
-        )
-        .unwrap();
-        assert!(bank.apply(0, operation, Some(&rest)).is_err());
-    }
-    #[test]
-    fn t13_sequenced_shuffle_advances_its_captured_seed_reproducibly() {
-        let mut left = bank(&[0.0, 1.0, 2.0, 3.0]);
-        let mut right = bank(&[0.0, 1.0, 2.0, 3.0]);
-        for bank in [&mut left, &mut right] {
-            sequence(bank, RawOperation::Shuffle { seed: 42 }, 1.0, 0.0);
-            bank.tick(0.0, 0.0, 120.0, 0.0).unwrap();
-        }
-        let first: Vec<_> = (0..4)
-            .map(|index| left.entry(Some(0), index).unwrap().values[0])
-            .collect();
-        for bank in [&mut left, &mut right] {
-            apply(bank, RawOperation::Reset);
-            bank.tick(1.0, 2.0, 120.0, 0.0).unwrap();
-        }
-        let second: Vec<_> = (0..4)
-            .map(|index| left.entry(Some(0), index).unwrap().values[0])
-            .collect();
-        let repeated: Vec<_> = (0..4)
-            .map(|index| right.entry(Some(0), index).unwrap().values[0])
-            .collect();
-        assert_ne!(first, second);
-        assert_eq!(second, repeated);
-    }
-}
-
 #[derive(Clone, Copy, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Binding {
@@ -1297,5 +1095,207 @@ impl Bank {
             )?;
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{sequencing::SequenceTarget, signals::SignalTime};
+
+    fn raw(values: &[f64]) -> RawData {
+        RawData {
+            entries: values
+                .iter()
+                .map(|value| RawEntry {
+                    values: vec![*value],
+                    source: None,
+                    gate: true,
+                    masks: vec![],
+                    seconds: false,
+                    chord: false,
+                })
+                .collect(),
+            start: 0,
+            end: values.len() - 1,
+        }
+    }
+    fn bank(values: &[f64]) -> Bank {
+        let mut bank = Bank::new();
+        let initial = RawInitial {
+            current: raw(values),
+            stored: (0..STORES)
+                .map(|index| (index == 0).then(|| raw(values)))
+                .collect(),
+        }
+        .compile()
+        .unwrap();
+        bank.bind(
+            SequenceTarget::Note { id: 0 },
+            0,
+            Binding {
+                values: Some(0),
+                limits: (-28.0, 28.0),
+                ..Default::default()
+            },
+            (1, values.len()),
+        )
+        .unwrap();
+        bank.create(0, &initial).unwrap();
+        bank
+    }
+    fn apply(bank: &mut Bank, raw: RawOperation) {
+        let (operation, data) = raw.compile().unwrap();
+        bank.apply(0, operation, data.as_ref()).unwrap();
+    }
+    fn sequence(bank: &mut Bank, operation: RawOperation, duration: f64, position: f64) {
+        let kind = operation.compile().unwrap().0.kind;
+        let sequence = RawSequence {
+            operations: vec![operation],
+            durations: vec![duration],
+            schedule: Schedule::default(),
+            random: Default::default(),
+        }
+        .compile(kind)
+        .unwrap();
+        bank.sequence(
+            0,
+            kind,
+            &sequence,
+            SignalTime {
+                position,
+                seconds: position * 2.0,
+                quantize: 0.0,
+            },
+        )
+        .unwrap();
+    }
+    #[test]
+    fn t13_snapshots_and_ranges_restore_without_changing_absolute_phase() {
+        let mut bank = bank(&[0.0, 1.0, 2.0, 3.0]);
+        apply(&mut bank, RawOperation::Rotate { amount: 1 });
+        apply(&mut bank, RawOperation::Range { start: 1, end: 2 });
+        apply(&mut bank, RawOperation::Store { slot: 1 });
+        apply(&mut bank, RawOperation::Transpose { amount: 2.0 });
+        assert_eq!(bank.entry(Some(0), 5).unwrap().values[0], 3.0);
+        apply(&mut bank, RawOperation::Switch { slot: 1 });
+        assert_eq!(bank.entry(Some(0), 5).unwrap().values[0], 1.0);
+        apply(&mut bank, RawOperation::Reset);
+        assert_eq!(bank.entry(Some(0), 5).unwrap().values[0], 2.0);
+        apply(
+            &mut bank,
+            RawOperation::Set {
+                data: raw(&[4.0, 5.0, 6.0]),
+            },
+        );
+        assert_eq!(bank.entry(Some(0), 5).unwrap().values[0], 6.0);
+        assert_eq!(bank.length(Some(0), 4), 3);
+    }
+    #[test]
+    fn t13_transform_replay_is_chronological_and_reused_slots_keep_registration_order() {
+        let mut bank = bank(&[1.0]);
+        sequence(&mut bank, RawOperation::Transpose { amount: 1.0 }, 1.0, 0.0);
+        sequence(&mut bank, RawOperation::Scale { amount: 2.0 }, 2.0, 0.0);
+        bank.tick(2.0, 4.0, 120.0, 0.0).unwrap();
+        assert_eq!(bank.entry(Some(0), 0).unwrap().values[0], 12.0);
+        bank.control(
+            0,
+            Kind::Transpose,
+            Some(0),
+            SequenceAction::Clear,
+            0.0,
+            SignalTime {
+                position: 2.0,
+                seconds: 4.0,
+                quantize: 0.0,
+            },
+        )
+        .unwrap();
+        sequence(&mut bank, RawOperation::Transpose { amount: 1.0 }, 1.0, 4.0);
+        bank.tick(4.0, 8.0, 120.0, 0.0).unwrap();
+        assert_eq!(bank.entry(Some(0), 0).unwrap().values[0], 25.0);
+    }
+    #[test]
+    fn t13_invalid_edits_are_atomic_and_clearing_a_consumer_releases_its_limits() {
+        let mut bank = bank(&[0.0]);
+        bank.bind(
+            SequenceTarget::Param {
+                id: 0,
+                effect: false,
+                parameter: crate::engine::Parameter::Gain,
+            },
+            0,
+            Binding {
+                values: Some(0),
+                limits: (0.0, 1.0),
+                ..Default::default()
+            },
+            (1, 1),
+        )
+        .unwrap();
+        let (operation, data) = RawOperation::Set { data: raw(&[2.0]) }.compile().unwrap();
+        assert!(bank.apply(0, operation, data.as_ref()).is_err());
+        assert_eq!(bank.entry(Some(0), 0).unwrap().values[0], 0.0);
+        bank.detach(
+            SequenceTarget::Param {
+                id: 0,
+                effect: false,
+                parameter: crate::engine::Parameter::Gain,
+            },
+            Some(0),
+        )
+        .unwrap();
+        bank.apply(0, operation, data.as_ref()).unwrap();
+        assert_eq!(bank.entry(Some(0), 0).unwrap().values[0], 2.0);
+        let rest = RawData {
+            entries: vec![RawEntry {
+                values: vec![],
+                source: None,
+                gate: false,
+                masks: vec![],
+                seconds: false,
+                chord: false,
+            }],
+            start: 0,
+            end: 0,
+        }
+        .compile()
+        .unwrap();
+        let (operation, _) = RawOperation::Set { data: raw(&[1.0]) }.compile().unwrap();
+        bank.bind(
+            SequenceTarget::Note { id: 1 },
+            0,
+            Binding {
+                timings: Some(0),
+                ..Default::default()
+            },
+            (1, 1),
+        )
+        .unwrap();
+        assert!(bank.apply(0, operation, Some(&rest)).is_err());
+    }
+    #[test]
+    fn t13_sequenced_shuffle_advances_its_captured_seed_reproducibly() {
+        let mut left = bank(&[0.0, 1.0, 2.0, 3.0]);
+        let mut right = bank(&[0.0, 1.0, 2.0, 3.0]);
+        for bank in [&mut left, &mut right] {
+            sequence(bank, RawOperation::Shuffle { seed: 42 }, 1.0, 0.0);
+            bank.tick(0.0, 0.0, 120.0, 0.0).unwrap();
+        }
+        let first: Vec<_> = (0..4)
+            .map(|index| left.entry(Some(0), index).unwrap().values[0])
+            .collect();
+        for bank in [&mut left, &mut right] {
+            apply(bank, RawOperation::Reset);
+            bank.tick(1.0, 2.0, 120.0, 0.0).unwrap();
+        }
+        let second: Vec<_> = (0..4)
+            .map(|index| left.entry(Some(0), index).unwrap().values[0])
+            .collect();
+        let repeated: Vec<_> = (0..4)
+            .map(|index| right.entry(Some(0), index).unwrap().values[0])
+            .collect();
+        assert_ne!(first, second);
+        assert_eq!(second, repeated);
     }
 }

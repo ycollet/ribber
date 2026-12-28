@@ -953,11 +953,6 @@ impl SignalBank {
         control: &crate::engine::Control,
         time: SignalTime,
     ) -> Result<(), &'static str> {
-        let SignalTime {
-            position,
-            seconds,
-            quantize,
-        } = time;
         let slot = self
             .slots
             .get_mut(id)
@@ -1013,21 +1008,6 @@ impl SignalBank {
         {
             return Err("At most 64 signal parameter sequences are supported");
         }
-        let mut automation = if matches!(control, crate::engine::Control::Pattern(_)) {
-            None
-        } else {
-            Some(crate::engine::Automation::new_ref(control, position)?)
-        };
-        if let Some(automation) = &mut automation {
-            automation.start_at(seconds);
-        }
-        if !matches!(control, crate::engine::Control::Pattern(_)) {
-            for sequence in self.sequences.iter_mut().flatten() {
-                if sequence.id == id && sequence.parameter == parameter {
-                    sequence.clock.running = false;
-                }
-            }
-        }
         slot.signal = Some(signal);
         if let Some(value) = signal.operations[..signal.len]
             .iter()
@@ -1046,33 +1026,62 @@ impl SignalBank {
         self.next_version += 1;
         slot.version = self.next_version;
         if let crate::engine::Control::Pattern(pattern) = control {
-            let entry = SignalSequence {
-                id,
-                parameter,
-                clock: crate::sequencing::SequenceClock::new(
-                    pattern.schedule,
-                    position,
-                    seconds,
-                    quantize,
-                ),
-                values: crate::sequencing::ValueSequence::new(*pattern),
-            };
-            if let Some(existing) = self.sequences.iter_mut().find(|entry| {
+            self.set_sequence(id, parameter, pattern, time)
+        } else {
+            self.set_automation(id, parameter, control, time)
+        }
+    }
+    // Keep large sequence and automation temporaries out of the same callback stack frame.
+    #[inline(never)]
+    fn set_sequence(
+        &mut self,
+        id: usize,
+        parameter: u8,
+        pattern: &crate::engine::ValuePattern,
+        time: SignalTime,
+    ) -> Result<(), &'static str> {
+        let entry = SignalSequence {
+            id,
+            parameter,
+            clock: crate::sequencing::SequenceClock::new(
+                pattern.schedule,
+                time.position,
+                time.seconds,
+                time.quantize,
+            ),
+            values: crate::sequencing::ValueSequence::new(*pattern),
+        };
+        let existing = self
+            .sequences
+            .iter()
+            .position(|entry| {
                 entry.as_ref().is_some_and(|entry| {
                     entry.id == id
                         && entry.parameter == parameter
                         && entry.clock.number == pattern.schedule.number
                 })
-            }) {
-                *existing = Some(entry);
-            } else if let Some(existing) = self.sequences.iter_mut().find(|entry| entry.is_none()) {
-                *existing = Some(entry);
-            } else {
-                return Err("At most 64 signal parameter sequences are supported");
+            })
+            .or_else(|| self.sequences.iter().position(Option::is_none))
+            .ok_or("At most 64 signal parameter sequences are supported")?;
+        self.sequences[existing] = Some(entry);
+        Ok(())
+    }
+    #[inline(never)]
+    fn set_automation(
+        &mut self,
+        id: usize,
+        parameter: u8,
+        control: &crate::engine::Control,
+        time: SignalTime,
+    ) -> Result<(), &'static str> {
+        let mut automation = crate::engine::Automation::new_ref(control, time.position)?;
+        automation.start_at(time.seconds);
+        for sequence in self.sequences.iter_mut().flatten() {
+            if sequence.id == id && sequence.parameter == parameter {
+                sequence.clock.running = false;
             }
-        } else {
-            slot.controls[usize::from(parameter)] = automation;
         }
+        self.slots[id].controls[usize::from(parameter)] = Some(automation);
         Ok(())
     }
     pub fn control(
