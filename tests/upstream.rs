@@ -1,4 +1,4 @@
-use std::{collections::BTreeSet, fs, path::PathBuf, process::Command};
+use std::{collections::BTreeSet, fs, path::PathBuf};
 
 use ribber::{
     engine::Engine,
@@ -595,79 +595,27 @@ fn whole_files_match_recorded_validation_not_a_compatibility_percentage() {
             );
             continue;
         }
+        // Corpus diagnostics must not depend on the interactive worker's wall-clock deadline.
+        let path = fixture(&example.path);
+        let mut runtime = Runtime::new().unwrap();
+        runtime.set_base_dir(path.parent().unwrap().to_owned());
         if example.path == "playground/examples/random.js" {
-            let error = seeded_whole_file(&example.path).err();
-            example
-                .validation
-                .assert_result(&example.path, error.as_deref());
-            continue;
+            runtime.evaluate("Gibber.seed=42;").unwrap();
         }
-        let output = Command::new(env!("CARGO_BIN_EXE_ribber"))
-            .arg("check")
-            .arg(fixture(&example.path))
-            .output()
-            .unwrap();
-        let error = String::from_utf8(output.stderr).unwrap();
-        example.validation.assert_result(
-            &example.path,
-            (!output.status.success()).then_some(error.as_str()),
-        );
-        let expected_code = if matches!(example.validation, Validation::Pass) {
-            0
-        } else {
-            1
-        };
-        assert_eq!(
-            output.status.code(),
-            Some(expected_code),
-            "{}: {error}",
-            example.path
-        );
+        let error = runtime.evaluate(&fs::read_to_string(path).unwrap()).err();
+        example
+            .validation
+            .assert_result(&example.path, error.as_deref());
         println!(
             "{}: {}",
             example.path,
-            if expected_code == 0 {
+            if matches!(example.validation, Validation::Pass) {
                 "validates only"
             } else {
                 "recorded blocker"
             }
         );
     }
-}
-
-fn seeded_whole_file(path: &str) -> Result<Program, String> {
-    use std::{
-        thread,
-        time::{Duration, Instant},
-    };
-    let mut worker =
-        ribber::worker::Worker::spawn(std::path::Path::new(env!("CARGO_BIN_EXE_ribber")))?;
-    let deadline = Instant::now() + Duration::from_secs(30);
-    while !worker.ready() {
-        worker.poll()?;
-        if Instant::now() > deadline {
-            return Err("Seeded validation worker timed out".into());
-        }
-        thread::sleep(Duration::from_millis(2));
-    }
-    let mut result = None;
-    for source in [
-        "Gibber.seed=42;".to_owned(),
-        fs::read_to_string(fixture(path)).unwrap(),
-    ] {
-        worker.submit(source, root().join("examples"))?;
-        loop {
-            if let Some(completion) = worker.poll()? {
-                result = Some(completion.program);
-                break;
-            }
-            if Instant::now() > deadline {
-                return Err("Seeded validation worker timed out".into());
-            }
-            thread::sleep(Duration::from_millis(2));
-        }
-    }
-    result.ok_or_else(|| "Seeded validation returned no program".into())
 }
 
 fn render(program: Program, frames: usize) -> Vec<[f32; 2]> {

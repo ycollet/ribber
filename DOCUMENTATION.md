@@ -2800,7 +2800,9 @@ Run the offline corpus and native behavior checks:
 cargo test --test upstream --test features --locked -- --nocapture
 ```
 
-Executable whole-file checks use a fresh process for each file.
+Executable whole-file checks use a fresh, bounded native runtime for each file.
+Their recorded diagnostics do not depend on the interactive worker's two-second deadline.
+Run `cargo test --test cli --test worker --locked` to check isolation and deadlines.
 Reference-only documents remain a separate outcome and do not enter executable validation.
 The manifest defines isolated tutorial cases through inclusive, one-based line ranges.
 For example, `graphics-sphere` selects line 26 from `graphics.intro.js`.

@@ -237,8 +237,13 @@ impl SequenceClock {
 
 #[derive(Clone, Copy, Debug)]
 pub struct ValueSequence {
-    tidal: crate::tidal::Cursor,
     pub pattern: ValuePattern,
+    state: ValueSequenceState,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct ValueSequenceState {
+    tidal: crate::tidal::Cursor,
     index: usize,
     phase: f64,
     rhythm: usize,
@@ -247,18 +252,10 @@ pub struct ValueSequence {
     random: crate::random::State,
 }
 
-impl ValueSequence {
-    pub fn resolve_shared(&mut self, snapshot: crate::signals::SignalSnapshot, seconds: f64) {
-        if let Some(signal) = self.pattern.signal {
-            self.signal_state
-                .get_or_insert_with(|| SignalState::new(seconds))
-                .resolve_shared(signal, snapshot);
-        }
-    }
-    pub fn new(pattern: ValuePattern) -> Self {
+impl ValueSequenceState {
+    fn new(pattern: &ValuePattern) -> Self {
         Self {
             tidal: crate::tidal::Cursor::default(),
-            pattern,
             index: 0,
             phase: 0.0,
             rhythm: 0,
@@ -267,9 +264,31 @@ impl ValueSequence {
             random: crate::random::State::new(&pattern.random),
         }
     }
+}
+
+impl ValueSequence {
+    pub fn resolve_shared(&mut self, snapshot: crate::signals::SignalSnapshot, seconds: f64) {
+        if let Some(signal) = self.pattern.signal {
+            self.state
+                .signal_state
+                .get_or_insert_with(|| SignalState::new(seconds))
+                .resolve_shared(signal, snapshot);
+        }
+    }
+    pub fn new(pattern: ValuePattern) -> Self {
+        Self {
+            pattern,
+            state: ValueSequenceState::new(&pattern),
+        }
+    }
+    pub(crate) fn replace_ref(&mut self, pattern: &ValuePattern) {
+        self.pattern = *pattern;
+        self.state = ValueSequenceState::new(pattern);
+    }
     fn advance(&mut self, seconds: f64) {
         if let Some(signal) = self.pattern.signal {
-            self.current = self
+            self.state.current = self
+                .state
                 .signal_state
                 .get_or_insert_with(|| SignalState::new(seconds))
                 .values(signal, seconds);
@@ -279,12 +298,12 @@ impl ValueSequence {
         let count = patterns.map_or(self.pattern.value_count, |bank| {
             bank.length(self.pattern.binding.values, self.pattern.value_count)
         });
-        let selected = self.random.index(
+        let selected = self.state.random.index(
             &self.pattern.random,
-            self.phase.floor().rem_euclid(count as f64) as usize,
+            self.state.phase.floor().rem_euclid(count as f64) as usize,
             count,
         );
-        self.index = self.index.wrapping_add(1);
+        self.state.index = self.state.index.wrapping_add(1);
         let entry = patterns.and_then(|bank| bank.entry(self.pattern.binding.values, selected));
         let index = entry
             .and_then(|entry| entry.source)
@@ -292,13 +311,14 @@ impl ValueSequence {
         if entry.map_or(self.pattern.rests[index], |entry| {
             entry.count == 0 || entry.source.is_some() && self.pattern.rests[index]
         }) {
-            self.phase += 1.0;
+            self.state.phase += 1.0;
             return None;
         }
         let mut generated = [0.0; 8];
         let value = if let Some(entry) = entry.filter(|entry| entry.source.is_none()) {
             self.pattern.binding.output(entry.values[0])
         } else if self
+            .state
             .random
             .sample(&self.pattern.random, index, &mut generated)
             .is_some()
@@ -306,22 +326,22 @@ impl ValueSequence {
             generated[0]
         } else {
             self.pattern.signal_indices[index].map_or(self.pattern.values[index], |output| {
-                self.current[usize::from(output)]
+                self.state.current[usize::from(output)]
             })
         };
         let (value, increment) =
             if let Some(bank) = patterns.filter(|bank| bank.has_callbacks(self.pattern.binding)) {
-                match bank.filtered(self.pattern.binding, value, self.phase) {
+                match bank.filtered(self.pattern.binding, value, self.state.phase) {
                     Some(value) => value,
                     None => {
-                        self.phase += 1.0;
+                        self.state.phase += 1.0;
                         return None;
                     }
                 }
             } else {
                 (value, 1.0)
             };
-        self.phase += increment;
+        self.state.phase += increment;
         Some(
             value
                 * if if let Some(entry) = entry.filter(|entry| entry.source.is_none()) {
@@ -411,7 +431,7 @@ impl ValueSequence {
                 if position + 1e-10 < clock.next_at {
                     break;
                 }
-                let step = self.tidal.next(program);
+                let step = self.state.tidal.next(program);
                 if let Some(current) = step.value {
                     value = Some(if program.musical_time {
                         current * 240.0 / bpm
@@ -434,10 +454,11 @@ impl ValueSequence {
         if !live && !self.pattern.random.active() && position >= clock.next_at + cycle {
             let cycles = ((position - clock.next_at) / cycle).floor() as u64;
             clock.next_at += cycles as f64 * cycle;
-            self.index = self
+            self.state.index = self
+                .state
                 .index
                 .wrapping_add((cycles as usize).wrapping_mul(self.pattern.duration_count));
-            self.phase += (cycles as usize).wrapping_mul(self.pattern.duration_count) as f64;
+            self.state.phase += (cycles as usize).wrapping_mul(self.pattern.duration_count) as f64;
         }
         let mut value = None;
         for _ in 0..MAX_PATTERN {
@@ -447,19 +468,19 @@ impl ValueSequence {
             let (duration, gate) = if let Some(bank) = patterns {
                 bank.duration(
                     self.pattern.binding.timings,
-                    &mut self.random,
+                    &mut self.state.random,
                     &self.pattern.random,
                     (
                         &self.pattern.durations[..self.pattern.duration_count],
                         &self.pattern.gates[..self.pattern.duration_count],
                     ),
-                    self.rhythm,
+                    self.state.rhythm,
                 )
             } else {
-                let (duration, index) = self.random.duration(
+                let (duration, index) = self.state.random.duration(
                     &self.pattern.random,
                     &self.pattern.durations[..self.pattern.duration_count],
-                    self.rhythm % self.pattern.duration_count,
+                    self.state.rhythm % self.pattern.duration_count,
                 );
                 (duration, self.pattern.gates[index])
             };
@@ -467,7 +488,7 @@ impl ValueSequence {
                 value = Some(sample);
             }
             clock.next_at += duration;
-            self.rhythm = self.rhythm.wrapping_add(1);
+            self.state.rhythm = self.state.rhythm.wrapping_add(1);
         }
         value
     }
@@ -476,6 +497,47 @@ impl ValueSequence {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn replacing_preallocated_patterns_restarts_random_streams_and_tidal_cursors() {
+        for source in [
+            "Gibber.seed=42;Synth().gain.seq(Rndf(0,1),1/4);",
+            "Synth().pan.tidal('0 .5 .99');",
+        ] {
+            let program = crate::scripting::Runtime::new()
+                .unwrap()
+                .evaluate(source)
+                .unwrap();
+            let pattern = program
+                .audio
+                .iter()
+                .find_map(|command| match command {
+                    crate::engine::AudioCommand::Param {
+                        control: crate::engine::Control::Pattern(pattern),
+                        ..
+                    } => Some(*pattern),
+                    _ => None,
+                })
+                .unwrap();
+            let clock = || SequenceClock::new(pattern.schedule, 0.0, 0.0, 0.0);
+            let mut reused = ValueSequence::new(pattern);
+            let mut previous_clock = clock();
+            for position in [0.0, 0.5] {
+                reused.tick(&mut previous_clock, position, position * 2.0, 120.0, 0.0);
+            }
+            reused.replace_ref(&pattern);
+            let mut fresh = ValueSequence::new(pattern);
+            let mut reused_clock = clock();
+            let mut fresh_clock = clock();
+            for position in [0.0, 0.125, 0.25, 0.5, 1.0] {
+                assert_eq!(
+                    reused.tick(&mut reused_clock, position, position * 2.0, 120.0, 0.0),
+                    fresh.tick(&mut fresh_clock, position, position * 2.0, 120.0, 0.0),
+                    "{source}: {position}"
+                );
+            }
+        }
+    }
 
     #[test]
     fn random_catch_up_replays_a_bounded_number_of_events_instead_of_skipping_cycles() {
@@ -503,7 +565,7 @@ mod tests {
             expected.sample(&pattern.random, 0, &mut output);
         }
         assert_eq!(actual, output[0]);
-        assert_eq!(sequence.random, expected);
+        assert_eq!(sequence.state.random, expected);
         assert_eq!(clock.next_at, 1.0);
     }
 }

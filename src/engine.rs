@@ -302,6 +302,27 @@ pub struct ValuePattern {
     pub gates: [bool; MAX_PATTERN],
 }
 
+impl Default for ValuePattern {
+    fn default() -> Self {
+        Self {
+            tidal: None,
+            values: [0.0; MAX_PATTERN],
+            value_count: 1,
+            durations: [1.0; MAX_PATTERN],
+            duration_count: 1,
+            whole_notes: [false; MAX_PATTERN],
+            schedule: Schedule::default(),
+            signal: None,
+            signal_indices: [None; MAX_PATTERN],
+            note_triggered: false,
+            rests: [false; MAX_PATTERN],
+            random: crate::random::Pattern::default(),
+            binding: crate::live_patterns::Binding::default(),
+            gates: [true; MAX_PATTERN],
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
 // Audio automation must not reclaim heap storage in the rendering callback.
 #[allow(clippy::large_enum_variant)]
@@ -2724,7 +2745,7 @@ impl Engine {
             }
             AudioCommand::SignalUpdate {
                 id,
-                signal,
+                ref signal,
                 parameter,
                 ref control,
             } => {
@@ -2745,7 +2766,7 @@ impl Engine {
                         (1, pattern.value_count),
                     )?;
                 }
-                self.signals.update(
+                self.signals.update_ref(
                     id,
                     signal,
                     parameter,

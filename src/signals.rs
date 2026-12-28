@@ -672,13 +672,13 @@ struct SignalSequence {
     id: usize,
     parameter: u8,
     clock: crate::sequencing::SequenceClock,
-    values: crate::sequencing::ValueSequence,
 }
 
 #[derive(Clone)]
 pub struct SignalBank {
     slots: Box<[RunningSignal]>,
     sequences: Box<[Option<SignalSequence>]>,
+    sequence_values: Box<[crate::sequencing::ValueSequence]>,
     snapshot: SignalSnapshot,
     next_version: u64,
     modulations: Box<[Option<(usize, usize, u8)>]>,
@@ -751,6 +751,13 @@ impl SignalBank {
                 .map(|_| None)
                 .collect::<Vec<_>>()
                 .into_boxed_slice(),
+            sequence_values: vec![
+                crate::sequencing::ValueSequence::new(
+                    crate::engine::ValuePattern::default()
+                );
+                crate::sequencing::MAX_SEQUENCES
+            ]
+            .into_boxed_slice(),
             snapshot: SignalSnapshot {
                 values: [None; MAX_SIGNALS],
                 versions: [0; MAX_SIGNALS],
@@ -859,7 +866,7 @@ impl SignalBank {
         self.snapshot.versions[id] = 0;
         Ok(())
     }
-    fn same_structure(previous: Signal, signal: Signal) -> Result<(), &'static str> {
+    fn same_structure(previous: &Signal, signal: &Signal) -> Result<(), &'static str> {
         if previous.len != signal.len || previous.parameter_count != signal.parameter_count
             || previous.operations[..previous.len].iter().zip(&signal.operations[..signal.len])
                 .any(|(left, right)| !matches!((left,right),
@@ -874,7 +881,10 @@ impl SignalBank {
     pub fn expand(&mut self, id: usize, signal: Signal) -> Result<(), &'static str> {
         self.check_custom(id)?;
         let slot = &mut self.slots[id];
-        Self::same_structure(slot.signal.ok_or("Shared signal does not exist")?, signal)?;
+        Self::same_structure(
+            slot.signal.as_ref().ok_or("Shared signal does not exist")?,
+            &signal,
+        )?;
         if signal.bounds.0 < slot.bounds.0 || signal.bounds.1 > slot.bounds.1 {
             return Err("Make graph exceeds its output bounds");
         }
@@ -953,11 +963,22 @@ impl SignalBank {
         control: &crate::engine::Control,
         time: SignalTime,
     ) -> Result<(), &'static str> {
+        self.update_ref(id, &signal, parameter, control, time)
+    }
+    #[inline(never)]
+    pub fn update_ref(
+        &mut self,
+        id: usize,
+        signal: &Signal,
+        parameter: u8,
+        control: &crate::engine::Control,
+        time: SignalTime,
+    ) -> Result<(), &'static str> {
         let slot = self
             .slots
             .get_mut(id)
             .ok_or("Shared signal id is outside the native slots")?;
-        let previous = slot.signal.ok_or("Shared signal does not exist")?;
+        let previous = slot.signal.as_ref().ok_or("Shared signal does not exist")?;
         Self::same_structure(previous, signal)?;
         if usize::from(parameter) >= signal.parameter_count {
             return Err("Signal parameter does not exist");
@@ -1008,7 +1029,7 @@ impl SignalBank {
         {
             return Err("At most 64 signal parameter sequences are supported");
         }
-        slot.signal = Some(signal);
+        slot.signal = Some(*signal);
         if let Some(value) = signal.operations[..signal.len]
             .iter()
             .find_map(|operation| {
@@ -1031,7 +1052,7 @@ impl SignalBank {
             self.set_automation(id, parameter, control, time)
         }
     }
-    // Keep large sequence and automation temporaries out of the same callback stack frame.
+    // Reuse preallocated values so command application never constructs large sequences on the stack.
     #[inline(never)]
     fn set_sequence(
         &mut self,
@@ -1040,17 +1061,6 @@ impl SignalBank {
         pattern: &crate::engine::ValuePattern,
         time: SignalTime,
     ) -> Result<(), &'static str> {
-        let entry = SignalSequence {
-            id,
-            parameter,
-            clock: crate::sequencing::SequenceClock::new(
-                pattern.schedule,
-                time.position,
-                time.seconds,
-                time.quantize,
-            ),
-            values: crate::sequencing::ValueSequence::new(*pattern),
-        };
         let existing = self
             .sequences
             .iter()
@@ -1063,7 +1073,17 @@ impl SignalBank {
             })
             .or_else(|| self.sequences.iter().position(Option::is_none))
             .ok_or("At most 64 signal parameter sequences are supported")?;
-        self.sequences[existing] = Some(entry);
+        self.sequence_values[existing].replace_ref(pattern);
+        self.sequences[existing] = Some(SignalSequence {
+            id,
+            parameter,
+            clock: crate::sequencing::SequenceClock::new(
+                pattern.schedule,
+                time.position,
+                time.seconds,
+                time.quantize,
+            ),
+        });
         Ok(())
     }
     #[inline(never)]
@@ -1144,8 +1164,11 @@ impl SignalBank {
         quantize: f64,
         patterns: Option<&crate::live_patterns::Bank>,
     ) -> Result<(), &'static str> {
-        for sequence in self.sequences.iter_mut().flatten() {
-            if let Some(value) = sequence.values.tick_with_patterns(
+        for (index, sequence) in self.sequences.iter_mut().enumerate() {
+            let Some(sequence) = sequence else {
+                continue;
+            };
+            if let Some(value) = self.sequence_values[index].tick_with_patterns(
                 &mut sequence.clock,
                 SignalTime {
                     position,
