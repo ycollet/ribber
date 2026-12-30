@@ -624,7 +624,7 @@ fn build<T>(
 where
     T: SizedSample + FromSample<f32>,
 {
-    let mut engine = Engine::new(config.sample_rate.0)?;
+    let mut engine = Box::new(Engine::new(config.sample_rate.0)?);
     let channels = usize::from(config.channels);
     if channels == 0 {
         return Err("Audio device reports zero output channels".into());
@@ -737,7 +737,7 @@ mod tests {
         assert_eq!(program.audio.len(), crate::engine::MAX_COMMANDS);
         let batch = Arc::new(CommandBatch::new(&program.audio).unwrap());
         let owner = batch.clone();
-        let mut engine = Engine::new(8000).unwrap();
+        let mut engine = Box::new(Engine::new(8000).unwrap());
         std::thread::Builder::new()
             .name("audio-custom-capacity".into())
             .stack_size(128 * 1024)

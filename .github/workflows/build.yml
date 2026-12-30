@@ -15,11 +15,11 @@ jobs:
         os: [ubuntu-22.04, macos-latest, windows-latest]
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v7
         with:
           python-version: "3.x"
       - name: Linux native prerequisites
@@ -71,7 +71,7 @@ jobs:
         run: cargo about generate --all-features --locked --fail packaging/licenses.hbs -o target/THIRD_PARTY_LICENSES.html
       - name: Build native packages
         run: python scripts/package.py --skip-build
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: ribber-${{ runner.os }}-${{ runner.arch }}
           path: target/dist/**/*
